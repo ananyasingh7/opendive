@@ -113,11 +113,12 @@ final class AudioEngine: @unchecked Sendable {
         guard wanted, engine == nil else { return }
         let route = AudioDevices.currentRoute()
         let decision = policy.aecDecision(requested: requestedAEC, route: route)
-        var unavailableReason = decision.userFacingReason
+        var unavailableReason = decision.userFacingReason(route: route)
         if decision == .skipBluetooth || decision == .skipPreviouslyFailed {
             log.notice("skipping VoiceProcessingIO (\(String(describing: decision), privacy: .public)) on \(route.inputName ?? "default input", privacy: .public)")
             Flight.rec("audio", "aec.decision", ["decision": .string(String(describing: decision)), "input_name": .of(route.inputName),
-                                                 "input_bluetooth": .bool(route.inputIsBluetooth)])
+                                                 "input_bluetooth": .bool(route.inputIsBluetooth),
+                                                 "output_bluetooth": .bool(route.outputIsBluetooth)])
         }
 
         if decision.shouldAttempt {

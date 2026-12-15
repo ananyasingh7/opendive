@@ -35,11 +35,22 @@ class Progress:
     unchanged_actions: list = field(default_factory=list)
     repeats: int = 0
     focus_lost: str = ""
+    misses: int = 0
+    consecutive_misses: int = 0
+    refused: bool = False
 
     # Successful navigations survive wait, zoom, refocus and AX/window changes.
     # Never deduplicate arbitrary typing, clicks, failed actions or later turns.
     submitted: set[tuple[str, str]] = field(default_factory=set)
     typed_url: tuple[str, str] | None = None
+
+    @property
+    def off_target_limit(self):
+        return self.consecutive_misses >= 2 or self.misses >= 3
+
+    def miss(self):
+        self.misses += 1
+        self.consecutive_misses += 1
 
     def navigation(self, steps, app, *, commit=False):
         submitted = self.submitted.copy()
@@ -73,6 +84,9 @@ class Progress:
         self.dispatched += action_cost(steps)
 
     def acknowledge(self, steps, result, app=""):
+        if (result.error or "").strip().startswith("off_target:"):
+            self.miss()
+            self.refused = True
         count = (
             len(steps)
             if result.status == "ok" and not result.error
@@ -85,16 +99,28 @@ class Progress:
 
     def observe(self, before, after):
         steps, self.pending = self.pending, []
-        if not before or not after or not steps:
+        refused, self.refused = self.refused, False
+        if not before or not after or (not steps and not refused):
             return ""
         old, old_image = before
         new, new_image = after
         app = new.frontmost_app.name
-        target = old.frontmost_app.name
-        if target and target != app and any(t == "mouse_click" for t, _ in steps):
+        target = self.focus_lost or old.frontmost_app.name
+        clicked = False
+        for tool, args in steps:
+            if tool == "focus_app":
+                target, clicked = args.app_name, False
+            elif tool == "mouse_click":
+                clicked = True
+        if clicked and target and app and app.casefold() != target.casefold():
             self.focus_lost = target
-        if app == self.focus_lost:
+            if not refused:
+                self.miss()
+        elif app and app.casefold() == target.casefold():
             self.focus_lost = ""
+            # Recovery actions such as focus_app don't break a streak.
+            if clicked and not refused:
+                self.consecutive_misses = 0
         unchanged = (
             old.display_id == new.display_id
             and old.frontmost_app == new.frontmost_app
@@ -111,10 +137,15 @@ class Progress:
         else:
             self.unchanged_actions.clear()
         hints = []
-        if self.focus_lost:
+        if refused or self.focus_lost:
+            what = (
+                "Off-target click refused."
+                if refused
+                else f"Your click landed outside {self.focus_lost} on {app}."
+            )
             hints.append(
-                f"Your click landed outside {self.focus_lost} on {app}. "
-                f"Refocus {self.focus_lost} with focus_app and stay inside {self.focus_lost}'s window."
+                f"{what} Refocus {self.focus_lost or target} with focus_app if needed. "
+                "Use a visible AX ID or normalized 0..1000 coordinates, never pixels."
             )
         if self.repeats >= 3:
             hints.append(

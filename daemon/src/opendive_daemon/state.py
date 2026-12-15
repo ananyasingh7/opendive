@@ -39,6 +39,7 @@ from .tools import (
     annotation,
     public_speech,
     spoken_reply,
+    validation_hint,
     viewport,
 )
 from .voice import Voice
@@ -743,6 +744,8 @@ class Session:
         if result.status in ("aborted", "blocked_guide_mode"):
             # A human takeover or Guide lock must never trigger autonomous retries.
             raise Halt("action_" + result.status)
+        if self.progress.off_target_limit:
+            raise Halt("off_target_limit")
         self.action_issue = bool(result.status == "error" or result.error)
         await self.change(
             State.THINKING, "action_recovery" if self.action_issue else "batch_complete"
@@ -928,8 +931,11 @@ class Session:
                     "tool.invalid_arguments", name=name, error=KEY_ERROR, arguments=raw
                 )
                 return KEY_ERROR
-            self.recorder.event("tool.invalid_arguments", name=name, arguments=raw)
-            return "Invalid tool arguments. Check the schema."
+            error = validation_hint(exc)
+            self.recorder.event(
+                "tool.invalid_arguments", name=name, arguments=raw, error=error
+            )
+            return error
         await self.entry("tool", name, tool_summary=name)
         if name == "reactive_click":
             return await self.reactive_click(args)
@@ -1232,6 +1238,11 @@ class Session:
             raise
         except Halt as exc:
             reason = str(exc)
+            if reason == "off_target_limit":
+                self.recorder.event("turn.off_target_limit", misses=progress.misses)
+                await self.reply(
+                    "I couldn’t locate the control, so I stopped clicking."
+                )
             if self.capped():
                 reason = "spend_cap"
                 await self.pause_cap()
@@ -1298,6 +1309,9 @@ class Session:
                 frame, self.crop = self.crop, None
             else:
                 frame = await self.capture(reason)
+            hint = self.progress.observe(previous, frame) if delta else ""
+            if self.progress.off_target_limit:
+                raise Halt("off_target_limit")
             if self.progress.dispatched >= MAX_ACTIONS:
                 self.recorder.event("action.limit", dispatched=self.progress.dispatched)
                 summary = self.progress.summary(frame)
@@ -1305,13 +1319,13 @@ class Session:
                 return "action_limit"
             self.observed = frame[0] if frame else None
             missing = reason == "post_action" and frame is None
-            hint = self.progress.observe(previous, frame) if delta else ""
             if hint:
                 self.recorder.event(
                     "turn.recovery",
                     hint=hint,
                     repeats=self.progress.repeats,
                     focus_lost=self.progress.focus_lost,
+                    misses=self.progress.misses,
                 )
                 LOG.info(
                     "turn.recovery turn=%s repeats=%d focus_lost=%s",

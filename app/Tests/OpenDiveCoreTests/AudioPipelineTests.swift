@@ -209,6 +209,16 @@ final class AudioLifecyclePolicyTests: XCTestCase {
         XCTAssertEqual(policy.aecDecision(requested: false, route: builtIn), .notRequested)
     }
 
+    func testBluetoothReasonNamesOutputWhenMicIsWired() {
+        // Forensics A3: Yeti USB mic + AirPods output is not a "Bluetooth headset".
+        let yetiAirPods = AudioRoute(inputUID: "Yeti", outputUID: "AP", outputIsBluetooth: true)
+        XCTAssertEqual(AECDecision.skipBluetooth.userFacingReason(route: yetiAirPods),
+                       "echo cancellation skipped: Bluetooth output")
+        XCTAssertEqual(AECDecision.skipBluetooth.userFacingReason(route: airpods),
+                       "echo cancellation is unavailable on Bluetooth headsets")
+        XCTAssertNil(AECDecision.attempt.userFacingReason(route: yetiAirPods))
+    }
+
     func testFailedDeviceIsNeverRetried() {
         var policy = AudioLifecyclePolicy()
         policy.recordAECFailure(route: webcam)

@@ -28,6 +28,8 @@ final class ActionExecutor: @unchecked Sendable {
         /// App the pointer actions of this batch are meant for (occlusion guard): the observed frontmost app, replaced by
         /// the app a `focus_app` in this batch raised.
         var expectedBundleId: String?
+        /// A `focus_app` ran earlier in this batch: raw cross-app clicks are deliberate (off-target guard A1 off).
+        var focusedInBatch = false
     }
 
     private let log = Logger(subsystem: "com.opendive.app", category: "executor")
@@ -179,6 +181,8 @@ final class ActionExecutor: @unchecked Sendable {
         case protectedUI(String)
         /// R3: another app's window now covers the target. Message never names that app (it goes to the model).
         case occluded
+        /// Forensics A1: a raw point landed on another regular app's window. Message never names that app.
+        case offTarget
 
         var description: String {
             switch self {
@@ -191,6 +195,7 @@ final class ActionExecutor: @unchecked Sendable {
             case .keys(let e): return "keys: \(e)"
             case .protectedUI(let bundle): return "a system authentication dialog is frontmost (\(bundle)); input refused"
             case .occluded: return OcclusionGuard.refusal
+            case .offTarget: return OcclusionGuard.offTargetRefusal
             }
         }
     }
@@ -273,6 +278,7 @@ final class ActionExecutor: @unchecked Sendable {
 
         case .focusApp:
             guard let name = a.appName, !name.isEmpty else { throw ExecutorError.missingArgument("app_name") }
+            state.withLock { $0.focusedInBatch = true }
             try await focusApp(named: name)
 
         case .wait:
@@ -338,11 +344,13 @@ final class ActionExecutor: @unchecked Sendable {
 
     // MARK: Occlusion guard (R3)
 
-    /// Refuses the pointer action if another app's window now covers the observed app at `point`. Never waits: if the
+    /// Refuses the pointer action if another app's window now covers the observed app at `point`, or a raw point lands on
+    /// another app's regular window with no `focus_app` earlier in the batch (A1 off-target). Never waits: if the
     /// prefetched window list is not ready by mouse-down the check is skipped, so click latency is unchanged.
     private func guardOcclusion(at point: CGPoint, viaElement: Bool, windows: WindowStackPrefetch, action: ActionSpec) throws {
-        let expected = state.withLock { $0.expectedBundleId }
-        let verdict = OcclusionGuard.check(point: point, expectedBundleId: expected, viaElement: viaElement, stack: windows.ready,
+        let (expected, focusedInBatch) = state.withLock { ($0.expectedBundleId, $0.focusedInBatch) }
+        let verdict = OcclusionGuard.check(point: point, expectedBundleId: expected, viaElement: viaElement,
+                                           focusedInBatch: focusedInBatch, stack: windows.ready,
                                            nowNs: MachClock.nowNs(), ownPID: ownPID)
         switch verdict {
         case .clear, .skipped(.noExpectedApp), .skipped(.expectedAppNotOnScreen):
@@ -366,6 +374,21 @@ final class ActionExecutor: @unchecked Sendable {
                 "stack_age_ms": .of(Double(MachClock.nowNs() &- (windows.ready?.capturedAtNs ?? 0)) / 1_000_000),
             ])
             throw ExecutorError.occluded
+        case .offTarget(let window):
+            // The window owner stays in the local Flight log only; the daemon / model get `offTargetRefusal`.
+            log.error("""
+                \(action.tool.rawValue, privacy: .public) refused: raw point (\(Int(point.x)),\(Int(point.y))) off \
+                \(expected ?? "?", privacy: .public), on \(window.ownerName, privacy: .public)
+                """)
+            Flight.rec("action", "off_target", [
+                "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId), "global": Flight.point(point),
+                "norm": action.args.x == nil ? .null : .array([.of(action.args.x), .of(action.args.y)]),
+                "expected_bundle": .of(expected), "via_element": .bool(viaElement), "raw": .bool(!viaElement),
+                "window_owner": .string(window.ownerName), "window_bundle": .of(window.bundleId),
+                "window_bounds": Flight.rect(window.bounds),
+                "stack_age_ms": .of(Double(MachClock.nowNs() &- (windows.ready?.capturedAtNs ?? 0)) / 1_000_000),
+            ])
+            throw ExecutorError.offTarget
         }
     }
 

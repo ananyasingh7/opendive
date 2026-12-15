@@ -45,6 +45,14 @@ public enum AECDecision: Equatable, Sendable {
         case .skipPreviouslyFailed: return "echo cancellation failed on this device"
         }
     }
+
+    /// Route-aware wording: a wired/USB mic with only Bluetooth output (Yeti + AirPods) is not a "headset".
+    public func userFacingReason(route: AudioRoute) -> String? {
+        if self == .skipBluetooth, route.outputIsBluetooth, !route.inputIsBluetooth {
+            return "echo cancellation skipped: Bluetooth output"
+        }
+        return userFacingReason
+    }
 }
 
 public enum ConfigChangeDecision: Equatable, Sendable {

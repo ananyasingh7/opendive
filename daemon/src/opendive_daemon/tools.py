@@ -357,10 +357,40 @@ def public_speech(text):
     return " ".join(dict.fromkeys(sentences[:2]))
 
 
+def validation_hint(exc):
+    errors = exc.errors(include_url=False)
+    # Batch Step is a union. Ignore errors from mismatched tool variants.
+    mismatched = {
+        e["loc"][:-1]
+        for e in errors
+        if e["loc"][-1:] == ("tool",) and e["type"] == "literal_error"
+    }
+    for e in errors:
+        loc = e["loc"]
+        if loc[:3] in mismatched:
+            continue
+        field = ".".join(map(str, loc)) or "arguments"
+        value = e["input"]
+        if e["type"] == "missing":
+            return f"Invalid arguments: supply required field {field}."
+        if isinstance(value, (int, float, bool)) or value is None:
+            field += f"={value}"
+        elif loc and isinstance(value, str) and len(value) <= 64:
+            field += f"={value!r}"
+        if loc and (
+            loc[-1]
+            in {"x", "y", "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y"}
+            or ("roi" in loc and isinstance(loc[-1], int))
+        ):
+            return f"Invalid arguments: {field} must be an integer (use normalized 0..1000 coordinates, never pixels)."
+        return f"Invalid arguments: {field}: {e['msg']}."
+    return "Invalid arguments: specify a supported desktop tool and its args."
+
+
 DESCRIPTIONS = {
-    "mouse_click": "Click element_id or x,y",
-    "mouse_move": "Hover over a target",
-    "mouse_drag": "Drag between two points",
+    "mouse_click": "Click element_id or x,y 0..1000 normalized",
+    "mouse_move": "Hover at x,y 0..1000 normalized",
+    "mouse_drag": "Drag between x,y pairs 0..1000 normalized",
     "scroll": "Scroll by signed deltas",
     "type_text": "Type into focused field",
     "key_press": "Press one key chord",
@@ -376,7 +406,7 @@ DESCRIPTIONS = {
     "speak": "Ask question or explain blocker",
     "task_complete": "Report verified outcome or answer",
     "reactive_click": "Watch and react locally",
-    "inspect_region": "Zoom into unclear rectangle",
+    "inspect_region": "Zoom into x,y rectangle 0..1000 normalized",
 }
 
 

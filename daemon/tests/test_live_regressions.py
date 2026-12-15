@@ -248,7 +248,10 @@ async def test_calendar_quick_event_observes_new_frames_and_ax():
                 == label.encode()
             )
             assert label in latest[0]["text"] and '"display_id":1' in latest[0]["text"]
-            assert "x 0..1280, y 0..360" in latest[0]["text"]
+            assert (
+                '"coords":"0..1000"' in latest[0]["text"]
+                and "pixels" not in latest[0]["text"]
+            )
             assert (
                 "Cmd+N" in messages[0]["content"]
                 and "pixelY*1000/height" in messages[0]["content"]

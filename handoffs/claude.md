@@ -27,7 +27,7 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status (v0.0.2, 2026-12-15):** floating pill replaced by the animated 3D wireframe orb; orb snap-back permanently fixed; voice responses (TTS) toggle + instant interrupt (click / Esc / toggle-off / voice barge-in) with v1.1 `tts_enabled` + `audio.interrupt`. 0 warnings (clean rebuild), **271/271** tests, signed release bundle. See "v0.0.2 — Orb, Snap-Back Fix, Voice Interrupt" and "v0.0.2 Wave 2 — R3 Pre-Click Occlusion Guard" at the end.
+- **Status (v0.0.2, 2026-12-15):** floating pill replaced by the animated 3D wireframe orb; orb snap-back permanently fixed; voice responses (TTS) toggle + instant interrupt (click / Esc / toggle-off / voice barge-in) with v1.1 `tts_enabled` + `audio.interrupt`. 0 warnings (clean rebuild), **277/277** tests, signed release bundle. See "v0.0.2 — Orb, Snap-Back Fix, Voice Interrupt", "v0.0.2 Wave 2 — R3 Pre-Click Occlusion Guard" and "v0.0.2 Hotfix — A1 Off-Target Guard, A3 Wording" at the end.
 - **Status (v0.0.1):** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 240/240 unit tests pass (Final Live Verification, 2026-12-15), signed release bundle passes `--v11-integration` 23/23 against the real daemon, `--live-selftest` 30/30 and the full `--perf-bench` incl. all 5 reactive modes at 100 % (see the Final Live Verification Scoreboard at the end). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
@@ -1256,3 +1256,29 @@ $ ./scripts/bundle.sh release          → signed "Terminal Local Signing"; code
 
 ### Proposals (daemon/contract owners)
 - **21.** The daemon could treat `error` beginning with `"occluded:"` as a re-observe signal: immediately request a fresh `include_ax` frame and retry, instead of counting it toward the "three rejected desktop requests" stop.
+
+## v0.0.2 Hotfix — A1 Off-Target Guard, A3 Wording (2026-12-15)
+
+Source: `/tmp/freeform-globe-forensics.md` §§4, 8, 9 (globe-in-Freeform run: 5 raw clicks with pixel-space y=94..95 landed on Rex / Chrome, incl. Chrome's "Try ChatGPT").
+
+**A1 (P0) — `OcclusionGuard` off-target mode.**
+- New verdict `.offTarget(window:)`. Refused before any `CGEvent` when all hold: raw `(x, y)` (not `element_id`); point outside every window of the observed app X; topmost window is another app's **layer-0** window; not a system surface (Dock, SystemUIServer, Control Center, Notification Center, Window Server, Wallpaper, WindowManager); no `focus_app` earlier in the batch; X known and on screen.
+- Error (names no app): `off_target: click landed outside the active app's window; check 0..1000 normalized coordinates or call focus_app first`.
+- Flight `action/off_target`: tool, action_id, global point, norm, expected bundle, `via_element` / `raw`, window owner/bundle/bounds (local only), stack age.
+- Applies to `mouse_click` (incl. `clicks: 2`, `button: right`) and the `mouse_drag` start. Same parallel `WindowStackPrefetch` as R3: never waits; if not ready / ≥ 250 ms old the check is skipped (`occlusion.skipped`).
+- Unchanged: R3 occlusion (point inside X's window covered by Y, or `element_id` → `occluded:`), X's popovers/sheets (same pid), menu bar / menu extras / Dock (layer > 0), desktop (no window), `reflexClick` / `reflexKey` / reactive engine (not routed through the guard), `mouse_move`, scroll, keys. No new work on the click path.
+- `ActionExecutor.RunState.focusedInBatch` is set when a `focus_app` action starts.
+
+**A3 (P2).** `AECDecision.userFacingReason(route:)`: wired/USB mic + Bluetooth output → `echo cancellation skipped: Bluetooth output`; BT input keeps "…unavailable on Bluetooth headsets". `aec.decision` Flight now also records `output_bluetooth`.
+
+**Tests (+6 → 277/277).** `OcclusionGuardTests` uses the exact forensics geometry (Freeform `(3980,19,1000×700)`, Rex `(4531,-159,2509×1410)`, Chrome `(2947,-159,1583×1410)`, library popover `(4417,63,326×531)`):
+- `(4429,-54)` → off_target (Chrome); `(5161,139)` and `y=-52` clicks → off_target (Rex); error names no app.
+- `(4580,230)`, New Board `(4977,28)`, Freeform popover → clear; menu bar, menu extra, Dock, desktop, layer-0 Notification Center widget → clear.
+- `focus_app` earlier in batch → clear; no observed app → skipped; stale → skipped; `element_id` onto Rex → `occluded` (unchanged).
+- Two R3 expectations changed by design: raw side-by-side Safari click and raw point on Rex outside Calendar are now `offTarget` (clear only after `focus_app`).
+- `AudioLifecyclePolicyTests.testBluetoothReasonNamesOutputWhenMicIsWired`.
+
+**Verification.** `swift package clean && swift build`: 0 warnings. `swift test`: 277/277. `./scripts/bundle.sh release`: signed Terminal Local Signing, `codesign --verify --strict` OK. Live `--perf-bench` / `--live-selftest` not run (they post real input; user's OpenDive must be relaunched on the new bundle first).
+
+### Proposals (daemon/contract owners)
+- **22.** Treat `error` beginning with `"off_target:"` like D2: feed it back verbatim to the model (it already says "0..1000" and "focus_app"), and count it toward D3's repeated-focus-loss escalation rather than as a generic rejection.

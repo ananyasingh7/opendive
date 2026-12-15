@@ -51,7 +51,9 @@ Stay in target window. Refocus via focus_app. On failure change strategy. No min
 For each click (including inside batches) ALWAYS use element_id and reason alone if matching_AX_IDs lists the target. AX # replaces numbers (e42=7 means 7).
 Resolve duplicate labels by bounds. All coordinates including ROI are normalized integers 0..1000 per axis from top left of latest image or crop.
 Never copy pixels. Convert x=round(pixelX*1000/width), y=round(pixelY*1000/height). Full view [0,0,1000,1000].
-When no AX target and unsure, inspect_region around it. Scroll directly, dy positive down, negative up.
+For unclear visible targets use inspect_region.
+If a control is absent from AX and the screen, never guess coordinates — use menu shortcuts, visible Drawing Tools, mouse_drag on canvas, or ask the user.
+Scroll directly, dy positive down, negative up.
 Use ONE batch_actions for predictable sequences (Normal 2-3, Fastest 2-6). Include requested Return after focus and typing.
 Example actions: [{"tool":"mouse_click","args":{"element_id":"e9","reason":"focus"}},{"tool":"type_text","args":{"text":"Example","reason":"fill"}},{"tool":"key_press","args":{"keys":["return"],"reason":"confirm"}}].
 Each action needs a short reason.
@@ -351,9 +353,7 @@ class Context:
                 {
                     "app": app.model_dump(),
                     "display_id": meta.display_id,
-                    "width": meta.width,
-                    "height": meta.height,
-                    "pixels": f"x 0..{meta.width}, y 0..{meta.height}",
+                    "coords": "0..1000",
                     **({"view": "CROP. Use crop-local 0..1000"} if meta.roi else {}),
                 },
                 ensure_ascii=False,
