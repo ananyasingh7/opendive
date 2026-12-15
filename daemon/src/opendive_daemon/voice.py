@@ -1,0 +1,558 @@
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import struct
+import sys
+from array import array
+from collections import deque
+from difflib import SequenceMatcher
+from time import monotonic
+
+from .diagnostics import preview
+from .protocol import TTS, State, pack
+from .worker import ERRORS
+
+LOG = logging.getLogger(__name__)
+MATCH_WINDOW = 3.0
+
+
+def words(text):
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def similar(text, spoken):
+    if not text or not spoken:
+        return False
+    return text == spoken or (
+        len(text) >= 10
+        and (
+            f" {text} " in f" {spoken} "
+            or SequenceMatcher(None, text, spoken).ratio() >= 0.87
+        )
+    )
+
+
+NAMES = {
+    "vad": "Silero voice detection",
+    "stt": "Whisper speech recognition",
+    "tts": "Kokoro speech playback",
+}
+WORKER_FAILURES = (OSError, EOFError, RuntimeError, ValueError, struct.error)
+THRESHOLD = 0.30
+BUFFER_CHUNKS = 320  # ~10 seconds of mono PCM during local warm-up.
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+class Worker:
+    def __init__(self, kind):
+        self.kind = kind
+        self.proc = None
+        self.lock = asyncio.Lock()
+        self.pending = None
+        self.ready = False
+
+    async def read(self):
+        reader = self.proc.stdout
+        n = struct.unpack("!I", await reader.readexactly(4))[0]
+        if n in ERRORS:
+            raise ModelError(ERRORS[n])
+        return await reader.readexactly(n)
+
+    async def start(self, download, voice):
+        await self.close()
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("OPENROUTER_API_KEY", "OPENDIVE_IPC_TOKEN")
+        }
+        env.update(
+            HF_HUB_OFFLINE="0" if download else "1",
+            HF_HUB_DISABLE_TELEMETRY="1",
+            HF_HUB_DISABLE_PROGRESS_BARS="1",
+        )
+        self.proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "opendive_daemon.worker",
+            self.kind,
+            voice,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self.ready = await self.read() == b"ready"
+
+    async def infer(self, data):
+        async with self.lock:
+            # Drain a cancelled sentence before sending the next one.
+            if self.pending:
+                await asyncio.shield(self.pending)
+            self.proc.stdin.write(struct.pack("!I", len(data)) + data)
+            self.pending = asyncio.create_task(self.read())
+            try:
+                return await asyncio.shield(self.pending)
+            finally:
+                if self.pending.done():
+                    self.pending = None
+
+    async def close(self):
+        self.ready = False
+        if self.proc:
+            if self.proc.returncode is None:
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+            if self.pending:
+                await asyncio.gather(self.pending, return_exceptions=True)
+            await self.proc.wait()
+            self.proc = self.pending = None
+
+
+class Endpoint:
+    def __init__(self):
+        self.pre = deque(maxlen=38)  # 1216 ms, including low-energy opening words.
+        self.audio = bytearray()
+        self.recent = deque(maxlen=13)
+        self.silence = 0
+        self.speech_ms = 0
+
+    def feed(self, pcm, prob, rms, end, ptt, *, active=False, speed="normal"):
+        # Allow brief dips, but require 352 ms of speech to interrupt an
+        # active turn. Pre-roll and trailing silence do not count as speech.
+        talking = prob >= THRESHOLD
+        self.recent.append(talking)
+        evidence = sum(self.recent) if active else sum(list(self.recent)[-8:])
+        trigger = evidence >= (11 if active else 6) and not self.audio and not ptt
+        if trigger or ptt:
+            self.audio.extend(b"".join(self.pre))
+            self.pre.clear()
+        if self.audio or trigger or ptt:
+            self.audio.extend(pcm)
+            if talking:
+                self.speech_ms += evidence * 32 if trigger else 32
+                self.silence = 0
+            else:
+                self.silence += 32
+        else:
+            self.pre.append(pcm)
+        silence_ms = (
+            750 if speed == "fastest" else 1250 if self.speech_ms < 1600 else 950
+        )
+        if (
+            end
+            or (not ptt and self.silence >= silence_ms)
+            or len(self.audio) >= 32000 * 60
+        ):
+            data = bytes(self.audio)
+            self.__init__()
+            return trigger, data
+        return trigger, None
+
+
+def merge_command(prefix, text):
+    if not prefix or re.match(
+        r"^(?:no|stop|cancel|instead|actually|never mind)\b", text, re.IGNORECASE
+    ):
+        return text
+    return prefix.rstrip(" .,!?") + " " + text
+
+
+class Voice:
+    def __init__(self, session, factory=Worker):
+        self.session = session
+        self.models = {k: factory(k) for k in ("vad", "stt", "tts")}
+        self.loading = None
+        self.download = False
+        self.loaded = {kind: asyncio.Event() for kind in self.models}
+        self.errors = {}
+        self.warned = set()
+        self.overflow = False
+        self.endpoint = Endpoint()
+        self.queue = asyncio.Queue(maxsize=BUFFER_CHUNKS)
+        self.listener = self.speaker = self.recognition = None
+        self.recognizing_audio = b""
+        self.phrases = asyncio.Queue()
+        self.tail = ""
+        self.seq = 0
+        self.playback_until = -float("inf")
+        self.spoken = deque(maxlen=8)
+        self.suppressed = 0
+        self.last_level = 0.0
+        self.reset_vad = False
+
+    async def status(self):
+        ready = {k + "_ready": v.ready for k, v in self.models.items()}
+        fraction = sum(ready.values()) / 3
+        detail = (
+            "Ready"
+            if fraction == 1
+            else "Loading local models"
+            if self.loading
+            else "Download required or model unavailable"
+        )
+        if self.errors:
+            detail = " ".join(self.errors.values())
+        await self.session.send(
+            "models.status",
+            **ready,
+            downloading=self.download,
+            progress=fraction,
+            detail=detail,
+        )
+
+    async def session_started(self):
+        # Errors from offline warm-up may predate the transcript drawer.
+        self.spoken.clear()
+        self.suppressed = 0
+        self.warned.clear()
+        for kind in tuple(self.errors):
+            await self.notify(kind)
+
+    async def notify(self, kind):
+        if kind in self.warned or self.session.state == State.IDLE:
+            return
+        self.warned.add(kind)
+        await self.session.entry(
+            "safety",
+            self.errors.get(
+                kind,
+                f"{NAMES[kind]} unavailable. Download or retry local voice models.",
+            ),
+        )
+
+    async def failure(self, kind, phase, exc):
+        LOG.warning(
+            "voice.failure kind=%s phase=%s type=%s", kind, phase, type(exc).__name__
+        )
+        await self.models[kind].close()
+        detail = str(exc) if isinstance(exc, ModelError) else type(exc).__name__
+        self.errors[kind] = (
+            f"{NAMES[kind]} {phase} failed ({detail}). Download or retry local voice models."
+        )
+        await self.status()
+        await self.notify(kind)
+
+    def warm(self, download=False):
+        self.download |= download
+        if not self.loading:
+            self.warned.clear()
+            for kind, model in self.models.items():
+                if not model.ready:
+                    self.loaded[kind].clear()
+                    self.errors.pop(kind, None)
+            self.loading = asyncio.create_task(self.load())
+
+    async def load_one(self, kind, model, download):
+        if model.ready:
+            return
+        try:
+            async with asyncio.timeout(600 if download else 60):
+                await model.start(download, self.session.cfg.voice)
+            if not model.ready:
+                raise ModelError("weights unavailable")
+            self.errors.pop(kind, None)
+            self.warned.discard(kind)
+        except WORKER_FAILURES as exc:
+            if not download and self.download:
+                await model.close()
+                return
+            await self.failure(kind, "download" if download else "startup", exc)
+        self.loaded[kind].set()
+        await self.status()
+
+    async def load(self):
+        try:
+            await self.status()
+            attempt = self.download
+            await asyncio.gather(
+                *(self.load_one(k, m, attempt) for k, m in self.models.items())
+            )
+            # A download request may arrive while offline startup is running.
+            if not attempt and self.download:
+                await asyncio.gather(
+                    *(self.load_one(k, m, True) for k, m in self.models.items())
+                )
+        finally:
+            self.loading = None
+            self.download = False
+            for event in self.loaded.values():
+                event.set()
+        await self.status()
+
+    async def available(self, kind):
+        if not self.models[kind].ready and self.loading:
+            try:
+                await asyncio.wait_for(self.loaded[kind].wait(), 10)
+            except TimeoutError:
+                await self.session.entry(
+                    "safety",
+                    f"{NAMES[kind]} is still loading. Please try again when ready.",
+                )
+                return False
+        if not self.models[kind].ready:
+            await self.notify(kind)
+            return False
+        return True
+
+    async def interim(self, text):
+        await self.session.send(
+            "audio.stt_transcript", text=text, final=False, latency_ms=0
+        )
+
+    def mic(self, pcm, end):
+        cfg = self.session.cfg
+        if cfg.mic_muted or (cfg.ptt_enabled and not cfg.ptt_active):
+            return
+        # Keep the entire onset after playback. Delayed acoustic echo goes
+        # through the transcript matcher instead of dropping a fixed tail.
+        if not cfg.ptt_enabled and monotonic() < self.playback_until:
+            if not self.suppressed:
+                LOG.info("echo.suppressed source=mic reason=playback")
+            self.suppressed += 1
+            return
+        if self.suppressed:
+            LOG.info("echo.resume dropped_chunks=%d", self.suppressed)
+            self.suppressed = 0
+        self.enqueue((pcm, end, cfg.ptt_enabled))
+
+    def enqueue(self, item):
+        if self.queue.full():
+            self.reset()
+            self.overflow = True
+        self.queue.put_nowait(item)
+        if not self.listener or self.listener.done():
+            self.listener = asyncio.create_task(self.listen())
+
+    async def listen(self):
+        vad = self.models["vad"]
+        onset = None
+        prefix = ""
+        pending_audio = b""
+        while True:
+            pcm, end, ptt = await self.queue.get()
+            if self.overflow:
+                self.overflow = False
+                await self.session.entry(
+                    "safety",
+                    "Microphone buffer filled during processing. Please repeat your command.",
+                )
+            prob = rms = 0.0
+            if pcm:
+                samples = array("h", pcm)
+                rms = math.sqrt(sum(x * x for x in samples) / 512) / 32768
+                if vad.ready or (not ptt and await self.available("vad")):
+                    try:
+                        if self.reset_vad:
+                            await vad.infer(b"")
+                            self.reset_vad = False
+                        prob = struct.unpack("!f", await vad.infer(pcm))[0]
+                    except WORKER_FAILURES as exc:
+                        await self.failure("vad", "inference", exc)
+                        self.endpoint = Endpoint()
+                now = monotonic()
+                if now - self.last_level >= 1 / 30:
+                    await self.session.send(
+                        "audio.level",
+                        rms=rms,
+                        speech_prob=prob,
+                        is_speaking=prob >= THRESHOLD,
+                    )
+                    self.last_level = max(now - 1 / 30, self.last_level + 1 / 30)
+            starting = not self.endpoint.audio
+            active = self.session.state in (State.THINKING, State.ACTING)
+            trigger, audio = self.endpoint.feed(
+                pcm, prob, rms, end, ptt, active=active, speed=self.session.cfg.speed
+            )
+            if trigger or (ptt and starting and pcm):
+                onset = (
+                    monotonic() - (0.352 if active else 0.192)
+                    if trigger
+                    else monotonic()
+                )
+                prefix = self.session.continuation(onset) if trigger else ""
+                if self.recognition and not self.recognition.done():
+                    # Speech resumed before the first segment finished STT.
+                    # Re-decode the audio together rather than losing it.
+                    if trigger:
+                        pending_audio = self.recognizing_audio
+                    self.recognition.cancel()
+                LOG.info("vad.start ptt=%s state=%s", ptt, self.session.state)
+                if trigger:
+                    if self.spoken and monotonic() < self.playback_until + MATCH_WINDOW:
+                        # A delayed echo must not cancel a running action before
+                        # Whisper can distinguish it from a real follow-up.
+                        LOG.info("barge.deferred reason=recent_playback")
+                    else:
+                        await self.session.barge()
+                await self.interim("Listening…")
+            if audio:
+                LOG.info("vad.end audio_ms=%d", len(audio) // 32)
+                self.reset_vad = True
+                await self.interim("Transcribing…")
+                if self.recognition:
+                    self.recognition.cancel()
+                self.recognizing_audio = (pending_audio + audio)[-32000 * 60 :]
+                self.recognition = asyncio.create_task(
+                    self.transcribe(
+                        self.recognizing_audio, ptt=ptt, onset=onset, prefix=prefix
+                    )
+                )
+                self.recognition.add_done_callback(self.clear_audio)
+                pending_audio = b""
+                onset = None
+                prefix = ""
+
+    def clear_audio(self, task):
+        if task is self.recognition:
+            self.recognizing_audio = b""
+
+    async def transcribe(self, audio, *, ptt=False, onset=None, prefix=""):
+        # Match by onset. A whole replay can last longer than MATCH_WINDOW.
+        captured = monotonic() if onset is None else onset
+        if not await self.available("stt"):
+            await self.interim("Speech recognition unavailable. Check local models.")
+            return
+        start = monotonic()
+        try:
+            async with asyncio.timeout(30):
+                text = (await self.models["stt"].infer(audio)).decode().strip()
+        except WORKER_FAILURES as exc:
+            await self.failure("stt", "transcription", exc)
+            await self.interim("Transcription failed. Retry local models.")
+            return
+        latency = int((monotonic() - start) * 1000)
+        recent = [
+            phrase for until, phrase in self.spoken if captured <= until + MATCH_WINDOW
+        ]
+        if (
+            not ptt
+            and recent
+            and any(
+                similar(words(text), phrase) for phrase in [*recent, " ".join(recent)]
+            )
+        ):
+            LOG.info("echo.suppressed source=whisper latency_ms=%d", latency)
+            await self.interim("")
+            return
+        LOG.info(
+            "whisper.final latency_ms=%d text=%r",
+            latency,
+            preview(text, self.session.cfg.openrouter_api_key),
+        )
+        if not text:
+            message = (
+                "Whisper heard no clear speech. Check the microphone and try again."
+            )
+            await self.interim(message)
+            await self.session.entry("safety", message)
+            return
+        if prefix and not self.session.progress.dispatched:
+            merged = merge_command(prefix, text)
+            if merged != text:
+                LOG.info("whisper.continuation merged=true")
+            text = merged
+        await self.session.send(
+            "audio.stt_transcript",
+            text=text,
+            final=True,
+            latency_ms=latency,
+        )
+        await self.session.entry("user", text)
+        await self.session.utterance(text, reported=True, hands_free=not ptt)
+
+    def say(self, text, flush=False):
+        if not self.models["tts"].ready:
+            return
+        self.tail += text
+        while match := re.search(r"[.!?。！？]+(?:\s+|$)|\n|(?<=.{160})\s", self.tail):
+            self.phrases.put_nowait(self.tail[: match.end()].strip())
+            self.tail = self.tail[match.end() :]
+        if flush and self.tail:
+            self.phrases.put_nowait(self.tail.strip())
+            self.tail = ""
+        if not self.speaker or self.speaker.done():
+            self.speaker = asyncio.create_task(self.play())
+
+    async def play(self):
+        model = self.models["tts"]
+        while True:
+            text = await self.phrases.get()
+            if not text:
+                continue
+            start = monotonic()
+            LOG.info(
+                "tts.start text=%r", preview(text, self.session.cfg.openrouter_api_key)
+            )
+            try:
+                data = await model.infer(
+                    json.dumps([self.session.cfg.voice, text]).encode()
+                )
+            except WORKER_FAILURES as exc:
+                return await self.failure("tts", "synthesis", exc)
+            if not data:
+                LOG.warning("tts.empty")
+                continue
+            # PCM is mono float32 at 24 kHz. WebSocket writes finish far
+            # sooner than speaker playback. Accumulate queued durations.
+            if self.endpoint.audio or (
+                self.recognition and not self.recognition.done()
+            ):
+                LOG.info("tts.skipped reason=user_speaking")
+                continue
+            self.reset()
+            self.playback_until = (
+                max(monotonic(), self.playback_until) + len(data) / 96000
+            )
+            self.spoken.append((self.playback_until, words(text)))
+            for i in range(0, len(data), 9600):
+                await self.session.binary_out(
+                    pack(TTS, int(i + 9600 >= len(data)), self.seq, data[i : i + 9600])
+                )
+                self.seq = (self.seq + 1) % 65536
+                await asyncio.sleep(0)
+            LOG.info(
+                "tts.end elapsed_ms=%d audio_ms=%d queued_ms=%d",
+                int((monotonic() - start) * 1000),
+                len(data) // 96,
+                max(0, int((self.playback_until - monotonic()) * 1000)),
+            )
+
+    def silence(self):
+        self.playback_until = min(self.playback_until, monotonic())
+        if self.speaker:
+            self.speaker.cancel()
+        self.speaker = None
+        self.phrases = asyncio.Queue()
+        self.tail = ""
+
+    def turn_finished(self):
+        # Reset idle detection without dropping the speech that caused a
+        # barge-in, or a new utterance starting as an action finishes.
+        if not self.endpoint.audio and not any(self.endpoint.recent):
+            self.reset_vad = True
+
+    def reset(self):
+        self.reset_vad = True
+        for task in (self.listener, self.recognition):
+            if task and task != asyncio.current_task():
+                task.cancel()
+        self.listener = self.recognition = None
+        self.recognizing_audio = b""
+        self.endpoint = Endpoint()
+        self.queue = asyncio.Queue(maxsize=BUFFER_CHUNKS)
+
+    async def close(self):
+        self.silence()
+        self.reset()
+        if self.loading:
+            self.loading.cancel()
+            await asyncio.gather(self.loading, return_exceptions=True)
+        await asyncio.gather(*(m.close() for m in self.models.values()))

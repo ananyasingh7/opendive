@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Swift / macOS app build outputs
+app/.build/
+app/build/
+app/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Python / uv daemon artifacts
+daemon/.venv/
+daemon/.pytest_cache/
+daemon/.ruff_cache/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage
+
+# Local logs & preview dumps
+*.log
+/tmp/

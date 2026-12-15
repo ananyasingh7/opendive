@@ -1,0 +1,72 @@
+# Orchestrator Handoff (`handoffs/orchestrator.md`)
+
+> **Role:** Supervising Architect & Integrator (Antigravity)
+> **Owns:** `SPEC.md`, `docs/IPC_CONTRACT.md`, `mockups/index.html`, `Makefile`, `handoffs/orchestrator.md`, and cross-agent integration/verification.
+> **Workers:**
+> - **Codex (`GPT-6.3-Astra high`)** → owns `daemon/` and `handoffs/codex.md`
+> - **Claude Code (`Opus 5.5`)** → owns `app/` and `handoffs/claude.md`
+
+---
+
+## Current Phase
+- [x] Finalized technical specification (`SPEC.md`)
+- [x] Built & validated interactive HTML prototype (`mockups/index.html`)
+- [x] Froze shared loopback IPC & wire contract (`docs/IPC_CONTRACT.md`)
+- [x] Initialized per-agent handoff logs (`handoffs/orchestrator.md`, `handoffs/codex.md`, `handoffs/claude.md`)
+- [x] Codex completes `daemon/` (Python `uv` backend, OpenRouter harness, safety classifier, MLX voice stack, pytest suite)
+- [x] Claude Code completes `app/` (Swift/SwiftUI `OpenDive.app`, ScreenCaptureKit + AX + Redactor, magic-tagged CGEvent + takeover EventTap, VoiceProcessingIO AEC, OverlayWindow, Floating Pill/Drawer/Onboarding/Settings)
+- [x] Orchestrator reconciles any contract proposals, writes root `Makefile`, runs end-to-end integration test between `OpenDive.app` and `opendive-daemon`
+
+## File Ownership Boundaries (Zero-Conflict Rule)
+| Path | Owner |
+|---|---|
+| `SPEC.md`, `docs/IPC_CONTRACT.md`, `mockups/`, `Makefile`, `handoffs/orchestrator.md` | Orchestrator |
+| `daemon/**`, `handoffs/codex.md` | Codex |
+| `app/**`, `handoffs/claude.md` | Claude Code |
+
+## Integration Watchlist
+- Verify `OPENDIVE_READY {"host":"127.0.0.1","port":...,"protocol_version":1}` stdout parsing matches identically in Swift `DaemonSupervisor` and Python `main.py`.
+- Verify big-endian 4-byte binary header `[channel: uint8, flags: uint8, seq: uint16 BE]` + channel `0x03` `[frame_id_len: uint8][frame_id_utf8][image_bytes]` matches byte-for-byte.
+- Verify `0x4F50454E44495645` synthetic `CGEvent` user-data tagging prevents false mouse-takeover pauses.
+- Verify `Guide` mode hard-blocks all `CGEvent` actions in BOTH daemon safety router AND Swift input executor.
+- Verify OpenRouter `deepseek/deepseek-v4.1-flash-1214` streaming tool execution + `provider: { sort: "latency", require_parameters: true }` + pinned `<session_state>` tail block.
+
+## Orchestration Log
+- **2026-12-14 15:36:** Created frozen `docs/IPC_CONTRACT.md` and initialized all three `handoffs/*.md` files. Ready to dispatch Codex and Claude Code and supervise their Rex panes.
+- **2026-12-14 15:39:** Attached via `rex` to session `session:01a23ef3-6e59-7d81-acd7-b95b71722a2d` (`opendive-macos-app`), active window `window:01a27616-08d9-74fd-a202-e60a249e6271`:
+  - Codex pane: `block:01a27620-f881-760e-9334-6534576c11cb` (actively scaffolding `daemon/`)
+  - Claude Code pane: `block:01a27621-031c-7591-a538-62bbd154015d` (actively scaffolding `app/`)
+- **2026-12-14 15:40:** First supervision check:
+  - Codex: `uv sync` passed on Python 3.12.14, MLX & Silero import OK, protocol + binary codec + launch server done; wiring state machine & risk gates. Logged 3 non-breaking contract conventions (all compatible with `IPC_CONTRACT.md` v1):
+    1. Diagram origin defaults from first node; Swift lays out `nodes`/`edges`.
+    2. Spend cap pause transitions to `PAUSED_USER_TAKEOVER` + `safety` transcript entry; resume via `session.config_update` (`spend_cap_usd`) + `session.resume`.
+    3. Swift dismisses any active safety HUD on leaving `COUNTDOWN_BUFFER` / `AWAITING_CONFIRMATION`; `action.result` sends per-action or cumulative `completed_count`.
+  - Claude Code: Actively writing Swift files (13.5k tokens generated so far). Note: non-blocking `swift-lsp` plugin prompt visible in TUI; will leave untouched while Claude is generating.
+- **2026-12-14 16:05:** Integration & Verification COMPLETE:
+  - **Codex (`daemon/`):** 9/9 items done. `uv run --project daemon pytest -q` → **70/70 passed** (5.89s). `ruff format --check`, `ruff check`, `uv lock --check` all passed.
+  - **Claude Code (`app/`):** 10/10 items done. `cd app && swift test` → **73/73 passed** (0.069s). Release bundle `app/build/OpenDive.app` built & ad-hoc signed with 0 compiler warnings; SwiftUI visual previews rendered & inspected against `mockups/index.html`.
+  - **Cross-Boundary Seam Audit (all 6 seams verified compatible with zero code conflicts):**
+    1. Telemetry totals: daemon sends cumulative `self.totals`, matching app's `telemetry.merge()`.
+    2. User transcripts: daemon emits `transcript.append {role: "user"}` on final STT utterances, matching app drawer behavior.
+    3. Safety HUD dismissal: app dismisses active HUD + clears `safety-*` annotations whenever leaving `COUNTDOWN_BUFFER`/`AWAITING_CONFIRMATION`.
+    4. Action batch results: daemon accepts both per-action and single-result-per-batch `completed_count`.
+    5. PTT: daemon handles `ptt_active` transitions (`True` → barge-in, `False` → voice flush) + `0x01` flag flush.
+    6. Frame pairing & format: daemon pairs binary `0x03` + `perception.frame_meta` in arrival order; JPEG fallback (`image/jpeg`) when macOS ImageIO lacks WebP encoding is fully accepted by contract and OpenRouter.
+  - **Live End-to-End Smoke Test:** Launched real `app/build/OpenDive.app` against real `daemon/` → spawned `uv run --project daemon opendive-daemon --port 0 --token-stdin`, completed `OPENDIVE_READY` + authenticated WebSocket + 3.5s heartbeat window cleanly, terminated with zero stray processes on SIGTERM.
+  - **Root `Makefile` created:** `make setup`, `make build-app`, `make run`, `make test`, `make lint`, `make previews`.
+  - **Remaining manual on-device checks (requires macOS TCC grants):** Grant Screen Recording, Accessibility, and Microphone in OpenDive's onboarding sheet, save your OpenRouter API key to Keychain, download MLX voice weights (`whisper-large-v3-turbo` + `Kokoro-82M`), and test live Act/Guide sessions, hardware AEC barge-in, physical mouse takeover, and `Esc`+`Esc` kill.
+
+- **2026-12-14 18:12 — AirPods TTS Loop, Latency/Reasoning Leak & 4-Monitor Ultrawide Calendar Fix:**
+  - Root-caused and fixed all three failures across `daemon/` (Codex) and `app/` (Claude Code), plus cross-monitor seam alignment (Proposal #13):
+    1. **Voice loop & 6 ms action aborts:** Removed raw-content speech leak & infinite `speak`-only observe loop in `daemon/`; added double-layer echo protection (`TTSEchoGate` in `app/` zeroing mic PCM during `.dataPlayedBack` + 300 ms tail when `aec=false`, plus `daemon/` 24 kHz playback duration + 450 ms tail + 3 s speech-onset replay similarity guard).
+    2. **8–15 s lag & *"user is saying create an event"*:** Disabled `reasoning` in both OpenRouter profiles (live benchmark: `4.55 s / 369 reasoning tokens` → `0.82–1.06 s / 0 tokens`), blocked raw `content`/`reasoning`/`reasoning_details` from TTS/drawer, added `VoiceCaption.working(status:heard:)` + pill spinner + live action labels, and persisted daemon `INFO` logs to OSLog `com.opendive.app:daemon`.
+    3. **4-monitor / `5120×1440` ultrawide Calendar failure:** Added 16:9 `2560×1440` frontmost-window viewport capture (`1440×810` instead of unreadable `1440×405`), realistic click timing, Calendar shortcut/fresh-frame guidance, and non-interrupting mid-turn display follow (`Proposal #13`) across both `daemon/` and `app/`.
+  - **Verification:** `daemon` **124/124** pytest + live OpenRouter/Silero/Whisper/Kokoro Calendar runs (1.14–2.35 s/req, 495–584 ms Whisper, echoes suppressed); `app` **138/138** Swift tests (0 warnings) + signed `"Terminal Local Signing"` bundle + signed in-app `--live-selftest` passing across all 4 displays (`KA242Y`, `XV271U M3`, `DELL U2520DR`, `Odyssey G91SD`), `focus_app Calendar` (36 ms), `1440×810` viewport, 9/9 AX round-trip, and `⌘N`. Relaunched `OpenDive.app` (`PID 85748`) + `opendive-daemon` (`PID 85753`).
+
+- **2026-12-14 21:50 — Round 2 Live Fixes (Minimize-All Guard, Viewport Popover Stability, Per-Keystroke `type_text`, Richer AX, Voice Pauses, Step Budget & Calendar/Messages Planning):**
+  - Root-caused all 4 issues from live OSLog telemetry (`PID 85748` & `PID 63740`) and fixed across `daemon/` (Codex) and `app/` (Claude Code):
+    1. **Minimizing every window (`cmd+option+m`):** Blocked unrequested window shortcuts (`cmd+option+m`, `cmd+m`, `cmd+h`, `cmd+option+h`, `cmd+q`, `cmd+option+w`) in `daemon/` unless explicitly asked, plus explicit prompt guardrails; rejected malformed multi-key sequences (`right+right+down`) in both `daemon/` and `app/`.
+    2. **Clicking outside Calendar/Messages & losing context:** Fixed `WindowLookup` & `CaptureViewport` in `app/` to anchor to the main window (plus minimal shift for popovers/sheets) instead of jumping 556 px onto a `323×570` popover; verified `pixelCrop` CIImage Y-flip on negative-Y displays; added focus-loss & stuck-loop recovery hints + hard 18-action per-turn cap in `daemon/`.
+    3. **Calendar wrong date & Messages typing failure:** Fixed `typeUnicode` in `app/` (was packing 16 chars/event with 0 ms delay) to real per-character US-ANSI keycodes + Shift + explicit modifier clearing + pacing; expanded `AXSnapshotter` budget to 45 ms with input-first ranking and popover/sheet coverage (live: 59 Calendar elements incl. `"Add Event"`, 27 Messages elements incl. `"To:"`, `"Search"`, `"Message"`); updated Calendar/Messages prompt workflows and enabled selective `reasoning: minimal` for Calendar grid steps (4/4 vs 2/4 accuracy in 24-trial OpenRouter benchmark).
+    4. **Voice cutting off slow/fast speech:** Restored 950–1250 ms Normal / 750 ms Fastest silence endpointing, 1.2 s pre-roll, early-turn continuation merging, 352 ms sustained-speech barge-in threshold, and Whisper macOS command vocabulary prompt (verified live with 850 ms pause).
+  - **Verification:** `daemon` **156/156** pytest + ruff + live OpenRouter/Whisper Calendar & Messages runs; `app` **152/152** Swift tests (0 warnings) + signed `"Terminal Local Signing"` + live `--live-selftest` passing (all 4 displays, 78-char `type_text` normal/fastest/clear_first exact match, `right+right+down` error rejection, 56/56 Calendar AX round-trip, Calendar & Messages AX surveys). Relaunched `OpenDive.app` (`PID 36127`) + `opendive-daemon` (`PID 36133`).

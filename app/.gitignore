@@ -1,0 +1,5 @@
+# ABOUTME: Ignore SwiftPM build products and the assembled app bundle.
+.build/
+build/
+.swiftpm/
+*.xcodeproj

@@ -1,0 +1,322 @@
+"""One source of truth for model-visible parameters and dispatch validation."""
+
+import re
+from functools import cache, reduce
+from operator import or_
+from typing import Literal, Self
+
+from pydantic import Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
+
+from .protocol import Color, Coord, Edge, Name, Point, Schema, Stroke, schema
+
+# Accept old tool arguments without advertising risk tags to the model.
+Risk = SkipJsonSchema[Literal["low", "medium", "high"]]
+
+
+class Intent(Schema):
+    reason: Name
+    risk_level: Risk = "low"
+
+    def wire_args(self):
+        """Swift ActionArgs uses the same snake_case names. Omit planner-only fields."""
+        return self.model_dump(exclude_none=True, exclude={"reason", "risk_level"})
+
+
+class Pointer(Intent):
+    x: Coord | None = None
+    y: Coord | None = None
+    element_id: Name | None = None
+
+    @model_validator(mode="after")
+    def target(self) -> Self:
+        if (self.x is None) != (self.y is None) or (
+            self.x is None and not self.element_id and not isinstance(self, Scroll)
+        ):
+            raise ValueError("provide element_id or x and y")
+        return self
+
+
+class Click(Pointer):
+    button: Literal["left", "middle", "right"] = "left"
+    clicks: int = Field(default=1, ge=1, le=3)
+    modifiers: list[Literal["cmd", "shift", "opt", "ctrl"]] = Field(
+        default_factory=list
+    )
+
+
+class Scroll(Pointer):
+    dx: int
+    dy: int
+
+
+class Drag(Intent):
+    from_x: Coord
+    from_y: Coord
+    to_x: Coord
+    to_y: Coord
+    duration_ms: int | None = Field(default=None, ge=0)
+
+
+class TypeText(Intent):
+    text: Name
+    submit: bool = False
+    clear_first: bool = False
+
+
+KEY_ERROR = (
+    'Invalid key_press. Use modifiers and ONE key, e.g. ["cmd","n"]. '
+    "Use repeat for identical keys or separate key_press actions for a sequence."
+)
+MODIFIERS = {
+    "cmd": "cmd",
+    "command": "cmd",
+    "⌘": "cmd",
+    "meta": "cmd",
+    "opt": "opt",
+    "option": "opt",
+    "alt": "opt",
+    "⌥": "opt",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "⌃": "ctrl",
+    "shift": "shift",
+    "⇧": "shift",
+}
+
+
+class Keys(Intent):
+    keys: list[Name] = Field(min_length=1)
+    repeat: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def chord(self) -> Self:
+        parts = [k.strip().casefold() for k in self.keys]
+        modifiers = [MODIFIERS[k] for k in parts if k in MODIFIERS]
+        keys = [k for k in parts if k not in MODIFIERS]
+        if (
+            len(keys) != 1
+            or not keys[0]
+            or ("+" in keys[0] and keys[0] != "+")
+            or len(set(modifiers)) != len(modifiers)
+        ):
+            raise ValueError(KEY_ERROR)
+        self.keys = modifiers + keys
+        return self
+
+    def window_error(self, utterance):
+        mods = set(self.keys[:-1])
+        if mods not in ({"cmd"}, {"cmd", "opt"}):
+            return None
+        key = self.keys[-1]
+        operation = {"m": "minimize", "h": "hide", "q": "quit"}.get(key)
+        if key == "w" and "opt" in mods:
+            operation = "close"
+        if not operation:
+            return None
+        # Only the current user instruction can authorize a window shortcut.
+        command = re.split(
+            r"\b(?:saying|that says|with the text)\b", utterance.casefold()
+        )[0]
+        verb = "minimi[sz]e" if operation == "minimize" else operation
+        if re.search(rf"\b{verb}\b", command) and not re.search(
+            rf"\b(?:not|never|don['’]t|avoid|without)\b[^.!?]*\b{verb}\b", command
+        ):
+            return None
+        return (
+            f"Blocked {'+'.join(self.keys)}. The user did not ask to {operation}. "
+            "Leave windows visible and use a different control."
+        )
+
+
+class Focus(Intent):
+    app_name: Name
+
+
+class Wait(Intent):
+    ms: int = Field(ge=100, le=5000)
+
+
+ACTIONS = {
+    "mouse_click": Click,
+    "mouse_move": Pointer,
+    "mouse_drag": Drag,
+    "scroll": Scroll,
+    "type_text": TypeText,
+    "key_press": Keys,
+    "focus_app": Focus,
+    "wait": Wait,
+}
+Step = reduce(
+    or_, [schema(tool, tool=Literal[tool], args=args) for tool, args in ACTIONS.items()]
+)
+
+
+class Batch(Schema):
+    actions: list[Step] = Field(min_length=1, max_length=8)
+    stop_on_ui_change: bool = True
+    risk_level: Risk = "low"
+
+
+class Overlay(Schema):
+    id: Name | None = None
+    ttl_ms: int = Field(default=8000, ge=0)
+
+
+class Highlight(Overlay):
+    shape: Literal["box", "circle", "spotlight"]
+    element_id: Name | None = None
+    x1: Coord | None = None
+    y1: Coord | None = None
+    x2: Coord | None = None
+    y2: Coord | None = None
+    color: Literal["amber", "blue", "danger"] = "amber"
+    label: str = ""
+    pulse: bool = True
+
+    @model_validator(mode="after")
+    def target(self) -> Self:
+        if not self.element_id and None in (self.x1, self.y1, self.x2, self.y2):
+            raise ValueError("missing bounds")
+        return self
+
+
+class Arrow(Overlay):
+    from_x: Coord
+    from_y: Coord
+    to_x: Coord
+    to_y: Coord
+    label: str = ""
+    color: Color = "amber"
+
+
+class Callout(Overlay):
+    x: Coord
+    y: Coord
+    text: Name
+    style: Literal["info", "step", "warning"] = "info"
+
+
+class DiagramNode(Schema):
+    id: Name
+    label: Name
+    x: Coord | None = None
+    y: Coord | None = None
+    style: str = ""
+    highlight: bool = False
+
+
+class Diagram(Overlay):
+    title: str = ""
+    pos: Point | None = None
+    nodes: list[DiagramNode] = Field(min_length=1)
+    edges: list[Edge]
+
+    @model_validator(mode="after")
+    def graph(self) -> Self:
+        ids = {n.id for n in self.nodes}
+        if len(ids) != len(self.nodes) or any(
+            v not in ids for e in self.edges for v in (getattr(e, "from"), e.to)
+        ):
+            raise ValueError("invalid edges")
+        return self
+
+
+class Draw(Overlay):
+    strokes: list[Stroke] = Field(min_length=1)
+
+
+TOOLS = {
+    **ACTIONS,
+    "batch_actions": Batch,
+    "annotate_highlight": Highlight,
+    "annotate_arrow": Arrow,
+    "annotate_diagram": Diagram,
+    "annotate_callout": Callout,
+    "annotate_draw": Draw,
+    "clear_annotations": schema("Clear", ids=(list[Name], [])),
+    "speak": schema(
+        "Speak", text=Name, priority=(Literal["normal", "urgent"], "normal")
+    ),
+    "task_complete": schema("Complete", summary=Name, keep_annotations=(bool, False)),
+}
+
+
+# The model must explicitly select a public speech tool. Reject even
+# tool arguments that look like scratch work or a pasted reasoning trace.
+PRIVATE_SPEECH = re.compile(
+    r"<[^>]*(?:think|reason|analysis|reflection)|\b(?:analysis|thoughts?|reasoning|plan)\s*:"
+    r"|\b(?:the )?user(?:['’]s| is| said| says| wants| asked| asks| requested| needs| has| would| instructed| wrote| told| meant| likely| may| intends)\b"
+    r"|\b(?:i (?:need to|should|must|will now|can see|think|have to|could|am going to)|let me|let['’]s think|we (?:should|need to)|chain of thought|tool[_ ]call|task_complete|system prompt)\b"
+    r"|(?:^|\n)\s*(?:step \d+|first,|next,|now,|okay,|ok,)|```",
+    re.IGNORECASE,
+)
+
+
+def public_speech(text):
+    if PRIVATE_SPEECH.search(text) or len(text) > 320:
+        return None
+    text = " ".join(text.split())
+    if not text:
+        return None
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    return " ".join(dict.fromkeys(sentences[:2]))
+
+
+def compact_schema(value):
+    if isinstance(value, dict):
+        return {
+            k: compact_schema(v)
+            for k, v in value.items()
+            if not (k == "title" and isinstance(v, str)) and v is not None
+        }
+    if isinstance(value, list):
+        return [compact_schema(v) for v in value]
+    return value
+
+
+@cache
+def catalog(guide):
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": compact_schema(cls.model_json_schema()),
+            },
+        }
+        for name, cls in TOOLS.items()
+        if not guide or name not in (*ACTIONS, "batch_actions")
+    ]
+
+
+def annotation(args, meta):
+    data = args.model_dump(exclude={"id", "ttl_ms"}, exclude_none=True)
+    if isinstance(args, Highlight):
+        bounds = [data.pop(k, None) for k in ("x1", "y1", "x2", "y2")]
+        if key := data.pop("element_id", None):
+            bounds = (
+                next((e.bounds for e in meta.ax_elements if e.id == key), None)
+                if meta
+                else None
+            )
+            if not bounds:
+                raise ValueError("unknown element")
+        data["bounds"] = bounds
+    elif isinstance(args, Arrow):
+        for end in ("from", "to"):
+            data[end] = [data.pop(end + "_x"), data.pop(end + "_y")]
+    elif isinstance(args, Callout):
+        data["pos"] = [data.pop("x"), data.pop("y")]
+    elif isinstance(args, Diagram):
+        first = args.nodes[0]
+        data["pos"] = args.pos or [first.x or 0, first.y or 0]
+        data["nodes"] = [
+            {
+                "id": n.id,
+                "label": n.label,
+                "highlight": n.highlight or n.style == "highlight",
+            }
+            for n in args.nodes
+        ]
+    return data

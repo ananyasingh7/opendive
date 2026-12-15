@@ -1,0 +1,303 @@
+// ABOUTME: `--live-selftest <report>`: drives the real ActionExecutor + AXSnapshotter on this Mac's displays and Calendar
+// ABOUTME: (cursor mapping, type_text into an in-app scratch field, focus_app, AX round trip + survey). Never edits app data.
+
+import AppKit
+import ApplicationServices
+import OpenDiveCore
+import os
+
+@MainActor
+enum LiveSelfTest {
+    struct Request {
+        let reportPath: String
+    }
+
+    private static let log = Logger(subsystem: "com.opendive.app", category: "selftest")
+    private static let marker = "OpenDive selftest"
+
+    /// `--ax-dump <report>`: read-only dump of Calendar's Edit-menu undo/redo titles and every node mentioning an event
+    /// title we care about. Never posts input.
+    static func dumpRequested(from args: [String] = CommandLine.arguments) -> String? {
+        guard let flag = args.firstIndex(of: "--ax-dump"), flag + 1 < args.count else { return nil }
+        return args[flag + 1]
+    }
+
+    static func dumpCalendar(to path: String) {
+        var lines: [String] = []
+        defer { try? (lines.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8) }
+        guard AXIsProcessTrusted(), let cal = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.iCal").first else {
+            lines.append("not trusted or Calendar not running")
+            return
+        }
+        let app = AXUIElementCreateApplication(cal.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        func attr(_ e: AXUIElement, _ a: String) -> AnyObject? {
+            var v: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+        }
+        // Edit menu: "Undo …" / "Redo …" titles reveal what the last operations were.
+        if let bar = attr(app, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() {
+            for top in (attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { // swiftlint:disable:this force_cast
+                guard (attr(top, kAXTitleAttribute) as? String) == "Edit" else { continue }
+                for menu in (attr(top, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                    for item in (attr(menu, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                        let title = attr(item, kAXTitleAttribute) as? String ?? ""
+                        if title.hasPrefix("Undo") || title.hasPrefix("Redo") {
+                            lines.append("menu: \(title) enabled=\(attr(item, kAXEnabledAttribute) as? Bool ?? false)")
+                        }
+                    }
+                }
+            }
+        }
+        var queue: [(AXUIElement, String)] = [(app, "app")]
+        var head = 0
+        while head < queue.count, head < 8000 {
+            let (node, path) = queue[head]
+            head += 1
+            let role = attr(node, kAXRoleAttribute) as? String ?? "?"
+            let texts = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap { attr(node, $0) as? String }
+            if texts.contains(where: { $0.contains("New Event") || $0.contains(marker) }) {
+                var frame = "-"
+                if let p = attr(node, kAXPositionAttribute), let s = attr(node, kAXSizeAttribute) {
+                    var pt = CGPoint.zero, sz = CGSize.zero
+                    AXValueGetValue(p as! AXValue, .cgPoint, &pt) // swiftlint:disable:this force_cast
+                    AXValueGetValue(s as! AXValue, .cgSize, &sz) // swiftlint:disable:this force_cast
+                    frame = "(\(Int(pt.x)),\(Int(pt.y)) \(Int(sz.width))x\(Int(sz.height)))"
+                }
+                lines.append("node \(path)/\(role) frame=\(frame) texts=\(texts.map { String($0.prefix(120)) })")
+            }
+            for child in (attr(node, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                queue.append((child, "\(path)/\(role)"))
+            }
+        }
+        lines.append("walked \(head) nodes")
+    }
+
+    static func request(from args: [String] = CommandLine.arguments) -> Request? {
+        guard let flag = args.firstIndex(of: "--live-selftest"), flag + 1 < args.count else { return nil }
+        return Request(reportPath: args[flag + 1])
+    }
+
+    static func run(_ request: Request) async -> Bool {
+        var lines: [String] = []
+        var failures = 0
+        func note(_ line: String) {
+            lines.append(line)
+            log.notice("\(line, privacy: .public)")
+        }
+        func check(_ ok: Bool, _ line: String) {
+            if !ok { failures += 1 }
+            note("\(ok ? "PASS" : "FAIL") \(line)")
+        }
+        defer { try? (lines.joined(separator: "\n") + "\n").write(toFile: request.reportPath, atomically: true, encoding: .utf8) }
+
+        guard AXIsProcessTrusted() else {
+            check(false, "Accessibility not granted to this OpenDive build")
+            return false
+        }
+        let executor = ActionExecutor()
+        let ax = AXSnapshotter()
+        let previousApp = NSWorkspace.shared.frontmostApplication
+        let savedCursor = CGEvent(source: nil)?.location ?? .zero
+        let displays = DisplayCatalog.all()
+        for d in displays {
+            note("display id=\(d.id) \"\(d.name)\" quartz=\(AppModel.describe(d.quartzBounds)) scale=\(d.scale)")
+        }
+
+        func run(_ actions: [ActionSpec], mapper: CoordinateMapper, speed: SpeedMode = .fastest) async -> ActionResultPayload {
+            let payload = ActionExecutePayload(batchId: UUID().uuidString.lowercased(), speed: speed, stopOnUiChange: false,
+                                               actions: actions)
+            return await executor.execute(payload, mode: .act, mapper: mapper, hooks: ExecutorHooks())
+        }
+        func spec(_ tool: ActionTool, _ args: ActionArgs) -> ActionSpec {
+            ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
+        }
+
+        // 1. Pointer mapping on every display (negative origins included): mouse_move → real cursor position.
+        for d in displays {
+            for (nx, ny) in [(500.0, 500.0), (100.0, 900.0)] {
+                let result = await run([spec(.mouseMove, ActionArgs(x: nx, y: ny))], mapper: d.mapper)
+                let expected = d.mapper.globalPoint(nx: nx, ny: ny)
+                let actual = CGEvent(source: nil)?.location ?? .zero
+                let ok = result.status == .ok && abs(actual.x - expected.x) <= 1.5 && abs(actual.y - expected.y) <= 1.5
+                check(ok, "mouse_move display \(d.id) (\(Int(nx)),\(Int(ny))) expected=(\(Int(expected.x)),\(Int(expected.y))) actual=(\(Int(actual.x)),\(Int(actual.y)))")
+            }
+        }
+        CGWarpMouseCursorPosition(savedCursor)
+
+        // 1b. type_text through the real executor into a native AppKit field in OpenDive's own scratch window (safe: no
+        // other app's data). A ⌘ chord right before typing proves modifier flags never leak into the text.
+        await typingChecks(mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero), check: check) { actions, mapper, speed in
+            await run(actions, mapper: mapper, speed: speed)
+        }
+
+        // 2. focus_app through the real executor.
+        let focus = await run([spec(.focusApp, ActionArgs(appName: "Calendar"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
+        check(focus.status == .ok && frontBundle == "com.apple.iCal", "focus_app Calendar status=\(focus.status.rawValue) frontmost=\(frontBundle) \(focus.elapsedMs)ms")
+
+        // 3. Capture geometry for Calendar's window + AX element round trip (AX frame → 0..1000 → global → hit-test).
+        guard let front = DisplayCatalog.frontmostWindow(),
+              let displayID = DisplayCatalog.displayID(containing: front.bounds, in: displays),
+              let display = displays.first(where: { $0.id == displayID }) else {
+            check(false, "no Calendar window found")
+            return finish(failures: failures, previousApp: previousApp, note: note)
+        }
+        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+        let mapper = CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds)
+        let frame = FrameComposer.targetSize(source: region.size, maxEdge: 1440)
+        let fullFrame = FrameComposer.targetSize(source: display.quartzBounds.size, maxEdge: 1440)
+        note("Calendar window=\(AppModel.describe(front.bounds)) on display \(display.id); capture region=\(AppModel.describe(region)) → frame \(Int(frame.width))x\(Int(frame.height)) (whole display would be \(Int(fullFrame.width))x\(Int(fullFrame.height)))")
+
+        let snapshot = ax.snapshot(display: mapper, blocklist: SensitiveAppBlocklist())
+        let systemWide = AXUIElementCreateSystemWide()
+        var hits = 0, misses = 0
+        for element in snapshot.elements.prefix(60) {
+            guard let live = ax.liveFrame(of: element.id), element.bounds.count == 4 else { continue }
+            let b = element.bounds.map(Double.init)
+            let center = mapper.globalPoint(nx: (b[0] + b[2]) / 2, ny: (b[1] + b[3]) / 2)
+            var hit: AXUIElement?
+            let inside = live.insetBy(dx: -3, dy: -3).contains(center)
+            var hitPID: pid_t = 0
+            if AXUIElementCopyElementAtPosition(systemWide, Float(center.x), Float(center.y), &hit) == .success, let hit {
+                AXUIElementGetPid(hit, &hitPID)
+            }
+            if inside, hitPID == front.pid { hits += 1 } else {
+                misses += 1
+                if misses <= 5 { note("  miss \(element.id) \(element.role) live=\(AppModel.describe(live)) center=(\(Int(center.x)),\(Int(center.y))) hitPID=\(hitPID)") }
+            }
+        }
+        check(hits > 0 && misses <= max(2, hits / 10), "AX round trip: \(hits) elements hit-test back into Calendar at their mapped centre, \(misses) misses (of \(snapshot.elements.count))")
+
+        // 4. Read-only: what ⌘N (as KeyMap encodes it) triggers in Calendar's menus. Creating events is deliberately not
+        // automated here: a cleanup that used undo removed an event that predated the test (see handoff).
+        if let chord = try? KeyMap.chord(["cmd", "n"]) {
+            let item = menuItem(in: AXUIElementCreateApplication(front.pid), commandChar: "N", modifiers: 0)
+            check(chord.keyCode == 45 && chord.modifiers == .command && item != nil,
+                  "⌘N → keyCode \(chord.keyCode.map(String.init) ?? "-") + command; Calendar menu item for ⌘N: \(item ?? "none")")
+        }
+
+        // 5. Read-only AX survey of what the model gets as element_ids in Calendar and Messages (no input posted).
+        surveyAX(app: "Calendar", ax: ax, displays: displays, note: note)
+        let messages = await run([spec(.focusApp, ActionArgs(appName: "Messages"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        if messages.status == .ok { surveyAX(app: "Messages", ax: ax, displays: displays, note: note) }
+        return finish(failures: failures, previousApp: previousApp, note: note)
+    }
+
+    /// Types into a scratch NSTextField at both speeds and compares exactly (incl. shifted punctuation, non-ASCII, emoji,
+    /// Return submit and clear_first).
+    private static func typingChecks(
+        mapper: CoordinateMapper, check: (Bool, String) -> Void,
+        run: (_ actions: [ActionSpec], _ mapper: CoordinateMapper, _ speed: SpeedMode) async -> ActionResultPayload
+    ) async {
+        func spec(_ tool: ActionTool, _ args: ActionArgs) -> ActionSpec {
+            ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
+        }
+        let recorder = SubmitRecorder()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 120), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.title = "OpenDive type_text self-test"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        let field = NSTextField(frame: NSRect(x: 20, y: 40, width: 580, height: 28))
+        field.target = recorder
+        field.action = #selector(SubmitRecorder.submitted(_:))
+        window.contentView?.addSubview(field)
+        window.center()
+        defer { window.orderOut(nil) }
+
+        func prepare(_ initial: String) async -> Bool {
+            field.stringValue = initial
+            recorder.value = nil
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(field)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return NSApp.isActive && window.isKeyWindow
+        }
+
+        // Under InputPolicy.pasteThreshold so it goes through real keystrokes (longer text is pasted with ⌘V, which this
+        // menu-less scratch app cannot handle).
+        let sample = "Lunch @ 12:30? ~$15 (50% off) {ok} [x] <y> a_b+c=d|e/f\\g; \"q\" 'r' `s` - café 🙂"
+        assert(sample.count <= InputPolicy.pasteThreshold)
+        for speed in [SpeedMode.normal, .fastest] {
+            let ready = await prepare("")
+            let started = Date()
+            let result = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])),
+                                    spec(.typeText, ActionArgs(text: sample, submit: true))], mapper, speed)
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let typed = field.stringValue
+            check(ready && result.status == .ok && typed == sample && recorder.value == sample,
+                  "type_text \(speed.rawValue): \(sample.count) chars in \(ms)ms status=\(result.status.rawValue) key=\(ready) " +
+                  "exact=\(typed == sample) submitted=\(recorder.value == sample)" + (typed == sample ? "" : " got=\"\(typed)\""))
+        }
+        let ready = await prepare("stale text")
+        let result = await run([spec(.typeText, ActionArgs(text: "Fresh", clearFirst: true))], mapper, .normal)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check(ready && result.status == .ok && field.stringValue == "Fresh",
+              "type_text clear_first: field=\"\(field.stringValue)\" status=\(result.status.rawValue)")
+        let bad = await run([spec(.keyPress, ActionArgs(keys: ["right+right+down"]))], mapper, .normal)
+        check(bad.status == .error && (bad.error ?? "").contains("Multiple non-modifier keys"),
+              "key_press right+right+down rejected: status=\(bad.status.rawValue) error=\(bad.error ?? "-")")
+    }
+
+    /// Element ids the model would get for the frontmost app: counts per role and every input/control label.
+    /// Static text and values are not reported (they may hold the user's messages).
+    private static func surveyAX(app: String, ax: AXSnapshotter, displays: [DisplayInfo], note: (String) -> Void) {
+        guard let front = DisplayCatalog.frontmostWindow(),
+              let id = DisplayCatalog.displayID(containing: front.bounds, in: displays),
+              let display = displays.first(where: { $0.id == id }) else {
+            note("AX survey \(app): no window")
+            return
+        }
+        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+        let snapshot = ax.snapshot(display: CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds),
+                                   blocklist: SensitiveAppBlocklist())
+        var roles: [String: Int] = [:]
+        for element in snapshot.elements { roles[element.role, default: 0] += 1 }
+        note("AX survey \(front.owner): \(snapshot.elements.count) elements in \(String(format: "%.1f", snapshot.elapsedMs))ms " +
+             "window=\(AppModel.describe(front.bounds)) attached=\(front.attached.count) roles=\(roles.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ","))")
+        for element in snapshot.elements where AXSnapshotter.inputRoles.contains(element.role) || element.role == "AXButton" {
+            note("  \(element.id) \(element.role) label=\(element.label.map { "\"\($0.prefix(40))\"" } ?? "-") bounds=\(element.bounds)")
+        }
+    }
+
+    /// Title of the menu item bound to `commandChar` with `modifiers` (AX encoding: 0 = ⌘ only), read-only.
+    private static func menuItem(in app: AXUIElement, commandChar: String, modifiers: Int) -> String? {
+        func attr(_ e: AXUIElement, _ a: String) -> AnyObject? {
+            var v: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+        }
+        guard let bar = attr(app, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+        var queue: [AXUIElement] = [bar as! AXUIElement] // swiftlint:disable:this force_cast
+        var head = 0
+        while head < queue.count, head < 3000 {
+            let node = queue[head]
+            head += 1
+            if (attr(node, kAXMenuItemCmdCharAttribute) as? String)?.uppercased() == commandChar,
+               (attr(node, kAXMenuItemCmdModifiersAttribute) as? Int ?? -1) == modifiers {
+                return attr(node, kAXTitleAttribute) as? String
+            }
+            queue.append(contentsOf: (attr(node, kAXChildrenAttribute) as? [AXUIElement]) ?? [])
+        }
+        return nil
+    }
+
+    private static func finish(failures: Int, previousApp: NSRunningApplication?, note: (String) -> Void) -> Bool {
+        if let url = previousApp?.bundleURL, previousApp?.bundleIdentifier != "com.apple.iCal" {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        }
+        note(failures == 0 ? "RESULT: all checks passed" : "RESULT: \(failures) check(s) failed")
+        return failures == 0
+    }
+}
+
+/// Target for the scratch field's Return action.
+@MainActor
+private final class SubmitRecorder: NSObject {
+    var value: String?
+    @objc func submitted(_ sender: NSTextField) { value = sender.stringValue }
+}

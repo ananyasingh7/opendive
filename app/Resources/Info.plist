@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ABOUTME: Info.plist for OpenDive.app, copied into the bundle by scripts/bundle.sh. -->
+<!-- ABOUTME: Declares privacy usage strings for Screen Recording, Accessibility and Microphone. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>OpenDive</string>
+	<key>CFBundleExecutable</key>
+	<string>OpenDive</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.opendive.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OpenDive</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OpenDive listens for your voice commands locally. Audio is processed on this Mac with hardware echo cancellation and is never saved to disk.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>OpenDive sees your screen so it can help you act and guide you. Frames stay in memory, sensitive apps are masked, and nothing is written to disk.</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>OpenDive uses Accessibility to read on-screen controls, perform clicks and typing you ask for, and to pause instantly when you move your mouse.</string>
+</dict>
+</plist>

@@ -1,0 +1,2651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenDive — Interactive Design Mockups</title>
+<style>
+  :root {
+    /* Matte graphite neutral ramp */
+    --bg-stage: #0c0d0f;
+    --surface-0: #131417;
+    --surface-1: #1a1c20;
+    --surface-2: #22252b;
+    --surface-3: #2b2f37;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+
+    /* Three text roles */
+    --text-primary: #f3f4f6;
+    --text-secondary: #a1a7b3;
+    --text-muted: #6e7482;
+
+    /* Semantic accents — quiet, calibrated */
+    --accent-act: #3b82f6;
+    --accent-act-soft: rgba(59, 130, 246, 0.16);
+    --accent-listen: #06b6d4;
+    --accent-guide: #d97706;
+    --accent-guide-soft: rgba(217, 119, 6, 0.16);
+    --accent-ok: #10b981;
+    --accent-ok-soft: rgba(16, 185, 129, 0.15);
+    --accent-danger: #ef4444;
+    --accent-danger-soft: rgba(239, 68, 68, 0.15);
+
+    /* Typography */
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
+
+    /* Motion */
+    --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-stage);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  /* ================= PROTOTYPE HARNESS BAR ================= */
+  .proto-bar {
+    height: 44px;
+    background: var(--surface-0);
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 16px;
+    z-index: 1000;
+    position: relative;
+  }
+  .proto-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+  .proto-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: var(--text-primary);
+    color: var(--surface-0);
+    display: grid;
+    place-items: center;
+  }
+  .proto-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    padding-left: 8px;
+    border-left: 1px solid var(--hairline);
+  }
+  .proto-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .proto-tab {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .proto-tab:hover { color: var(--text-primary); background: rgba(255,255,255,0.04); }
+  .proto-tab.active {
+    background: var(--surface-2);
+    color: var(--text-primary);
+    border-color: var(--hairline-strong);
+  }
+  .proto-tab-num {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+  .proto-tab.active .proto-tab-num { color: var(--text-secondary); }
+  .proto-hints {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text-muted);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    background: var(--surface-2);
+    border: 1px solid var(--hairline-strong);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 1px 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* ================= SIMULATED MACOS DESKTOP ================= */
+  .mac-stage {
+    position: relative;
+    height: calc(100vh - 44px);
+    width: 100vw;
+    overflow: hidden;
+    background:
+      radial-gradient(1200px 700px at 78% 18%, rgba(56, 78, 112, 0.34), transparent 65%),
+      radial-gradient(900px 600px at 18% 85%, rgba(44, 52, 68, 0.42), transparent 60%),
+      linear-gradient(160deg, #12151c 0%, #171b24 45%, #111319 100%);
+  }
+
+  /* Perimeter Active Frame (Overlay Window Border) */
+  .edge-frame {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 600;
+    border: 2px solid transparent;
+    box-shadow: inset 0 0 0 0 transparent;
+    transition: border-color 220ms var(--ease), box-shadow 220ms var(--ease), opacity 220ms var(--ease);
+    opacity: 0;
+  }
+  .edge-frame.state-listening {
+    opacity: 1;
+    border-color: rgba(6, 182, 212, 0.65);
+    box-shadow: inset 0 0 24px rgba(6, 182, 212, 0.16);
+  }
+  .edge-frame.state-thinking,
+  .edge-frame.state-acting {
+    opacity: 1;
+    border-color: rgba(59, 130, 246, 0.78);
+    box-shadow: inset 0 0 28px rgba(59, 130, 246, 0.2);
+  }
+  .edge-frame.state-guiding {
+    opacity: 1;
+    border-color: rgba(217, 119, 6, 0.75);
+    box-shadow: inset 0 0 24px rgba(217, 119, 6, 0.16);
+  }
+  .edge-frame.state-paused {
+    opacity: 1;
+    border-color: rgba(217, 119, 6, 0.45);
+    box-shadow: inset 0 0 12px rgba(217, 119, 6, 0.08);
+  }
+  .edge-frame.state-confirm {
+    opacity: 1;
+    border-color: rgba(239, 68, 68, 0.8);
+    box-shadow: inset 0 0 28px rgba(239, 68, 68, 0.2);
+  }
+
+  /* ================= MACOS MENU BAR ================= */
+  .mac-menubar {
+    height: 28px;
+    background: rgba(18, 20, 24, 0.78);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    font-size: 12px;
+    position: relative;
+    z-index: 500;
+  }
+  .menubar-left, .menubar-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .menubar-app { font-weight: 600; color: var(--text-primary); }
+  .menubar-item { color: var(--text-secondary); cursor: default; }
+  .menubar-od-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 120ms var(--ease);
+  }
+  .menubar-od-btn:hover, .menubar-od-btn.open { background: rgba(255,255,255,0.1); }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: background-color 160ms var(--ease);
+  }
+  .status-dot.listening { background: var(--accent-listen); }
+  .status-dot.acting, .status-dot.thinking { background: var(--accent-act); }
+  .status-dot.guiding, .status-dot.paused { background: var(--accent-guide); }
+  .status-dot.confirm { background: var(--accent-danger); }
+
+  .menubar-dropdown {
+    position: absolute;
+    top: 32px;
+    right: 92px;
+    width: 248px;
+    background: rgba(26, 28, 32, 0.96);
+    backdrop-filter: blur(24px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    padding: 6px;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.55);
+    display: none;
+    z-index: 800;
+  }
+  .menubar-dropdown.open { display: block; }
+  .menu-row {
+    width: 100%;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    text-align: left;
+  }
+  .menu-row:hover { background: rgba(255,255,255,0.08); }
+  .menu-sep { height: 1px; background: var(--hairline); margin: 4px 6px; }
+  .menu-meta {
+    padding: 6px 10px 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    justify-content: space-between;
+  }
+
+  /* ================= SIMULATED APP WINDOWS ================= */
+  .desktop-canvas {
+    position: relative;
+    height: calc(100% - 28px);
+    width: 100%;
+  }
+
+  .mac-window {
+    position: absolute;
+    background: #181a1f;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: opacity 180ms var(--ease), transform 180ms var(--ease), border-color 160ms var(--ease);
+  }
+  .mac-window.focused { border-color: rgba(255,255,255,0.2); }
+  .win-titlebar {
+    height: 36px;
+    background: #1e2127;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    flex-shrink: 0;
+  }
+  .traffic-lights {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+  }
+  .tl { width: 11px; height: 11px; border-radius: 50%; }
+  .tl-r { background: #ec6a5e; }
+  .tl-y { background: #f4bf4f; }
+  .tl-g { background: #61c554; }
+  .win-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .win-actions { display: flex; gap: 6px; align-items: center; }
+
+  /* Finder Window */
+  #win-finder { top: 28px; left: 32px; width: 470px; height: 340px; z-index: 10; }
+  .finder-body { display: flex; flex: 1; min-height: 0; }
+  .finder-sidebar {
+    width: 136px;
+    background: #15171b;
+    border-right: 1px solid var(--hairline);
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sb-item {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .sb-item.active { background: rgba(255,255,255,0.08); color: var(--text-primary); }
+  .finder-list { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+  .file-row {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: background-color 120ms var(--ease);
+  }
+  .file-row:hover { background: rgba(255,255,255,0.04); }
+  .file-row.selected { background: var(--accent-act-soft); color: #dbeafe; }
+  .file-row-left { display: flex; align-items: center; gap: 8px; }
+  .file-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .finder-preview {
+    border-top: 1px solid var(--hairline);
+    padding: 10px 14px;
+    background: #14161a;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  /* Mail Window */
+  #win-mail { top: 56px; left: 530px; width: 520px; height: 390px; z-index: 20; }
+  .mail-header {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mail-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .mail-field:last-child { border-bottom: none; padding-bottom: 0; }
+  .mail-label { width: 52px; color: var(--text-muted); }
+  .mail-val { color: var(--text-primary); flex: 1; }
+  .mail-body {
+    flex: 1;
+    padding: 14px 16px;
+    color: var(--text-primary);
+    font-size: 13px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    outline: none;
+    background: transparent;
+    border: none;
+    resize: none;
+    font-family: var(--font-sans);
+  }
+  .mail-footer {
+    height: 44px;
+    padding: 0 14px;
+    border-top: 1px solid var(--hairline);
+    background: #1b1e24;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* 1Password Window (for Privacy Masking Demo) */
+  #win-1password {
+    top: 392px;
+    left: 48px;
+    width: 410px;
+    height: 224px;
+    z-index: 15;
+    display: none;
+  }
+  #win-1password.visible { display: flex; }
+  .vault-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .vault-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 10px;
+    background: #131519;
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+  }
+  .vault-k { font-size: 11px; color: var(--text-muted); }
+  .vault-v { font-family: var(--font-mono); font-size: 12px; color: var(--text-primary); }
+
+  /* Photo Editor Window (for Guide/Teach Mode) */
+  #win-studio {
+    top: 32px;
+    left: 120px;
+    width: 820px;
+    height: 480px;
+    z-index: 25;
+    display: none;
+  }
+  #win-studio.visible { display: flex; }
+  .studio-layout { display: flex; flex: 1; min-height: 0; }
+  .studio-tools {
+    width: 48px;
+    background: #14161a;
+    border-right: 1px solid var(--hairline);
+    padding: 10px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .tool-sq {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .tool-sq.active { background: var(--surface-2); color: var(--text-primary); border-color: var(--hairline-strong); }
+  .studio-canvas {
+    flex: 1;
+    background: #111317;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+  }
+  .studio-artboard {
+    width: 420px;
+    height: 290px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline-strong);
+    background:
+      linear-gradient(180deg, #273449 0%, #1d2636 52%, #151b26 100%);
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+  }
+  .art-horizon {
+    position: absolute;
+    bottom: 0; left: 0; right: 0; height: 112px;
+    background: linear-gradient(180deg, #1b2434 0%, #10151f 100%);
+    border-top: 1px solid rgba(255,255,255,0.1);
+  }
+  .art-sun {
+    position: absolute;
+    top: 72px; left: 175px;
+    width: 68px; height: 68px;
+    border-radius: 50%;
+    background: #e5c39c;
+    opacity: 0.9;
+  }
+  .art-badge {
+    position: absolute;
+    bottom: 14px; left: 16px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: rgba(255,255,255,0.72);
+  }
+  .studio-inspector {
+    width: 230px;
+    background: #16181d;
+    border-left: 1px solid var(--hairline);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .insp-sec-title { font-size: 11.5px; font-weight: 500; color: var(--text-secondary); margin-bottom: 6px; }
+  .layer-row {
+    height: 32px;
+    padding: 0 8px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .layer-row.active { background: var(--surface-2); color: var(--text-primary); }
+  .select-fake {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline-strong);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  /* Buttons */
+  .btn {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 7px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-2);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background-color 120ms var(--ease), border-color 120ms var(--ease), transform 80ms var(--ease);
+  }
+  .btn:hover { background: var(--surface-3); }
+  .btn:active { transform: scale(0.98); }
+  .btn-primary {
+    background: var(--text-primary);
+    color: #111215;
+    border-color: transparent;
+  }
+  .btn-primary:hover { background: #e2e5ea; }
+  .btn-accent {
+    background: var(--accent-act);
+    color: #ffffff;
+    border-color: transparent;
+  }
+  .btn-accent:hover { background: #2563eb; }
+  .btn-danger {
+    background: var(--accent-danger);
+    color: #ffffff;
+    border-color: transparent;
+  }
+  .btn-danger:hover { background: #dc2626; }
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-secondary);
+  }
+  .btn-ghost:hover { background: rgba(255,255,255,0.06); color: var(--text-primary); }
+
+  /* ================= ONBOARDING & SETTINGS MODAL WINDOWS ================= */
+  .center-modal-wrap {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 11, 14, 0.56);
+    backdrop-filter: blur(6px);
+    z-index: 450;
+    padding: 24px;
+  }
+  .center-modal-wrap.open { display: flex; }
+
+  .native-sheet {
+    width: 620px;
+    max-width: 100%;
+    background: var(--surface-1);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 16px;
+    box-shadow: 0 28px 70px rgba(0,0,0,0.65);
+    overflow: hidden;
+  }
+  .sheet-header {
+    padding: 20px 24px 16px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sheet-title { font-size: 16px; font-weight: 500; color: var(--text-primary); }
+  .sheet-sub { font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; }
+  .sheet-body { padding: 16px 24px 20px; display: flex; flex-direction: column; gap: 12px; max-height: 68vh; overflow-y: auto; }
+  .sheet-footer {
+    padding: 14px 24px;
+    border-top: 1px solid var(--hairline);
+    background: var(--surface-0);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface-0);
+    border: 1px solid var(--hairline);
+    gap: 12px;
+  }
+  .check-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .check-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .check-icon.ok { background: var(--accent-ok-soft); color: var(--accent-ok); }
+  .check-name { font-size: 13px; font-weight: 500; color: var(--text-primary); }
+  .check-desc { font-size: 11.5px; color: var(--text-muted); margin-top: 1px; }
+
+  .input-field {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-1);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+  }
+  .input-field:focus { border-color: var(--accent-act); }
+
+  .progress-track {
+    width: 140px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--accent-act);
+    width: 0%;
+    transition: width 180ms linear;
+  }
+
+  /* Settings Grid */
+  .settings-sheet { width: 720px; }
+  .settings-grid { display: grid; grid-template-columns: 184px 1fr; min-height: 410px; }
+  .settings-nav {
+    background: var(--surface-0);
+    border-right: 1px solid var(--hairline);
+    padding: 12px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .snav-item {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .snav-item.active { background: var(--surface-2); color: var(--text-primary); }
+  .settings-pane { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .setting-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .setting-label { font-size: 13px; font-weight: 500; color: var(--text-primary); }
+  .setting-help { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+
+  /* Toggle Switch */
+  .switch {
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: var(--surface-3);
+    border: 1px solid var(--hairline-strong);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms var(--ease);
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 14px; height: 14px;
+    border-radius: 50%;
+    background: var(--text-primary);
+    transition: transform 140ms var(--ease);
+  }
+  .switch.on { background: var(--accent-act); border-color: transparent; }
+  .switch.on::after { transform: translateX(16px); }
+
+  /* ================= OVERLAY LAYER (ANNOTATIONS, CURSOR, HUD) ================= */
+  .overlay-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 520;
+    overflow: hidden;
+  }
+
+  /* AI Cursor + Click Ripple */
+  .ai-cursor {
+    position: absolute;
+    top: 0; left: 0;
+    transform: translate(-100px, -100px);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 560;
+    transition: transform 180ms var(--ease), opacity 160ms var(--ease);
+  }
+  .ai-cursor.fastest { transition: transform 48ms linear, opacity 120ms var(--ease); }
+  .ai-cursor.visible { opacity: 1; }
+  .ai-cursor-tag {
+    position: absolute;
+    top: 18px; left: 14px;
+    background: var(--accent-act);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 5px;
+    white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+  }
+  .click-ripple {
+    position: absolute;
+    width: 36px;
+    height: 36px;
+    margin-left: -18px;
+    margin-top: -18px;
+    border-radius: 50%;
+    border: 2px solid var(--accent-act);
+    pointer-events: none;
+    animation: rippleOut 460ms var(--ease) forwards;
+    z-index: 555;
+  }
+  @keyframes rippleOut {
+    0% { transform: scale(0.3); opacity: 0.95; }
+    100% { transform: scale(1.8); opacity: 0; }
+  }
+
+  /* Annotations */
+  .ann-spotlight-mask {
+    position: absolute;
+    inset: 0;
+    background: rgba(8, 10, 14, 0.52);
+    opacity: 0;
+    transition: opacity 220ms var(--ease);
+  }
+  .ann-spotlight-mask.visible { opacity: 1; }
+
+  .ann-box {
+    position: absolute;
+    border: 2px solid var(--accent-guide);
+    border-radius: 10px;
+    background: rgba(217, 119, 6, 0.1);
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
+    transition: opacity 180ms var(--ease);
+  }
+  .ann-box.circle { border-radius: 999px; }
+  .ann-box.danger { border-color: var(--accent-danger); background: rgba(239, 68, 68, 0.12); }
+  .ann-box.blue { border-color: var(--accent-act); background: rgba(59, 130, 246, 0.1); }
+  .ann-box-label {
+    position: absolute;
+    top: -26px; left: 0;
+    background: #1a1c20;
+    border: 1px solid var(--accent-guide);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .ann-box.danger .ann-box-label { border-color: var(--accent-danger); }
+
+  .ann-callout {
+    position: absolute;
+    background: rgba(22, 24, 29, 0.94);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--hairline-strong);
+    border-left: 3px solid var(--accent-guide);
+    border-radius: 9px;
+    padding: 8px 12px;
+    max-width: 240px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.48);
+  }
+  .ann-callout-step { font-family: var(--font-mono); font-size: 10.5px; color: var(--accent-guide); margin-bottom: 2px; }
+  .ann-callout-text { font-size: 12px; color: var(--text-primary); }
+
+  .ann-diagram {
+    position: absolute;
+    background: rgba(20, 22, 26, 0.94);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: 0 16px 36px rgba(0,0,0,0.52);
+  }
+  .ann-diagram-title { font-size: 11px; color: var(--text-muted); margin-bottom: 8px; }
+  .diag-flow { display: flex; align-items: center; gap: 8px; }
+  .diag-node {
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline-strong);
+    font-size: 11.5px;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+  .diag-node.hi { border-color: var(--accent-guide); background: var(--accent-guide-soft); }
+
+  /* AX Tree Overlay Boxes (Privacy & Vision Inspector) */
+  .ax-box {
+    position: absolute;
+    border: 1px dashed rgba(59, 130, 246, 0.72);
+    border-radius: 4px;
+    pointer-events: none;
+  }
+  .ax-tag {
+    position: absolute;
+    top: -15px; left: -1px;
+    background: #1d4ed8;
+    color: #fff;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 3px;
+  }
+
+  /* Redaction Mask on 1Password */
+  .redact-mask {
+    position: absolute;
+    inset: 0;
+    background: #0d0e11;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    z-index: 40;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 12px;
+  }
+  .redact-mask.active { display: flex; }
+  .redact-label {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  /* ================= SAFETY HUDS (COUNTDOWN & CONFIRMATION) ================= */
+  .safety-hud {
+    position: absolute;
+    pointer-events: auto;
+    background: rgba(22, 24, 29, 0.97);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 14px;
+    box-shadow: 0 24px 56px rgba(0, 0, 0, 0.68);
+    padding: 16px;
+    width: 348px;
+    display: none;
+    z-index: 650;
+  }
+  .safety-hud.open { display: block; }
+  .safety-hud.high { border-color: rgba(239, 68, 68, 0.55); }
+  .safety-hud.medium { border-color: rgba(217, 119, 6, 0.55); }
+  .safety-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .safety-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+  .safety-badge.high { background: var(--accent-danger-soft); color: #fca5a5; }
+  .safety-badge.medium { background: var(--accent-guide-soft); color: #fcd34d; }
+  .safety-title { font-size: 14px; font-weight: 500; color: var(--text-primary); margin-bottom: 4px; }
+  .safety-desc { font-size: 12px; color: var(--text-secondary); margin-bottom: 12px; }
+  .safety-summary {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-primary);
+    background: var(--surface-0);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 12px;
+  }
+  .countdown-bar {
+    height: 4px;
+    background: var(--surface-3);
+    border-radius: 2px;
+    overflow: hidden;
+    margin-bottom: 12px;
+  }
+  .countdown-fill {
+    height: 100%;
+    background: var(--accent-guide);
+    width: 100%;
+    transition: width 80ms linear;
+  }
+  .safety-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  /* User Takeover Chip */
+  .takeover-chip {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(22, 24, 29, 0.94);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(217, 119, 6, 0.55);
+    border-radius: 10px;
+    padding: 8px 12px;
+    display: none;
+    align-items: center;
+    gap: 12px;
+    z-index: 660;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.48);
+  }
+  .takeover-chip.open { display: flex; }
+
+  /* ================= FLOATING CONTROL PILL & TRANSCRIPT DRAWER ================= */
+  .pill-dock {
+    position: absolute;
+    bottom: 76px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    z-index: 700;
+    transition: opacity 180ms var(--ease), transform 180ms var(--ease);
+  }
+  .pill-dock.hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, 14px);
+  }
+
+  /* Transcript Drawer */
+  .transcript-drawer {
+    width: 660px;
+    max-width: calc(100vw - 32px);
+    background: rgba(20, 22, 26, 0.94);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 14px;
+    box-shadow: 0 22px 54px rgba(0,0,0,0.58);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .transcript-drawer.open { display: flex; }
+  .drawer-head {
+    height: 36px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .drawer-body {
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg { display: flex; flex-direction: column; gap: 3px; }
+  .msg-meta { font-size: 11px; color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
+  .msg-text { font-size: 12.5px; color: var(--text-primary); }
+  .msg.user .msg-text { color: #dbeafe; }
+  .tool-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    width: fit-content;
+  }
+  .drawer-foot {
+    height: 32px;
+    padding: 0 14px;
+    border-top: 1px solid var(--hairline);
+    background: var(--surface-0);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Floating Pill */
+  .floating-pill {
+    height: 48px;
+    padding: 0 8px 0 10px;
+    background: rgba(22, 24, 29, 0.94);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 24px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.6);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .waveform {
+    display: flex;
+    align-items: center;
+    gap: 2.5px;
+    height: 24px;
+    padding: 0 6px;
+  }
+  .wf-bar {
+    width: 2.5px;
+    height: 6px;
+    border-radius: 2px;
+    background: var(--accent-listen);
+    transition: height 90ms linear, background-color 160ms var(--ease);
+  }
+  .pill-state-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    min-width: 62px;
+  }
+  .pill-input {
+    width: 224px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 16px;
+    border: 1px solid var(--hairline);
+    background: rgba(255,255,255,0.04);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .pill-input:focus { border-color: rgba(255,255,255,0.22); background: rgba(255,255,255,0.07); }
+  .pill-input::placeholder { color: var(--text-muted); }
+
+  .seg-control {
+    display: flex;
+    background: var(--surface-0);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    padding: 2px;
+    height: 28px;
+  }
+  .seg-btn {
+    padding: 0 9px;
+    border-radius: 11px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms var(--ease), color 120ms var(--ease);
+  }
+  .seg-btn.active { background: var(--surface-3); color: var(--text-primary); }
+  .seg-btn.active.guide { background: var(--accent-guide-soft); color: #fcd34d; }
+  .seg-btn.active.fastest { background: var(--accent-act-soft); color: #93c5fd; }
+
+  .pill-icon-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 120ms var(--ease), color 120ms var(--ease);
+  }
+  .pill-icon-btn:hover { background: rgba(255,255,255,0.08); color: var(--text-primary); }
+  .pill-icon-btn.active { background: var(--surface-3); color: var(--text-primary); }
+  .pill-icon-btn.stop { background: var(--accent-danger-soft); color: #f87171; }
+  .pill-icon-btn.stop:hover { background: var(--accent-danger); color: #fff; }
+
+  .pill-sep { width: 1px; height: 20px; background: var(--hairline); }
+
+  /* ================= CONTEXTUAL SCENARIO INSPECTOR CARD ================= */
+  .scenario-card {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    width: 296px;
+    background: rgba(20, 22, 26, 0.92);
+    backdrop-filter: blur(20px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    padding: 14px;
+    z-index: 420;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sc-head { display: flex; align-items: center; justify-content: space-between; }
+  .sc-title { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
+  .sc-step { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+  .sc-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.45; }
+  .sc-actions { display: flex; flex-direction: column; gap: 6px; }
+  .sc-actions .btn { justify-content: flex-start; width: 100%; }
+
+  /* Vision PiP Preview (Flow 7) */
+  .vision-pip {
+    position: absolute;
+    bottom: 142px;
+    right: 16px;
+    width: 310px;
+    background: var(--surface-0);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    overflow: hidden;
+    display: none;
+    z-index: 430;
+    box-shadow: 0 18px 44px rgba(0,0,0,0.55);
+  }
+  .vision-pip.open { display: block; }
+  .pip-head {
+    height: 30px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .pip-body { padding: 10px; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 6px; }
+  .pip-stat { display: flex; justify-content: space-between; color: var(--text-muted); }
+  .pip-stat span:last-child { color: var(--text-primary); }
+
+  /* ================= MACOS DOCK ================= */
+  .mac-dock {
+    position: absolute;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    height: 52px;
+    padding: 0 10px;
+    background: rgba(24, 26, 31, 0.72);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    z-index: 400;
+  }
+  .dock-app {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    position: relative;
+    transition: transform 120ms var(--ease), background-color 120ms var(--ease);
+  }
+  .dock-app:hover { transform: translateY(-3px); background: var(--surface-3); color: var(--text-primary); }
+  .dock-app.opendive { background: var(--text-primary); color: #111215; border-color: transparent; }
+  .dock-dot {
+    position: absolute;
+    bottom: -6px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    opacity: 0;
+  }
+  .dock-app.running .dock-dot { opacity: 1; }
+  .dock-sep { width: 1px; height: 26px; background: var(--hairline); margin: 0 2px; }
+
+  /* Toast */
+  .toast {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    background: rgba(22, 24, 29, 0.95);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 9px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--text-primary);
+    z-index: 900;
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  svg.ico { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+</style>
+</head>
+<body>
+
+<!-- ==================== PROTOTYPE TOP BAR ==================== -->
+<header class="proto-bar">
+  <div class="proto-brand">
+    <div class="proto-mark">
+      <svg class="ico" style="width:12px;height:12px" viewBox="0 0 24 24"><path d="M12 3l8 16-8-4-8 4z"/></svg>
+    </div>
+    <span>OpenDive</span>
+    <span class="proto-tag">Interactive Spec Mockup · deepseek-v4.1-flash-1214</span>
+  </div>
+
+  <nav class="proto-tabs" id="protoTabs">
+    <button class="proto-tab" data-flow="onboarding"><span class="proto-tab-num">01</span>Onboarding</button>
+    <button class="proto-tab" data-flow="launch"><span class="proto-tab-num">02</span>Launch</button>
+    <button class="proto-tab active" data-flow="act"><span class="proto-tab-num">03</span>Act mode</button>
+    <button class="proto-tab" data-flow="guide"><span class="proto-tab-num">04</span>Guide &amp; overlays</button>
+    <button class="proto-tab" data-flow="takeover"><span class="proto-tab-num">05</span>Takeover &amp; kill</button>
+    <button class="proto-tab" data-flow="safety"><span class="proto-tab-num">06</span>Safety gates</button>
+    <button class="proto-tab" data-flow="privacy"><span class="proto-tab-num">07</span>Privacy &amp; settings</button>
+  </nav>
+
+  <div class="proto-hints">
+    <span><kbd>⌥</kbd> <kbd>Space</kbd> toggle</span>
+    <span><kbd>Esc</kbd> × 2 kill</span>
+  </div>
+</header>
+
+<!-- ==================== SIMULATED MACOS STAGE ==================== -->
+<main class="mac-stage" id="macStage">
+
+  <!-- Screen-Edge Active Glow Frame -->
+  <div class="edge-frame" id="edgeFrame"></div>
+
+  <!-- macOS Menu Bar -->
+  <div class="mac-menubar">
+    <div class="menubar-left">
+      <svg class="ico" style="width:14px;height:14px;fill:currentColor;stroke:none" viewBox="0 0 24 24"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3.1 2.4-1.3 0-1.8-.8-3.3-.8-1.5 0-2 .8-3.3.8-1.3 0-2.3-1.3-3.1-2.5C4.2 17 3 12.4 4.7 9.5c.8-1.4 2.3-2.3 4-2.3 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.7-.9.6 0 2.4.3 3.6 1.9-.1.1-2.1 1.2-2.1 3.7 0 2.9 2.5 3.9 2.6 3.9-.1.2-.4 1.4-1.1 2.8zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>
+      <span class="menubar-app" id="menubarActiveApp">Mail</span>
+      <span class="menubar-item">File</span>
+      <span class="menubar-item">Edit</span>
+      <span class="menubar-item">View</span>
+      <span class="menubar-item">Window</span>
+    </div>
+    <div class="menubar-right">
+      <button class="menubar-od-btn" id="menubarOdBtn" title="OpenDive Menu Bar">
+        <span class="status-dot" id="menubarDot"></span>
+        <span>OpenDive</span>
+      </button>
+      <span class="menubar-item" id="menubarDisplay">Studio Display</span>
+      <span class="menubar-item" style="font-variant-numeric:tabular-nums">Mon 3:21 PM</span>
+    </div>
+  </div>
+
+  <!-- Menu Bar Dropdown -->
+  <div class="menubar-dropdown" id="menubarDropdown">
+    <div class="menu-meta">
+      <span id="menuStatusText">Idle · Ready</span>
+      <span style="font-family:var(--font-mono)">127.0.0.1</span>
+    </div>
+    <div class="menu-sep"></div>
+    <button class="menu-row" id="menuToggleSession">
+      <span id="menuToggleLabel">Start OpenDive</span>
+      <kbd>⌥ Space</kbd>
+    </button>
+    <button class="menu-row" id="menuSwitchMode">
+      <span>Switch Act / Guide mode</span>
+      <span style="color:var(--text-muted);font-size:11px" id="menuModeVal">Act</span>
+    </button>
+    <div class="menu-sep"></div>
+    <button class="menu-row" id="menuOpenSettings">
+      <span>Settings</span>
+      <kbd>⌘ ,</kbd>
+    </button>
+    <button class="menu-row" id="menuOpenOnboarding">
+      <span>Permissions &amp; Setup</span>
+    </button>
+  </div>
+
+  <!-- Desktop Canvas -->
+  <div class="desktop-canvas" id="desktopCanvas">
+    <div class="toast" id="toast"></div>
+
+    <!-- Takeover Chip -->
+    <div class="takeover-chip" id="takeoverChip">
+      <span class="status-dot paused"></span>
+      <span style="font-size:12.5px;color:var(--text-primary)">You have control — physical mouse movement paused OpenDive</span>
+      <button class="btn btn-primary" style="height:24px;padding:0 10px" id="resumeTakeoverBtn">Resume</button>
+      <button class="btn btn-ghost" style="height:24px;padding:0 8px" id="stopTakeoverBtn">End</button>
+    </div>
+
+    <!-- ========== SIMULATED MAC WINDOW 1: FINDER ========== -->
+    <section class="mac-window" id="win-finder" data-ax-app="Finder">
+      <div class="win-titlebar">
+        <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+        <span class="win-title">Finder — Launch Docs</span>
+        <div class="win-actions">
+          <button class="btn btn-ghost" style="height:22px;padding:0 6px;font-size:11px" id="finderTrashBtn">Move to Trash</button>
+        </div>
+      </div>
+      <div class="finder-body">
+        <aside class="finder-sidebar">
+          <div class="sb-item">Recents</div>
+          <div class="sb-item">Desktop</div>
+          <div class="sb-item active">Launch Docs</div>
+          <div class="sb-item">Downloads</div>
+          <div class="sb-item">Trash</div>
+        </aside>
+        <div class="finder-list">
+          <div class="file-row" id="file-q4" data-ax="e1">
+            <div class="file-row-left">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>Q4-Launch-Plan.md</span>
+            </div>
+            <span class="file-meta">14 KB</span>
+          </div>
+          <div class="file-row" id="file-pricing" data-ax="e2">
+            <div class="file-row-left">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>Pricing-Matrix-v2.csv</span>
+            </div>
+            <span class="file-meta">42 KB</span>
+          </div>
+          <div class="file-row" id="file-draft1" data-ax="e3">
+            <div class="file-row-left">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>old-draft-oct.md</span>
+            </div>
+            <span class="file-meta">8 KB</span>
+          </div>
+          <div class="file-row" id="file-assets" data-ax="e4">
+            <div class="file-row-left">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span>Press-Assets</span>
+            </div>
+            <span class="file-meta">6 items</span>
+          </div>
+        </div>
+      </div>
+      <div class="finder-preview" id="finderPreview">
+        <span>Preview: Q4-Launch-Plan.md</span>
+        <span style="font-family:var(--font-mono);color:var(--text-primary)">Release date: Dec 18, 2026</span>
+      </div>
+    </section>
+
+    <!-- ========== SIMULATED MAC WINDOW 2: MAIL ========== -->
+    <section class="mac-window focused" id="win-mail" data-ax-app="Mail">
+      <div class="win-titlebar">
+        <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+        <span class="win-title">Mail — New Message</span>
+        <div class="win-actions">
+          <span style="font-size:11px;color:var(--text-muted)">Draft saved</span>
+        </div>
+      </div>
+      <div class="mail-header">
+        <div class="mail-field"><span class="mail-label">To</span><span class="mail-val" data-ax="e5">launch-team@acme.dev</span></div>
+        <div class="mail-field"><span class="mail-label">Subject</span><span class="mail-val" id="mailSubject" data-ax="e6">Q4 launch schedule confirmation</span></div>
+      </div>
+      <textarea class="mail-body" id="mailBody" data-ax="e7">Hi team,
+
+Here is the final schedule update ahead of our Q4 release. Let me know if any asset links need adjustment before Thursday morning.
+
+— Ananya</textarea>
+      <div class="mail-footer">
+        <span style="font-size:11.5px;color:var(--text-muted)" id="mailStatus">Ready to send</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="mailDiscardBtn" data-ax="e8">Discard</button>
+          <button class="btn btn-accent" id="mailSendBtn" data-ax="e9">
+            <svg class="ico" style="width:14px;height:14px" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            Send
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== SIMULATED MAC WINDOW 3: 1PASSWORD (PRIVACY DEMO) ========== -->
+    <section class="mac-window" id="win-1password" data-ax-app="1Password">
+      <div class="win-titlebar">
+        <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+        <span class="win-title">1Password — Personal Vault</span>
+        <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted)">Blocklisted</span>
+      </div>
+      <div class="vault-body">
+        <div class="vault-row">
+          <div><div class="vault-k">Production AWS Root</div><div class="vault-v">AKIA••••••••492K</div></div>
+          <span style="font-size:11px;color:var(--text-muted)">Copy</span>
+        </div>
+        <div class="vault-row">
+          <div><div class="vault-k">OpenRouter API Key</div><div class="vault-v">sk-or-v1-••••••••9a3f</div></div>
+          <span style="font-size:11px;color:var(--text-muted)">Copy</span>
+        </div>
+      </div>
+      <div class="redact-mask" id="redactMask">
+        <svg class="ico" style="width:20px;height:20px;color:#f87171" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span class="redact-label">[REDACTED: 1Password — Sensitive App Blocklist]</span>
+        <span style="font-size:11px;color:var(--text-muted)">Masked in ScreenCaptureKit pixel buffer · AX tree withheld</span>
+      </div>
+    </section>
+
+    <!-- ========== SIMULATED MAC WINDOW 4: PHOTO STUDIO (GUIDE MODE) ========== -->
+    <section class="mac-window" id="win-studio" data-ax-app="Studio">
+      <div class="win-titlebar">
+        <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+        <span class="win-title">Studio — hero-banner.pxd</span>
+        <div class="win-actions">
+          <button class="btn btn-primary" id="studioExportBtn" style="height:24px;font-size:11.5px">Export</button>
+        </div>
+      </div>
+      <div class="studio-layout">
+        <div class="studio-tools">
+          <div class="tool-sq active" title="Move"><svg class="ico" viewBox="0 0 24 24"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg></div>
+          <div class="tool-sq" title="Crop"><svg class="ico" viewBox="0 0 24 24"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"/><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"/></svg></div>
+          <div class="tool-sq" title="Color"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg></div>
+        </div>
+        <div class="studio-canvas">
+          <div class="studio-artboard" id="studioArtboard">
+            <div class="art-sun"></div>
+            <div class="art-horizon"></div>
+            <span class="art-badge">2560 × 1440 · Display P3</span>
+          </div>
+        </div>
+        <div class="studio-inspector">
+          <div>
+            <div class="insp-sec-title">Layers</div>
+            <div class="layer-row active" id="layerHero"><span>Hero gradient</span><span style="font-family:var(--font-mono);font-size:10.5px">100%</span></div>
+            <div class="layer-row" id="layerHorizon"><span>Horizon mask</span><span style="font-family:var(--font-mono);font-size:10.5px">84%</span></div>
+            <div class="layer-row"><span>Typography</span><span style="font-family:var(--font-mono);font-size:10.5px">100%</span></div>
+          </div>
+          <div>
+            <div class="insp-sec-title">Blend mode</div>
+            <div class="select-fake" id="blendSelect">
+              <span id="blendValue">Normal</span>
+              <svg class="ico" style="width:13px;height:13px" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </div>
+          </div>
+          <div>
+            <div class="insp-sec-title">Format</div>
+            <div class="select-fake"><span>WebP (Lossless)</span><svg class="ico" style="width:13px;height:13px" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== OVERLAY LAYER (TRANSPARENT CLICK-THROUGH WINDOW) ========== -->
+    <div class="overlay-layer" id="overlayLayer">
+      <div class="ann-spotlight-mask" id="spotlightMask"></div>
+      <div id="annotationsRoot"></div>
+      <div id="axOverlayRoot"></div>
+
+      <!-- Animated AI Cursor -->
+      <div class="ai-cursor" id="aiCursor">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="#ffffff" stroke="#111215" stroke-width="1.8">
+          <path d="M4 3l7.2 17 2.5-6.8L20.5 11 4 3z"/>
+        </svg>
+        <div class="ai-cursor-tag">OpenDive</div>
+      </div>
+    </div>
+
+    <!-- ========== SAFETY HUD: MEDIUM-RISK 3s COUNTDOWN ========== -->
+    <div class="safety-hud medium" id="mediumHud" style="top:110px;left:220px">
+      <div class="safety-head">
+        <span class="safety-badge medium">Medium risk · Countdown</span>
+        <span style="font-family:var(--font-mono);font-size:12px;color:#fcd34d;font-variant-numeric:tabular-nums" id="countdownClock">3.0s</span>
+      </div>
+      <div class="safety-title">Move file to Trash</div>
+      <div class="safety-desc">Executing automatically unless canceled or mouse moves.</div>
+      <div class="safety-summary">mouse_click(element_id="e3") → Move "old-draft-oct.md" to Trash</div>
+      <div class="countdown-bar"><div class="countdown-fill" id="countdownFill"></div></div>
+      <div class="safety-actions">
+        <button class="btn" id="cancelMediumBtn">Cancel</button>
+        <button class="btn btn-primary" id="runNowMediumBtn">Execute now</button>
+      </div>
+    </div>
+
+    <!-- ========== SAFETY HUD: HIGH-RISK EXPLICIT CONFIRMATION ========== -->
+    <div class="safety-hud high" id="highHud" style="top:210px;left:560px">
+      <div class="safety-head">
+        <span class="safety-badge high">High risk · Approval required</span>
+        <kbd>Esc</kbd>
+      </div>
+      <div class="safety-title">Send email externally</div>
+      <div class="safety-desc">Sending messages cannot be undone. Say "Yes, send it" or click Approve.</div>
+      <div class="safety-summary">mouse_click(element_id="e9") → Send to launch-team@acme.dev</div>
+      <div class="safety-actions">
+        <button class="btn" id="denyHighBtn">Deny</button>
+        <button class="btn btn-danger" id="approveHighBtn">Approve &amp; Send</button>
+      </div>
+    </div>
+
+    <!-- ========== CONTEXTUAL SCENARIO INSPECTOR CARD ========== -->
+    <aside class="scenario-card" id="scenarioCard">
+      <div class="sc-head">
+        <span class="sc-title" id="scTitle">Act mode</span>
+        <span class="sc-step" id="scStep">Flow 03</span>
+      </div>
+      <p class="sc-desc" id="scDesc"></p>
+      <div class="sc-actions" id="scActions"></div>
+    </aside>
+
+    <!-- Vision Inspector PiP (Flow 07) -->
+    <div class="vision-pip" id="visionPip">
+      <div class="pip-head">
+        <span>What DeepSeek receives</span>
+        <span style="font-family:var(--font-mono);color:var(--accent-ok)">Clean frame</span>
+      </div>
+      <div class="pip-body">
+        <div class="pip-stat"><span>SCContentFilter</span><span>Excludes OpenDive.app</span></div>
+        <div class="pip-stat"><span>Resolution</span><span>1440×900 WebP q=80</span></div>
+        <div class="pip-stat"><span>Redacted apps</span><span style="color:#f87171">1Password (masked)</span></div>
+        <div class="pip-stat"><span>AX elements</span><span>9 grounded IDs (e1..e9)</span></div>
+        <div class="pip-stat"><span>Media on disk</span><span>0 bytes (RAM only)</span></div>
+      </div>
+    </div>
+
+    <!-- ========== FLOATING CONTROL PILL + TRANSCRIPT DRAWER ========== -->
+    <div class="pill-dock" id="pillDock">
+      <!-- Expandable Transcript Drawer -->
+      <div class="transcript-drawer" id="transcriptDrawer">
+        <div class="drawer-head">
+          <span>Session transcript · <span style="font-family:var(--font-mono);color:var(--text-primary)">deepseek/deepseek-v4.1-flash-1214</span></span>
+          <span style="color:var(--text-muted)">Ephemeral RAM only</span>
+        </div>
+        <div class="drawer-body" id="transcriptBody"></div>
+        <div class="drawer-foot">
+          <span id="telemetryTokens">Tokens: 1,420 in · 184 out (78% cached)</span>
+          <span id="telemetryCost">Est. $0.0004 · 340 ms TTFT</span>
+        </div>
+      </div>
+
+      <!-- Floating Control Pill -->
+      <div class="floating-pill" id="floatingPill">
+        <div class="waveform" id="waveform" title="Live local Silero VAD + VoiceProcessingIO AEC">
+          <div class="wf-bar"></div><div class="wf-bar"></div><div class="wf-bar"></div><div class="wf-bar"></div><div class="wf-bar"></div>
+        </div>
+        <span class="pill-state-label" id="pillStateLabel">Listening</span>
+
+        <input class="pill-input" id="pillInput" placeholder="Speak or type a command…" autocomplete="off" />
+
+        <div class="seg-control" title="Act mode controls input; Guide mode annotates only">
+          <button class="seg-btn active" id="modeActBtn">Act</button>
+          <button class="seg-btn" id="modeGuideBtn">Guide</button>
+        </div>
+
+        <div class="seg-control" title="Normal: medium reasoning; Fastest: non-thinking + batched actions">
+          <button class="seg-btn active" id="speedNormalBtn">Normal</button>
+          <button class="seg-btn" id="speedFastestBtn">Fastest</button>
+        </div>
+
+        <div class="pill-sep"></div>
+
+        <button class="pill-icon-btn" id="micBtn" title="Mute / Unmute microphone">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+        </button>
+
+        <button class="pill-icon-btn" id="drawerBtn" title="Toggle transcript drawer">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </button>
+
+        <button class="pill-icon-btn" id="pauseBtn" title="Pause / Resume">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+        </button>
+
+        <button class="pill-icon-btn stop" id="stopBtn" title="End session (Esc × 2)">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- ========== ONBOARDING SHEET (FLOW 01) ========== -->
+    <div class="center-modal-wrap" id="onboardingModal">
+      <div class="native-sheet">
+        <div class="sheet-header">
+          <div>
+            <div class="sheet-title">Set up OpenDive</div>
+            <div class="sheet-sub">Grant local macOS permissions and connect OpenRouter before your first session</div>
+          </div>
+          <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">Local Apple Silicon</span>
+        </div>
+        <div class="sheet-body">
+          <div class="check-row">
+            <div class="check-left">
+              <div class="check-icon ok" id="permScreenIco"><svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
+              <div><div class="check-name">Screen Recording</div><div class="check-desc">ScreenCaptureKit stream · excludes OpenDive windows · RAM only</div></div>
+            </div>
+            <button class="btn" id="permScreenBtn">Granted</button>
+          </div>
+
+          <div class="check-row">
+            <div class="check-left">
+              <div class="check-icon" id="permAxIco"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><path d="M5 9h14M12 9v12M9 21l3-6 3 6"/></svg></div>
+              <div><div class="check-name">Accessibility</div><div class="check-desc">AXUIElement grounding, CGEvent input, and physical mouse takeover</div></div>
+            </div>
+            <button class="btn btn-primary" id="permAxBtn">Grant access</button>
+          </div>
+
+          <div class="check-row">
+            <div class="check-left">
+              <div class="check-icon ok" id="permMicIco"><svg class="ico" viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg></div>
+              <div><div class="check-name">Microphone (VoiceProcessingIO AEC)</div><div class="check-desc">Hardware echo cancellation for hands-free barge-in</div></div>
+            </div>
+            <button class="btn" id="permMicBtn">Granted</button>
+          </div>
+
+          <div class="check-row">
+            <div class="check-left">
+              <div class="check-icon" id="permKeyIco"><svg class="ico" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
+              <div><div class="check-name">OpenRouter API Key (macOS Keychain)</div><div class="check-desc">deepseek/deepseek-v4.1-flash-1214 · latency-sorted routing</div></div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input class="input-field" id="orKeyInput" type="password" value="sk-or-v1-demo-key" style="width:146px" />
+              <button class="btn btn-primary" id="verifyKeyBtn">Verify</button>
+            </div>
+          </div>
+
+          <div class="check-row">
+            <div class="check-left">
+              <div class="check-icon" id="permModelIco"><svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
+              <div><div class="check-name">Local MLX Voice Models</div><div class="check-desc">whisper-large-v3-turbo (STT) + Kokoro-82M af_heart (TTS)</div></div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <div class="progress-track" id="dlTrack" style="display:none"><div class="progress-fill" id="dlFill"></div></div>
+              <button class="btn btn-primary" id="downloadModelsBtn">Download</button>
+            </div>
+          </div>
+        </div>
+        <div class="sheet-footer">
+          <span style="font-size:12px;color:var(--text-muted)" id="onboardProgressText">2 of 5 steps ready</span>
+          <button class="btn btn-primary" id="finishOnboardBtn" disabled style="opacity:0.45">Start OpenDive</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== SETTINGS SHEET (FLOW 07) ========== -->
+    <div class="center-modal-wrap" id="settingsModal">
+      <div class="native-sheet settings-sheet">
+        <div class="sheet-header">
+          <div>
+            <div class="sheet-title">OpenDive Settings</div>
+            <div class="sheet-sub">Local daemon running on 127.0.0.1 · Ephemeral RAM-only media</div>
+          </div>
+          <button class="btn" id="closeSettingsBtn">Done</button>
+        </div>
+        <div class="settings-grid">
+          <aside class="settings-nav" id="settingsNav">
+            <button class="snav-item active" data-pane="model">Model &amp; Routing</button>
+            <button class="snav-item" data-pane="voice">Local Voice</button>
+            <button class="snav-item" data-pane="privacy">Privacy &amp; Safety</button>
+            <button class="snav-item" data-pane="shortcuts">Shortcuts &amp; Display</button>
+          </aside>
+          <div class="settings-pane" id="settingsPane"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== MACOS DOCK ========== -->
+    <div class="mac-dock">
+      <div class="dock-app running" title="Finder"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M9 9v2M15 9v2M8 15c1.5 1.2 6.5 1.2 8 0"/></svg><span class="dock-dot"></span></div>
+      <div class="dock-app running" title="Mail"><svg class="ico" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg><span class="dock-dot"></span></div>
+      <div class="dock-app" title="Studio"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg><span class="dock-dot"></span></div>
+      <div class="dock-app" title="1Password"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span class="dock-dot"></span></div>
+      <div class="dock-sep"></div>
+      <div class="dock-app opendive running" id="dockOdBtn" title="OpenDive (Click to toggle session)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 3l8 16-8-4-8 4z"/></svg>
+        <span class="dock-dot"></span>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  /* ==================== STATE ==================== */
+  const state = {
+    flow: 'act',
+    session: 'LISTENING', // IDLE | LISTENING | THINKING | ACTING | GUIDING | PAUSED_USER_TAKEOVER | COUNTDOWN_BUFFER | AWAITING_CONFIRMATION
+    mode: 'act',          // act | guide
+    speed: 'normal',      // normal | fastest
+    muted: false,
+    drawerOpen: false,
+    tokensIn: 1420,
+    tokensOut: 184,
+    costUsd: 0.0004,
+    takeoverArmed: false,
+    lastEscTs: 0,
+    runTimers: [],
+    countdownTimer: null,
+    redactVisible: true,
+    axVisible: false,
+    display: 'Studio Display',
+    settingsTab: 'model',
+    settings: {
+      model: 'deepseek/deepseek-v4.1-flash-1214',
+      sortLatency: true,
+      zdrOnly: false,
+      spendCap: '$2.00',
+      voice: 'af_heart',
+      ptt: false,
+      aec: true,
+      localTextLog: false,
+      hotkey: '⌥ + Space'
+    },
+    onboard: { screen: true, ax: false, mic: true, key: false, models: false }
+  };
+
+  /* ==================== ELEMENTS ==================== */
+  const $ = id => document.getElementById(id);
+  const edgeFrame = $('edgeFrame');
+  const menubarDot = $('menubarDot');
+  const menubarDropdown = $('menubarDropdown');
+  const pillDock = $('pillDock');
+  const pillStateLabel = $('pillStateLabel');
+  const pillInput = $('pillInput');
+  const transcriptDrawer = $('transcriptDrawer');
+  const transcriptBody = $('transcriptBody');
+  const aiCursor = $('aiCursor');
+  const overlayLayer = $('overlayLayer');
+  const annotationsRoot = $('annotationsRoot');
+  const axOverlayRoot = $('axOverlayRoot');
+  const spotlightMask = $('spotlightMask');
+  const takeoverChip = $('takeoverChip');
+  const mediumHud = $('mediumHud');
+  const highHud = $('highHud');
+  const onboardingModal = $('onboardingModal');
+  const settingsModal = $('settingsModal');
+  const visionPip = $('visionPip');
+
+  /* ==================== UTILITIES ==================== */
+  let toastTimer = null;
+  function showToast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+
+  function clearTimers() {
+    state.runTimers.forEach(t => clearTimeout(t));
+    state.runTimers = [];
+    if (state.countdownTimer) {
+      clearInterval(state.countdownTimer);
+      state.countdownTimer = null;
+    }
+  }
+
+  function schedule(fn, ms) {
+    const t = setTimeout(fn, ms);
+    state.runTimers.push(t);
+    return t;
+  }
+
+  function addTranscript(role, text, toolBadge = null) {
+    const wrap = document.createElement('div');
+    wrap.className = `msg ${role}`;
+    const who = role === 'user' ? 'You' : 'OpenDive';
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    wrap.innerHTML = `<div class="msg-meta"><span>${who}</span><span>·</span><span style="font-family:var(--font-mono)">${time}</span></div>`;
+    if (text) {
+      const p = document.createElement('div');
+      p.className = 'msg-text';
+      p.textContent = text;
+      wrap.appendChild(p);
+    }
+    if (toolBadge) {
+      const chip = document.createElement('div');
+      chip.className = 'tool-chip';
+      chip.textContent = toolBadge;
+      wrap.appendChild(chip);
+    }
+    transcriptBody.appendChild(wrap);
+    transcriptBody.scrollTop = transcriptBody.scrollHeight;
+  }
+
+  function bumpTelemetry(addIn, addOut, ttftMs) {
+    state.tokensIn += addIn;
+    state.tokensOut += addOut;
+    state.costUsd += (addIn / 1e6) * 0.04 + (addOut / 1e6) * 0.35;
+    $('telemetryTokens').textContent = `Tokens: ${state.tokensIn.toLocaleString()} in · ${state.tokensOut.toLocaleString()} out (81% cached)`;
+    $('telemetryCost').textContent = `Est. $${state.costUsd.toFixed(4)} · ${ttftMs} ms TTFT`;
+  }
+
+  /* ==================== STATE RENDERER ==================== */
+  function setSessionState(next) {
+    state.session = next;
+    edgeFrame.className = 'edge-frame';
+    menubarDot.className = 'status-dot';
+
+    const labels = {
+      IDLE: 'Idle',
+      LISTENING: 'Listening',
+      THINKING: 'Thinking',
+      ACTING: 'Acting',
+      GUIDING: 'Guiding',
+      PAUSED_USER_TAKEOVER: 'Paused',
+      COUNTDOWN_BUFFER: 'Countdown',
+      AWAITING_CONFIRMATION: 'Confirm'
+    };
+    pillStateLabel.textContent = labels[next] || next;
+
+    if (next === 'IDLE') {
+      pillDock.classList.add('hidden');
+      aiCursor.classList.remove('visible');
+      clearAnnotations();
+      hideSafetyHuds();
+      takeoverChip.classList.remove('open');
+      $('menuStatusText').textContent = 'Idle · Ready';
+      $('menuToggleLabel').textContent = 'Start OpenDive';
+    } else {
+      pillDock.classList.remove('hidden');
+      $('menuStatusText').textContent = `${labels[next]} · ${state.mode === 'act' ? 'Act' : 'Guide'}`;
+      $('menuToggleLabel').textContent = 'End OpenDive';
+    }
+
+    if (next === 'LISTENING') { edgeFrame.classList.add('state-listening'); menubarDot.classList.add('listening'); }
+    if (next === 'THINKING' || next === 'ACTING') { edgeFrame.classList.add('state-acting'); menubarDot.classList.add('acting'); }
+    if (next === 'GUIDING') { edgeFrame.classList.add('state-guiding'); menubarDot.classList.add('guiding'); }
+    if (next === 'PAUSED_USER_TAKEOVER') { edgeFrame.classList.add('state-paused'); menubarDot.classList.add('paused'); }
+    if (next === 'COUNTDOWN_BUFFER' || next === 'AWAITING_CONFIRMATION') { edgeFrame.classList.add('state-confirm'); menubarDot.classList.add('confirm'); }
+  }
+
+  function setMode(m) {
+    state.mode = m;
+    $('modeActBtn').className = 'seg-btn' + (m === 'act' ? ' active' : '');
+    $('modeGuideBtn').className = 'seg-btn' + (m === 'guide' ? ' active guide' : '');
+    $('menuModeVal').textContent = m === 'act' ? 'Act' : 'Guide';
+    if (m === 'guide') {
+      aiCursor.classList.remove('visible');
+      showToast('Guide mode active — CGEvent input hard-locked');
+    } else {
+      showToast('Act mode active — full cursor & keyboard control');
+    }
+  }
+
+  function setSpeed(s) {
+    state.speed = s;
+    $('speedNormalBtn').className = 'seg-btn' + (s === 'normal' ? ' active' : '');
+    $('speedFastestBtn').className = 'seg-btn' + (s === 'fastest' ? ' active fastest' : '');
+    aiCursor.classList.toggle('fastest', s === 'fastest');
+    showToast(s === 'fastest'
+      ? 'Fastest mode: non-thinking + batched parallel actions (45 ms cursor)'
+      : 'Normal mode: medium reasoning + smooth step-by-step actions');
+  }
+
+  /* ==================== CURSOR & ANNOTATIONS ==================== */
+  function getRelCenter(el) {
+    const cr = $('desktopCanvas').getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { x: r.left - cr.left + r.width / 2, y: r.top - cr.top + r.height / 2, rect: { left: r.left - cr.left, top: r.top - cr.top, width: r.width, height: r.height } };
+  }
+
+  function moveCursorTo(x, y) {
+    aiCursor.classList.add('visible');
+    aiCursor.style.transform = `translate(${x}px, ${y}px)`;
+  }
+
+  function emitRipple(x, y) {
+    const r = document.createElement('div');
+    r.className = 'click-ripple';
+    r.style.left = `${x}px`;
+    r.style.top = `${y}px`;
+    overlayLayer.appendChild(r);
+    setTimeout(() => r.remove(), 480);
+  }
+
+  function clearAnnotations() {
+    annotationsRoot.innerHTML = '';
+    spotlightMask.classList.remove('visible');
+  }
+
+  function drawHighlight(el, { label = '', shape = 'box', variant = '' } = {}) {
+    const { rect } = getRelCenter(el);
+    const pad = 6;
+    const box = document.createElement('div');
+    box.className = `ann-box ${shape} ${variant}`;
+    box.style.left = `${rect.left - pad}px`;
+    box.style.top = `${rect.top - pad}px`;
+    box.style.width = `${rect.width + pad * 2}px`;
+    box.style.height = `${rect.height + pad * 2}px`;
+    if (label) {
+      const lb = document.createElement('div');
+      lb.className = 'ann-box-label';
+      lb.textContent = label;
+      box.appendChild(lb);
+    }
+    annotationsRoot.appendChild(box);
+    return box;
+  }
+
+  function drawCallout(x, y, step, text) {
+    const c = document.createElement('div');
+    c.className = 'ann-callout';
+    c.style.left = `${x}px`;
+    c.style.top = `${y}px`;
+    c.innerHTML = `<div class="ann-callout-step">${step}</div><div class="ann-callout-text">${text}</div>`;
+    annotationsRoot.appendChild(c);
+  }
+
+  function drawArrow(x1, y1, x2, y2, color = '#d97706') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('style', 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible');
+    const mx = (x1 + x2) / 2;
+    const my = Math.min(y1, y2) - 36;
+    const markerId = 'ah-' + Math.random().toString(36).slice(2, 7);
+    svg.innerHTML = `
+      <defs>
+        <marker id="${markerId}" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+          <path d="M0,0 L8,4 L0,8 z" fill="${color}" />
+        </marker>
+      </defs>
+      <path d="M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#${markerId})" />
+    `;
+    annotationsRoot.appendChild(svg);
+  }
+
+  function drawDiagram(x, y) {
+    const d = document.createElement('div');
+    d.className = 'ann-diagram';
+    d.style.left = `${x}px`;
+    d.style.top = `${y}px`;
+    d.innerHTML = `
+      <div class="ann-diagram-title">annotate_diagram · Export pipeline</div>
+      <div class="diag-flow">
+        <div class="diag-node">1. Select Horizon mask</div>
+        <span style="color:var(--text-muted)">→</span>
+        <div class="diag-node hi">2. Blend: Soft Light</div>
+        <span style="color:var(--text-muted)">→</span>
+        <div class="diag-node">3. Export WebP</div>
+      </div>
+    `;
+    annotationsRoot.appendChild(d);
+  }
+
+  function drawFreehand(el) {
+    const { rect } = getRelCenter(el);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('style', 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none');
+    const x = rect.left + 12, y = rect.top + rect.height + 6, w = rect.width - 24;
+    svg.innerHTML = `<path d="M ${x} ${y} Q ${x + w*0.35} ${y-5} ${x + w*0.65} ${y+2} T ${x + w} ${y-2}" fill="none" stroke="#d97706" stroke-width="2.2" stroke-linecap="round" opacity="0.9"/>`;
+    annotationsRoot.appendChild(svg);
+  }
+
+  function hideSafetyHuds() {
+    mediumHud.classList.remove('open');
+    highHud.classList.remove('open');
+    if (state.countdownTimer) { clearInterval(state.countdownTimer); state.countdownTimer = null; }
+  }
+
+  /* ==================== ACT MODE DEMO RUNNER ==================== */
+  function runActDemo(customPrompt = null) {
+    clearTimers();
+    clearAnnotations();
+    hideSafetyHuds();
+    setMode('act');
+    const fast = state.speed === 'fastest';
+    const prompt = customPrompt || 'Grab the Q4 release date from Finder and add it to the Mail draft';
+
+    if (!state.drawerOpen) toggleDrawer(true);
+    addTranscript('user', prompt);
+    setSessionState('THINKING');
+    bumpTelemetry(680, 92, fast ? 240 : 410);
+
+    const stepDelay = fast ? 320 : 880;
+    const fRow = $('file-q4');
+    const mailBody = $('mailBody');
+
+    schedule(() => {
+      setSessionState('ACTING');
+      addTranscript('assistant', fast ? 'Updating draft.' : 'Checking Q4-Launch-Plan.md in Finder and inserting Dec 18, 2026 into your Mail draft.', fast ? 'batch_actions([click(e1), focus(Mail), type_text(...)])' : 'mouse_click(element_id="e1")');
+      const p1 = getRelCenter(fRow);
+      moveCursorTo(p1.x, p1.y);
+      schedule(() => {
+        emitRipple(p1.x, p1.y);
+        fRow.classList.add('selected');
+      }, fast ? 80 : 220);
+    }, fast ? 220 : 520);
+
+    schedule(() => {
+      const p2 = getRelCenter(mailBody);
+      moveCursorTo(p2.x - 40, p2.y);
+      schedule(() => {
+        emitRipple(p2.x - 40, p2.y);
+        mailBody.value = `Hi team,\n\nHere is the final schedule update ahead of our Q4 release. Target release date is confirmed for December 18, 2026. Let me know if any asset links need adjustment before Thursday morning.\n\n— Ananya`;
+        $('mailStatus').textContent = 'Updated by OpenDive · Just now';
+        if (!fast) addTranscript('assistant', null, 'type_text(element_id="e7", text="Target release date is confirmed for December 18, 2026.")');
+        bumpTelemetry(540, 78, fast ? 210 : 380);
+      }, fast ? 80 : 220);
+    }, (fast ? 220 : 520) + stepDelay);
+
+    schedule(() => {
+      aiCursor.classList.remove('visible');
+      setSessionState('LISTENING');
+      addTranscript('assistant', 'Added December 18, 2026 to your Mail draft. Say "send it" when you want me to send.', 'task_complete()');
+      showToast('Task completed — listening for next instruction');
+    }, (fast ? 220 : 520) + stepDelay * 2 + 240);
+  }
+
+  function simulateBargeIn() {
+    clearTimers();
+    aiCursor.classList.remove('visible');
+    setSessionState('LISTENING');
+    addTranscript('user', 'Wait — actually change the subject line to "Final Q4 Launch Date" first');
+    showToast('Barge-in: TTS halted (<25 ms), pending batch aborted, re-planning');
+    schedule(() => {
+      setSessionState('ACTING');
+      const subj = $('mailSubject');
+      const p = getRelCenter(subj);
+      moveCursorTo(p.x, p.y);
+      schedule(() => {
+        emitRipple(p.x, p.y);
+        subj.textContent = 'Final Q4 Launch Date';
+        addTranscript('assistant', 'Updated the subject to "Final Q4 Launch Date".', 'type_text(element_id="e6")');
+        bumpTelemetry(490, 56, 290);
+        setSessionState('LISTENING');
+        aiCursor.classList.remove('visible');
+      }, 240);
+    }, 380);
+  }
+
+  /* ==================== GUIDE MODE DEMO ==================== */
+  function runGuideDemo(step = 'all') {
+    clearTimers();
+    clearAnnotations();
+    hideSafetyHuds();
+    setMode('guide');
+    setSessionState('GUIDING');
+
+    const layer = $('layerHorizon');
+    const blend = $('blendSelect');
+    const exp = $('studioExportBtn');
+
+    if (step === 'all' || step === 'spotlight') {
+      spotlightMask.classList.add('visible');
+      drawHighlight(exp, { label: 'Click Export when ready', shape: 'box' });
+    }
+    if (step === 'all' || step === 'arrow') {
+      const pL = getRelCenter(layer);
+      const pB = getRelCenter(blend);
+      drawHighlight(layer, { label: 'Step 1 · Layer', shape: 'box' });
+      drawHighlight(blend, { label: 'Step 2 · Blend mode', shape: 'box' });
+      drawArrow(pL.rect.left - 12, pL.y, pB.rect.left - 12, pB.y);
+      drawCallout(pB.rect.left - 266, pB.rect.top - 10, 'Step 2 of 3', 'Change Blend mode from Normal to Soft Light so the horizon blends naturally.');
+    }
+    if (step === 'all' || step === 'diagram') {
+      const art = getRelCenter($('studioArtboard'));
+      drawDiagram(art.rect.left - 12, art.rect.top + art.rect.height + 16);
+      drawFreehand($('studioArtboard'));
+    }
+
+    addTranscript('assistant', 'I highlighted Horizon mask and the Blend mode selector. Click Blend mode yourself — I will not touch your cursor in Guide mode.', 'annotate_highlight + annotate_arrow + annotate_diagram');
+  }
+
+  /* ==================== SAFETY GATES DEMO ==================== */
+  function triggerMediumRisk() {
+    clearTimers();
+    clearAnnotations();
+    hideSafetyHuds();
+    setMode('act');
+    setSessionState('COUNTDOWN_BUFFER');
+
+    const row = $('file-draft1');
+    drawHighlight(row, { label: 'Target: old-draft-oct.md' });
+    mediumHud.classList.add('open');
+
+    let remaining = 3000;
+    const fill = $('countdownFill');
+    const clock = $('countdownClock');
+    fill.style.width = '100%';
+    clock.textContent = '3.0s';
+
+    state.countdownTimer = setInterval(() => {
+      remaining -= 80;
+      if (remaining <= 0) {
+        clearInterval(state.countdownTimer);
+        state.countdownTimer = null;
+        completeMediumAction();
+      } else {
+        fill.style.width = `${(remaining / 3000) * 100}%`;
+        clock.textContent = `${(remaining / 1000).toFixed(1)}s`;
+      }
+    }, 80);
+  }
+
+  function completeMediumAction() {
+    hideSafetyHuds();
+    clearAnnotations();
+    $('file-draft1').style.opacity = '0.35';
+    $('file-draft1').style.textDecoration = 'line-through';
+    setSessionState('LISTENING');
+    addTranscript('assistant', 'Moved old-draft-oct.md to Trash after 3s countdown.', 'risk_tier=medium · executed');
+    showToast('Medium-risk action executed');
+  }
+
+  function triggerHighRisk() {
+    clearTimers();
+    clearAnnotations();
+    hideSafetyHuds();
+    setMode('act');
+    setSessionState('AWAITING_CONFIRMATION');
+
+    const sendBtn = $('mailSendBtn');
+    drawHighlight(sendBtn, { label: 'Awaiting approval', variant: 'danger' });
+    highHud.classList.add('open');
+    addTranscript('assistant', 'Paused before clicking Send. Please approve sending to launch-team@acme.dev.', 'risk_tier=high · blocked_until_approved');
+  }
+
+  /* ==================== AX OVERLAY & PRIVACY ==================== */
+  function renderAxOverlay(show) {
+    state.axVisible = show;
+    axOverlayRoot.innerHTML = '';
+    if (!show) return;
+    document.querySelectorAll('[data-ax]').forEach(el => {
+      if (el.offsetParent === null) return;
+      const { rect } = getRelCenter(el);
+      const b = document.createElement('div');
+      b.className = 'ax-box';
+      b.style.left = `${rect.left}px`;
+      b.style.top = `${rect.top}px`;
+      b.style.width = `${rect.width}px`;
+      b.style.height = `${rect.height}px`;
+      b.innerHTML = `<span class="ax-tag">${el.dataset.ax}</span>`;
+      axOverlayRoot.appendChild(b);
+    });
+  }
+
+  /* ==================== SETTINGS RENDERER ==================== */
+  function renderSettingsPane() {
+    const pane = $('settingsPane');
+    const s = state.settings;
+    if (state.settingsTab === 'model') {
+      pane.innerHTML = `
+        <div class="setting-row">
+          <div><div class="setting-label">OpenRouter model</div><div class="setting-help">Hot-swappable vision + parallel tool model</div></div>
+          <input class="input-field" value="${s.model}" style="width:248px" />
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Sort providers by lowest latency</div><div class="setting-help">provider: { sort: "latency", require_parameters: true }</div></div>
+          <div class="switch ${s.sortLatency ? 'on' : ''}" data-toggle="sortLatency"></div>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Zero Data Retention providers only (ZDR)</div><div class="setting-help">Restricts routing to OpenRouter ZDR-certified hosts</div></div>
+          <div class="switch ${s.zdrOnly ? 'on' : ''}" data-toggle="zdrOnly"></div>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Per-session spend cap</div><div class="setting-help">Pauses cleanly with a +$0.50 continue prompt when reached</div></div>
+          <input class="input-field" value="${s.spendCap}" style="width:88px;text-align:right" />
+        </div>`;
+    } else if (state.settingsTab === 'voice') {
+      pane.innerHTML = `
+        <div class="setting-row">
+          <div><div class="setting-label">Kokoro-82M voice preset</div><div class="setting-help">100% local MLX synthesis · 24 kHz streaming</div></div>
+          <div class="select-fake" style="width:160px"><span>${s.voice}</span></div>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Hardware AEC (VoiceProcessingIO)</div><div class="setting-help">Cancels OpenDive TTS output from mic for hands-free barge-in</div></div>
+          <div class="switch ${s.aec ? 'on' : ''}" data-toggle="aec"></div>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Push-to-Talk mode</div><div class="setting-help">Hold Fn key to talk instead of continuous Silero VAD listening</div></div>
+          <div class="switch ${s.ptt ? 'on' : ''}" data-toggle="ptt"></div>
+        </div>`;
+    } else if (state.settingsTab === 'privacy') {
+      pane.innerHTML = `
+        <div class="setting-row">
+          <div><div class="setting-label">Sensitive app auto-masking</div><div class="setting-help">1Password, Bitwarden, Keychain Access, Apple Passwords, KeePassXC</div></div>
+          <span style="font-family:var(--font-mono);font-size:11px;color:var(--accent-ok)">7 apps active</span>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Auto-mask AXSecureTextField</div><div class="setting-help">Blacks out password inputs before frame encoding</div></div>
+          <div class="switch on"></div>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Optional text-only local session log</div><div class="setting-help">Off by default · raw video and audio are never saved to disk</div></div>
+          <div class="switch ${s.localTextLog ? 'on' : ''}" data-toggle="localTextLog"></div>
+        </div>`;
+    } else {
+      pane.innerHTML = `
+        <div class="setting-row">
+          <div><div class="setting-label">Global start / stop hotkey</div><div class="setting-help">Starts when idle, immediately ends active session</div></div>
+          <kbd>${s.hotkey}</kbd>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Emergency kill shortcut</div><div class="setting-help">Global CGEventTap double-press within 400 ms</div></div>
+          <kbd>Esc</kbd> <kbd>Esc</kbd>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">Active display capture</div><div class="setting-help">Switch target monitor for ScreenCaptureKit</div></div>
+          <button class="btn" id="cycleDisplayBtn">${state.display}</button>
+        </div>`;
+    }
+
+    pane.querySelectorAll('[data-toggle]').forEach(el => {
+      el.onclick = () => {
+        const k = el.dataset.toggle;
+        state.settings[k] = !state.settings[k];
+        renderSettingsPane();
+      };
+    });
+    const cd = $('cycleDisplayBtn');
+    if (cd) cd.onclick = () => {
+      state.display = state.display === 'Studio Display' ? 'Built-in Retina Display' : 'Studio Display';
+      $('menubarDisplay').textContent = state.display;
+      renderSettingsPane();
+      showToast(`Capture target switched to ${state.display}`);
+    };
+  }
+
+  /* ==================== FLOW SWITCHER ==================== */
+  function setFlow(flow) {
+    state.flow = flow;
+    clearTimers();
+    clearAnnotations();
+    hideSafetyHuds();
+    takeoverChip.classList.remove('open');
+    state.takeoverArmed = false;
+    onboardingModal.classList.remove('open');
+    settingsModal.classList.remove('open');
+    visionPip.classList.remove('open');
+    renderAxOverlay(false);
+
+    // Tab active state
+    document.querySelectorAll('.proto-tab').forEach(b => b.classList.toggle('active', b.dataset.flow === flow));
+
+    // Windows visibility
+    const showStudio = flow === 'guide';
+    $('win-finder').style.display = showStudio ? 'none' : 'flex';
+    $('win-mail').style.display = showStudio ? 'none' : 'flex';
+    $('win-studio').classList.toggle('visible', showStudio);
+    $('win-1password').classList.toggle('visible', flow === 'privacy');
+    $('redactMask').classList.toggle('active', flow === 'privacy' && state.redactVisible);
+    $('menubarActiveApp').textContent = showStudio ? 'Studio' : 'Mail';
+
+    const scTitle = $('scTitle');
+    const scStep = $('scStep');
+    const scDesc = $('scDesc');
+    const scActions = $('scActions');
+    scActions.innerHTML = '';
+
+    if (flow === 'onboarding') {
+      setSessionState('IDLE');
+      onboardingModal.classList.add('open');
+      scTitle.textContent = 'First-run onboarding';
+      scStep.textContent = 'Flow 01';
+      scDesc.textContent = 'Guided macOS permission setup, Keychain API key verification, and local MLX voice model download.';
+      addScenarioBtn('Reset checklist', () => {
+        state.onboard = { screen: true, ax: false, mic: true, key: false, models: false };
+        syncOnboarding();
+      });
+    } else if (flow === 'launch') {
+      setSessionState('IDLE');
+      scTitle.textContent = 'Launch & entry points';
+      scStep.textContent = 'Flow 02';
+      scDesc.textContent = 'OpenDive lives quietly in the Menu Bar and Dock. Trigger it via Option+Space, the Menu Bar item, or the Dock icon.';
+      addScenarioBtn('Simulate ⌥ + Space launch', () => toggleSession(), true);
+      addScenarioBtn('Open Menu Bar popover', () => menubarDropdown.classList.toggle('open'));
+    } else if (flow === 'act') {
+      setMode('act');
+      setSessionState('LISTENING');
+      scTitle.textContent = 'Act mode & barge-in';
+      scStep.textContent = 'Flow 03';
+      scDesc.textContent = 'Watch DeepSeek V4.1 Flash run a multi-app workflow across Finder and Mail. Toggle Normal vs Fastest or interrupt mid-task.';
+      addScenarioBtn('Run Finder → Mail task', () => runActDemo(), true);
+      addScenarioBtn('Toggle Normal / Fastest', () => setSpeed(state.speed === 'normal' ? 'fastest' : 'normal'));
+      addScenarioBtn('Simulate voice barge-in', () => simulateBargeIn());
+    } else if (flow === 'guide') {
+      setMode('guide');
+      setSessionState('GUIDING');
+      scTitle.textContent = 'Guide mode & overlays';
+      scStep.textContent = 'Flow 04';
+      scDesc.textContent = 'Hard-locked read-only coaching. OpenDive draws spotlights, arrows, callouts, diagrams, and sketches without moving your cursor.';
+      addScenarioBtn('Run full annotation walkthrough', () => runGuideDemo('all'), true);
+      addScenarioBtn('Spotlight Export button only', () => runGuideDemo('spotlight'));
+      addScenarioBtn('Show diagram + sketch', () => runGuideDemo('diagram'));
+      addScenarioBtn('Clear annotations', () => clearAnnotations());
+      runGuideDemo('all');
+    } else if (flow === 'takeover') {
+      setMode('act');
+      setSessionState('ACTING');
+      scTitle.textContent = 'Human takeover & Esc × 2';
+      scStep.textContent = 'Flow 05';
+      scDesc.textContent = 'Arm the active run, then move your real mouse inside the desktop to test instant takeover (<5 ms), or press Esc twice to kill.';
+      addScenarioBtn('Start acting + arm live mouse takeover', () => {
+        state.takeoverArmed = true;
+        setSessionState('ACTING');
+        takeoverChip.classList.remove('open');
+        const p = getRelCenter($('win-mail'));
+        moveCursorTo(p.x - 80, p.y - 30);
+        showToast('Acting — move your mouse over the desktop to take over');
+      }, true);
+      addScenarioBtn('Simulate Esc + Esc emergency kill', () => emergencyKill());
+    } else if (flow === 'safety') {
+      setMode('act');
+      setSessionState('LISTENING');
+      scTitle.textContent = 'Consequential safeguards';
+      scStep.textContent = 'Flow 06';
+      scDesc.textContent = 'Medium-risk actions show a 3s cancelable countdown HUD; high-risk actions hard-pause for explicit voice or click approval.';
+      addScenarioBtn('Trigger Medium risk (3s countdown)', () => triggerMediumRisk(), true);
+      addScenarioBtn('Trigger High risk (Send email modal)', () => triggerHighRisk());
+    } else if (flow === 'privacy') {
+      setMode('act');
+      setSessionState('LISTENING');
+      visionPip.classList.add('open');
+      scTitle.textContent = 'Privacy, AX grounding & settings';
+      scStep.textContent = 'Flow 07';
+      scDesc.textContent = '1Password is automatically redacted before frames leave RAM. Toggle AX bounding boxes or open native Settings.';
+      addScenarioBtn('Toggle AXUIElement grounding boxes', () => renderAxOverlay(!state.axVisible), true);
+      addScenarioBtn('Toggle 1Password redaction preview', () => {
+        state.redactVisible = !state.redactVisible;
+        $('redactMask').classList.toggle('active', state.redactVisible);
+      });
+      addScenarioBtn('Open native Settings window', () => {
+        renderSettingsPane();
+        settingsModal.classList.add('open');
+      });
+    }
+  }
+
+  function addScenarioBtn(label, onClick, primary = false) {
+    const b = document.createElement('button');
+    b.className = 'btn' + (primary ? ' btn-primary' : '');
+    b.textContent = label;
+    b.onclick = onClick;
+    $('scActions').appendChild(b);
+  }
+
+  function toggleSession() {
+    if (state.session === 'IDLE') {
+      setSessionState('LISTENING');
+      showToast('OpenDive active — listening locally via VoiceProcessingIO');
+    } else {
+      emergencyKill('Session ended via hotkey');
+    }
+  }
+
+  function emergencyKill(reason = 'Emergency kill (Esc × 2) — all overlays cleared') {
+    clearTimers();
+    state.takeoverArmed = false;
+    setSessionState('IDLE');
+    showToast(reason);
+  }
+
+  function toggleDrawer(force) {
+    state.drawerOpen = typeof force === 'boolean' ? force : !state.drawerOpen;
+    transcriptDrawer.classList.toggle('open', state.drawerOpen);
+    $('drawerBtn').classList.toggle('active', state.drawerOpen);
+  }
+
+  /* ==================== ONBOARDING LOGIC ==================== */
+  function syncOnboarding() {
+    const o = state.onboard;
+    $('permScreenIco').classList.toggle('ok', o.screen);
+    $('permScreenBtn').textContent = o.screen ? 'Granted' : 'Grant access';
+    $('permScreenBtn').className = 'btn' + (o.screen ? '' : ' btn-primary');
+
+    $('permAxIco').classList.toggle('ok', o.ax);
+    $('permAxBtn').textContent = o.ax ? 'Granted' : 'Grant access';
+    $('permAxBtn').className = 'btn' + (o.ax ? '' : ' btn-primary');
+
+    $('permMicIco').classList.toggle('ok', o.mic);
+    $('permMicBtn').textContent = o.mic ? 'Granted' : 'Grant access';
+    $('permMicBtn').className = 'btn' + (o.mic ? '' : ' btn-primary');
+
+    $('permKeyIco').classList.toggle('ok', o.key);
+    $('verifyKeyBtn').textContent = o.key ? 'Verified' : 'Verify';
+    $('verifyKeyBtn').className = 'btn' + (o.key ? '' : ' btn-primary');
+
+    $('permModelIco').classList.toggle('ok', o.models);
+    $('downloadModelsBtn').textContent = o.models ? 'Ready' : 'Download';
+    $('downloadModelsBtn').className = 'btn' + (o.models ? '' : ' btn-primary');
+
+    const count = Object.values(o).filter(Boolean).length;
+    $('onboardProgressText').textContent = `${count} of 5 steps ready`;
+    const finish = $('finishOnboardBtn');
+    finish.disabled = count < 5;
+    finish.style.opacity = count < 5 ? '0.45' : '1';
+  }
+
+  $('permScreenBtn').onclick = () => { state.onboard.screen = !state.onboard.screen; syncOnboarding(); };
+  $('permAxBtn').onclick = () => { state.onboard.ax = true; syncOnboarding(); showToast('Accessibility trusted (AXIsProcessTrusted = true)'); };
+  $('permMicBtn').onclick = () => { state.onboard.mic = !state.onboard.mic; syncOnboarding(); };
+  $('verifyKeyBtn').onclick = () => {
+    $('verifyKeyBtn').textContent = 'Testing…';
+    setTimeout(() => {
+      state.onboard.key = true;
+      syncOnboarding();
+      showToast('Keychain saved · OpenRouter ping 182 ms');
+    }, 360);
+  };
+  $('downloadModelsBtn').onclick = () => {
+    if (state.onboard.models) return;
+    $('dlTrack').style.display = 'block';
+    $('downloadModelsBtn').textContent = 'Downloading…';
+    let pct = 0;
+    const iv = setInterval(() => {
+      pct += 22;
+      $('dlFill').style.width = `${Math.min(pct, 100)}%`;
+      if (pct >= 100) {
+        clearInterval(iv);
+        $('dlTrack').style.display = 'none';
+        state.onboard.models = true;
+        syncOnboarding();
+        showToast('MLX models loaded into unified memory');
+      }
+    }, 180);
+  };
+  $('finishOnboardBtn').onclick = () => setFlow('act');
+
+  /* ==================== EVENT WIRING ==================== */
+  document.querySelectorAll('.proto-tab').forEach(b => b.onclick = () => setFlow(b.dataset.flow));
+  $('menubarOdBtn').onclick = e => { e.stopPropagation(); menubarDropdown.classList.toggle('open'); };
+  document.addEventListener('click', () => menubarDropdown.classList.remove('open'));
+  $('menuToggleSession').onclick = () => toggleSession();
+  $('menuSwitchMode').onclick = () => setMode(state.mode === 'act' ? 'guide' : 'act');
+  $('menuOpenSettings').onclick = () => { renderSettingsPane(); settingsModal.classList.add('open'); };
+  $('menuOpenOnboarding').onclick = () => setFlow('onboarding');
+  $('dockOdBtn').onclick = () => toggleSession();
+
+  $('modeActBtn').onclick = () => setMode('act');
+  $('modeGuideBtn').onclick = () => setMode('guide');
+  $('speedNormalBtn').onclick = () => setSpeed('normal');
+  $('speedFastestBtn').onclick = () => setSpeed('fastest');
+  $('drawerBtn').onclick = () => toggleDrawer();
+  $('micBtn').onclick = () => {
+    state.muted = !state.muted;
+    $('micBtn').classList.toggle('active', state.muted);
+    showToast(state.muted ? 'Microphone muted' : 'Microphone live (AEC active)');
+  };
+  $('pauseBtn').onclick = () => {
+    if (state.session === 'PAUSED_USER_TAKEOVER') {
+      takeoverChip.classList.remove('open');
+      setSessionState('LISTENING');
+    } else {
+      clearTimers();
+      setSessionState('PAUSED_USER_TAKEOVER');
+      takeoverChip.classList.add('open');
+    }
+  };
+  $('stopBtn').onclick = () => emergencyKill('Session ended');
+
+  pillInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && pillInput.value.trim()) {
+      const val = pillInput.value.trim();
+      pillInput.value = '';
+      if (state.mode === 'guide') {
+        addTranscript('user', val);
+        runGuideDemo('all');
+      } else {
+        runActDemo(val);
+      }
+    }
+  });
+
+  // Safety HUD buttons
+  $('cancelMediumBtn').onclick = () => {
+    hideSafetyHuds(); clearAnnotations(); setSessionState('LISTENING');
+    showToast('Medium-risk action canceled');
+  };
+  $('runNowMediumBtn').onclick = () => completeMediumAction();
+  $('denyHighBtn').onclick = () => {
+    hideSafetyHuds(); clearAnnotations(); setSessionState('LISTENING');
+    addTranscript('user', 'Denied');
+    showToast('High-risk action denied');
+  };
+  $('approveHighBtn').onclick = () => {
+    hideSafetyHuds(); clearAnnotations(); setSessionState('LISTENING');
+    $('mailStatus').textContent = 'Sent to launch-team@acme.dev';
+    addTranscript('user', 'Approved');
+    addTranscript('assistant', 'Email sent to launch-team@acme.dev.', 'risk_tier=high · approved & executed');
+    showToast('Approved — email sent');
+  };
+
+  // Interactive Studio Blend Mode click during Guide Mode
+  $('blendSelect').onclick = () => {
+    const v = $('blendValue');
+    v.textContent = v.textContent === 'Normal' ? 'Soft Light' : 'Normal';
+    if (state.flow === 'guide') showToast('Nice — Blend mode set to Soft Light. Click Export next.');
+  };
+  $('studioExportBtn').onclick = () => {
+    if (state.flow === 'guide') {
+      clearAnnotations();
+      showToast('Exported hero-banner.webp — Guide walkthrough complete');
+    }
+  };
+
+  // Physical Mouse Takeover Detector (Flow 05)
+  let lastMousePt = null;
+  $('desktopCanvas').addEventListener('mousemove', e => {
+    if (!state.takeoverArmed || state.session !== 'ACTING') { lastMousePt = null; return; }
+    if (!lastMousePt) { lastMousePt = { x: e.clientX, y: e.clientY }; return; }
+    const dist = Math.hypot(e.clientX - lastMousePt.x, e.clientY - lastMousePt.y);
+    if (dist > 14) {
+      state.takeoverArmed = false;
+      clearTimers();
+      aiCursor.classList.remove('visible');
+      setSessionState('PAUSED_USER_TAKEOVER');
+      takeoverChip.classList.add('open');
+      showToast('Physical mouse takeover detected (<5 ms) — OpenDive paused');
+    }
+  });
+
+  $('resumeTakeoverBtn').onclick = () => {
+    takeoverChip.classList.remove('open');
+    setSessionState('LISTENING');
+    showToast('OpenDive resumed — listening');
+  };
+  $('stopTakeoverBtn').onclick = () => emergencyKill('Session ended');
+
+  // Settings Modal Nav
+  $('closeSettingsBtn').onclick = () => settingsModal.classList.remove('open');
+  $('settingsNav').querySelectorAll('.snav-item').forEach(btn => {
+    btn.onclick = () => {
+      state.settingsTab = btn.dataset.pane;
+      $('settingsNav').querySelectorAll('.snav-item').forEach(b => b.classList.toggle('active', b === btn));
+      renderSettingsPane();
+    };
+  });
+
+  // Global Keyboard Shortcuts: Option+Space & Esc x2
+  document.addEventListener('keydown', e => {
+    if (e.altKey && e.code === 'Space') {
+      e.preventDefault();
+      toggleSession();
+      return;
+    }
+    if (e.key === 'Escape') {
+      const now = performance.now();
+      if (now - state.lastEscTs < 420 && state.session !== 'IDLE') {
+        emergencyKill();
+        state.lastEscTs = 0;
+      } else {
+        state.lastEscTs = now;
+        if (state.session !== 'IDLE') showToast('Press Esc again quickly to end session');
+      }
+      return;
+    }
+    if (e.key === '/' && document.activeElement !== pillInput && state.session !== 'IDLE') {
+      e.preventDefault();
+      pillInput.focus();
+    }
+  });
+
+  /* ==================== LIVE WAVEFORM ANIMATION ==================== */
+  const bars = Array.from(document.querySelectorAll('.wf-bar'));
+  setInterval(() => {
+    const active = !state.muted && (state.session === 'LISTENING' || state.session === 'THINKING' || state.session === 'ACTING' || state.session === 'GUIDING');
+    const color = state.session === 'GUIDING' ? '#d97706'
+      : (state.session === 'ACTING' || state.session === 'THINKING') ? '#3b82f6'
+      : state.session === 'PAUSED_USER_TAKEOVER' ? '#6e7482' : '#06b6d4';
+    bars.forEach((b, i) => {
+      b.style.backgroundColor = color;
+      if (!active) { b.style.height = '4px'; return; }
+      const amp = state.session === 'LISTENING' ? 14 : 18;
+      const h = 4 + Math.round((Math.sin(Date.now() / 160 + i * 1.1) * 0.5 + 0.5) * amp * (0.5 + Math.random() * 0.5));
+      b.style.height = `${h}px`;
+    });
+  }, 110);
+
+  /* ==================== INIT ==================== */
+  addTranscript('assistant', 'OpenDive is listening locally. Speak a command or type below.', 'deepseek/deepseek-v4.1-flash-1214 · Normal');
+  syncOnboarding();
+  setFlow('act');
+})();
+</script>
+</body>
+</html>
