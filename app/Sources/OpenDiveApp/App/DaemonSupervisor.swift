@@ -290,7 +290,7 @@ final class DaemonSupervisor {
         return nil
     }
 
-    private static func augmentedPATH(_ existing: String?) -> String {
+    static func augmentedPATH(_ existing: String?) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let extra = ["\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         let current = (existing ?? "").split(separator: ":").map(String.init)

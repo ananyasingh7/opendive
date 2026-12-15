@@ -16,6 +16,14 @@ MainActor.assumeIsolated {
         }
         app.run()
     }
+    if let report = V11Integration.request() {
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let ok = await V11Integration.run(reportPath: report)
+            exit(ok ? 0 : 1)
+        }
+        app.run()
+    }
     if let request = PerfBench.request() {
         app.setActivationPolicy(.accessory)
         Task { @MainActor in

@@ -475,7 +475,20 @@ final class ChromiumAndPacingTests: XCTestCase {
         XCTAssertLessThan(fastest.multiClickGap, 0.25, "inside the double-click interval")
         let normal = ExecutionPacing.forSpeed(.normal)
         XCTAssertGreaterThan(normal.cursorAnimation, 0, "Normal still glides")
-        XCTAssertGreaterThanOrEqual(normal.clickHold, 0.015)
+        XCTAssertGreaterThanOrEqual(normal.clickHold, 0.010)
+        XCTAssertLessThanOrEqual(normal.cursorAnimation + normal.clickHover + normal.clickHold, 0.085, "Normal click ≈ 75–85 ms")
+    }
+
+    func testPastePolicy() {
+        let ascii40 = String(repeating: "a", count: 40)
+        XCTAssertTrue(InputPolicy.shouldPaste(ascii40, speed: .fastest))
+        XCTAssertFalse(InputPolicy.shouldPaste(String(repeating: "a", count: 39), speed: .fastest), "short text types faster")
+        XCTAssertFalse(InputPolicy.shouldPaste(ascii40, speed: .normal))
+        XCTAssertFalse(InputPolicy.shouldPaste(String(repeating: "é", count: 60), speed: .fastest), "non-ASCII types")
+        XCTAssertFalse(InputPolicy.shouldPaste(String(repeating: "a", count: 50) + "\n", speed: .fastest), "newline types (Return)")
+        XCTAssertTrue(InputPolicy.shouldPaste(String(repeating: "é", count: 81), speed: .normal), "any text > 80")
+        XCTAssertEqual(ExecutionPacing.forSpeed(.fastest).speed, .fastest)
+        XCTAssertEqual(ExecutionPacing.forSpeed(.normal).speed, .normal)
     }
 
     func testMachClockMonotonicAndConsistent() {
@@ -486,5 +499,24 @@ final class ChromiumAndPacingTests: XCTestCase {
         XCTAssertLessThan(abs(Int64(bitPattern: b &- a)), 5_000_000, "same timebase as DispatchTime")
         let past = MachClock.ns(for: Date().addingTimeInterval(-0.5))
         XCTAssertEqual(Double(c &- past) / 1e9, 0.5, accuracy: 0.05)
+    }
+}
+
+final class ProtectedFrontmostTests: XCTestCase {
+    func testSystemAuthUIIsProtected() {
+        XCTAssertTrue(InputPolicy.isProtectedFrontmost(bundleId: "com.apple.SecurityAgent"))
+        XCTAssertTrue(InputPolicy.isProtectedFrontmost(bundleId: "com.apple.loginwindow"))
+        XCTAssertFalse(InputPolicy.isProtectedFrontmost(bundleId: "com.apple.iCal"))
+        XCTAssertFalse(InputPolicy.isProtectedFrontmost(bundleId: nil))
+    }
+}
+
+final class JPEGEncoderChoiceTests: XCTestCase {
+    func testVideoToolboxOnlyWhereItHonoursQuality() {
+        // VT JPEG quality is two-level on M4 Max (≥0.60 ≈ ImageIO q65): only q63–67 may use it.
+        XCTAssertTrue(JPEGEncoderChoice.prefersVideoToolbox(quality: 65))
+        XCTAssertFalse(JPEGEncoderChoice.prefersVideoToolbox(quality: 60))
+        XCTAssertFalse(JPEGEncoderChoice.prefersVideoToolbox(quality: 75))
+        XCTAssertFalse(JPEGEncoderChoice.prefersVideoToolbox(quality: 55))
     }
 }

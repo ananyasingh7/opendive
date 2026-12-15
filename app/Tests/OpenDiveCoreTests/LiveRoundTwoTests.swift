@@ -157,14 +157,17 @@ final class KeyTypingTests: XCTestCase {
         XCTAssertTrue(strokes.allSatisfy { $0.text.count == 1 })
     }
 
-    func testTypingPacingIsHumanScaled() {
+    func testTypingPacingStaysPerKeystroke() {
+        // Phase 3: ~7 ms/char Normal, ~4 ms/char Fastest — still one real key-down/up per character with a hold, never
+        // the 0-gap 16-char unicode chunks that Calendar/Messages dropped (27 chars "typed" in 10 ms). Verified live:
+        // 25- and 78-char samples exact ×3 into NSTextField and Calendar's search field (`--live-selftest`).
         let normal = ExecutionPacing.forSpeed(.normal)
         let fastest = ExecutionPacing.forSpeed(.fastest)
-        XCTAssertGreaterThanOrEqual(normal.keystrokeDelay, 0.012)
-        XCTAssertGreaterThanOrEqual(normal.keyHold, 0.010)
-        XCTAssertGreaterThanOrEqual(fastest.keystrokeDelay, 0.006)
-        XCTAssertGreaterThanOrEqual(normal.preSubmitDelay, 0.040)
-        // 27 chars used to "finish" in 10 ms; now they take at least ~0.6 s at normal speed.
-        XCTAssertGreaterThan(27 * (normal.keystrokeDelay + normal.keyHold), 0.55)
+        XCTAssertGreaterThan(normal.keyHold, 0)
+        XCTAssertGreaterThan(fastest.keyHold, 0)
+        XCTAssertGreaterThan(fastest.keystrokeDelay, 0)
+        XCTAssertEqual(normal.keyHold + normal.keystrokeDelay, 0.006, accuracy: 0.0021)
+        XCTAssertEqual(fastest.keyHold + fastest.keystrokeDelay, 0.0027, accuracy: 0.0011)
+        XCTAssertGreaterThanOrEqual(normal.preSubmitDelay, 0.020)
     }
 }

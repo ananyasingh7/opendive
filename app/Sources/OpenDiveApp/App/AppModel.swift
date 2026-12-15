@@ -631,37 +631,10 @@ final class AppModel: ObservableObject {
             n=\(payload.actions.count, privacy: .public): \(ActionLogFormatter.summary(payload), privacy: .public)
             """)
         Task.detached(priority: .high) {
-            let result = await executor.execute(payload, mode: currentMode, mapper: mapper, hooks: hooks)
-            let lastInputNs = executor.lastInputNs
-            var displayMoved = false
-            if result.status == .ok, payload.actions.contains(where: { $0.tool == .focusApp }) {
-                // The app may have come up on another monitor: move capture there *before* the result, so the
-                // display-only config_update precedes the daemon's post_action frame request.
-                displayMoved = await MainActor.run { [weak self] in self?.followFrontmostDisplayNow(.afterFocusApp) ?? false }
-            }
-            log.notice("""
-                action.result batch=\(result.batchId ?? "-", privacy: .public) status=\(result.status.rawValue, privacy: .public) \
-                completed=\(result.completedCount, privacy: .public)/\(payload.actions.count, privacy: .public) \
-                elapsed=\(result.elapsedMs, privacy: .public)ms error=\(result.error ?? "null", privacy: .public)
-                """)
-            // v1.1 post_action_push: the result goes out the moment the last input lands; the settled frame follows.
-            let plan = PostActionPush.plan(status: result.status, captureAfter: payload.captureAfter)
-            client.send(MessageType.actionResult, result) // plan[0] is always .sendResult
-            guard plan.count > 1, let after = payload.captureAfter else { return }
-            var request = FrameRequest(trigger: .postAction, maxEdge: after.maxEdge, quality: after.quality)
-            request.includeAx = after.includeAx ?? true
-            request.observationId = after.observationId
-            request.batchId = payload.batchId
-            if displayMoved {
-                // Capture is restarting on another display: the settle evidence of the old stream does not apply.
-                request.settle = (ms: 0, settled: false)
-            } else {
-                let settled = await capture.settledFrame(afterInputNs: lastInputNs, cap: after.settleCap)
-                request.settle = (ms: settled.settleMs, settled: settled.settled)
-                request.preferredFrame = settled.frame
-            }
-            let finalRequest = request
-            await MainActor.run { [weak self] in self?.dispatchFrame(finalRequest) }
+            await FramePipeline.executeAndPush(
+                payload, mode: currentMode, mapper: mapper, hooks: hooks, executor: executor, capture: capture, client: client,
+                followDisplay: { await MainActor.run { [weak self] in self?.followFrontmostDisplayNow(.afterFocusApp) ?? false } },
+                dispatch: { request in await MainActor.run { [weak self] in self?.dispatchFrame(request) } })
         }
     }
 
@@ -900,28 +873,6 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + settle, execute: work)
     }
 
-    /// One frame to send: daemon request (v1 / v1.1 `request_id`, `include_ax`, `roi`), diff, pushed post-action
-    /// (`post_action_push`) or reactive verification.
-    struct FrameRequest: @unchecked Sendable {
-        var trigger: FrameTrigger
-        var maxEdge: Int?
-        var quality: Int?
-        var includeAx = true
-        var observationId: String?
-        var roi: NormalizedROI?
-        var basisFrameId: String?
-        var batchId: String?
-        var settle: (ms: Double, settled: Bool)?
-        /// Frame already chosen by the settle tracker.
-        var preferredFrame: CapturedFrame?
-
-        init(trigger: FrameTrigger, maxEdge: Int?, quality: Int?) {
-            self.trigger = trigger
-            self.maxEdge = maxEdge
-            self.quality = quality
-        }
-    }
-
     private func dispatchFrame(_ incoming: FrameRequest) {
         var request = incoming
         let trigger = request.trigger
@@ -980,105 +931,17 @@ final class AppModel: ObservableObject {
                                                         "capture_display_id": .of(capture.displayID), "display_id": .of(display.id)])
                 return
             }
-            let requestedNs = MachClock.nowNs()
-            let coverageChanged = capture.currentCoverage != (coverageTarget ?? display.quartzBounds)
-            if coverageChanged { await capture.setCoverage(coverageTarget) }
-
-            var frame = request.preferredFrame
-            var settle = request.settle
-            if let f = frame, !f.coveredRect.insetBy(dx: -1, dy: -1).contains(captureRegion) { frame = nil }
-            if frame == nil, trigger == .postAction, settle == nil, lastInputNs > 0, requestedNs &- lastInputNs < 3_000_000_000 {
-                // v1 daemon request after its own sleep: settle on our input time instead of a blind timeout.
-                let settled = await capture.settledFrame(afterInputNs: max(lastInputNs, restartedNs), cap: legacySettle)
-                frame = settled.frame
-                settle = (settled.settleMs, settled.settled)
-            }
-            if frame == nil || !(frame!.coveredRect.insetBy(dx: -1, dy: -1).contains(captureRegion)) {
-                frame = await capture.coveringFrame(captureRegion, timeout: coverageChanged ? 0.25 : 1.0)
-            }
-            if frame == nil, coverageTarget != nil {
-                // Fallback: whole display (sourceRect could not be applied or produced no frame).
-                await capture.setCoverage(nil)
-                frame = await capture.coveringFrame(captureRegion, timeout: 0.3)
-            }
-            let waitedMs = MachClock.ms(from: requestedNs, to: MachClock.nowNs())
-            guard let frame else {
-                log.error("no frame available for \(trigger.rawValue, privacy: .public)")
-                Flight.rec("capture", "frame.dropped", ["request": .string(frameRequestId), "reason": "no_frame",
-                                                        "trigger": .string(trigger.rawValue), "waited_ms": .of(waitedMs)])
-                return
-            }
-
-            // AX ∥ window inventory ∥ crop+scale; redaction is painted before the single JPEG encode.
-            let includeAx = request.includeAx
-            async let axTask: (AXSnapshot, Double) = Task.detached(priority: .high) {
-                let t0 = MachClock.nowNs()
-                if includeAx {
-                    let snap = ax.snapshot(display: imageMapper, blocklist: blocklist)
-                    return (snap, MachClock.ms(from: t0, to: MachClock.nowNs()))
-                }
-                // include_ax false: secure fields must still be masked; reuse a fresh snapshot's rects when possible.
-                let app = NSWorkspace.shared.frontmostApplication
-                let info = app.map { FrontmostAppInfo(name: $0.localizedName ?? "Unknown", bundleId: $0.bundleIdentifier, windowTitle: nil) }
-                if !maskSecure || ax.recentSecureRects(maxAge: 1.0) != nil {
-                    let rects = maskSecure ? (ax.recentSecureRects(maxAge: 1.0) ?? []) : []
-                    return (AXSnapshot(frontmost: info, elements: [], secureFieldRects: rects, withheld: false, elapsedMs: 0),
-                            MachClock.ms(from: t0, to: MachClock.nowNs()))
-                }
-                var snap = ax.snapshot(display: imageMapper, blocklist: blocklist, retainHandles: true)
-                snap.elements = []
-                return (snap, MachClock.ms(from: t0, to: MachClock.nowNs()))
-            }.value
-            async let windowsTask: [WindowSnapshot] = Task.detached(priority: .high) { WindowInventory.onScreenWindows() }.value
-            let prepareStart = MachClock.nowNs()
-            let prepared = FrameComposer.prepare(frame: frame, region: captureRegion, maxEdge: edge)
-            let prepareMs = MachClock.ms(from: prepareStart, to: MachClock.nowNs())
-            let (snapshot, axMs) = await axTask
-            let windows = await windowsTask
-            let finishStart = MachClock.nowNs()
-            guard let prepared,
-                  case let regions = RedactionPlanner.plan(displayBounds: prepared.region, imageSize: prepared.size, windows: windows,
-                                                           secureFieldRects: snapshot.secureFieldRects, blocklist: blocklist,
-                                                           maskSecureFields: maskSecure),
-                  let encoded = FrameComposer.finish(prepared, regions: regions, quality: q) else {
-                log.error("frame compose failed")
-                Flight.rec("capture", "frame.dropped", ["request": .string(frameRequestId), "reason": "compose_failed"])
-                return
-            }
-            let composeMs = prepareMs + MachClock.ms(from: finishStart, to: MachClock.nowNs())
-            let timing = FrameTiming(capturedAtMs: MachClock.ms(frame.contentNs),
-                                     frameAgeMs: MachClock.ms(from: frame.contentNs, to: MachClock.nowNs()),
-                                     composeMs: composeMs, axMs: axMs, bytes: encoded.data.count)
-            let meta = FrameMetaPayload(
-                frameId: UUID().uuidString.lowercased(), mimeType: encoded.mimeType, displayId: display.id,
-                width: Int(encoded.pixelSize.width), height: Int(encoded.pixelSize.height), trigger: trigger,
-                frontmostApp: snapshot.frontmost, axElements: includeAx ? snapshot.elements : [],
-                redactedRegions: regions.map(\.contractInfo), batchId: request.batchId, observationId: request.observationId,
-                roi: request.roi?.array, basisFrameId: request.basisFrameId, settleMs: settle.map { ($0.ms * 10).rounded() / 10 },
-                settled: settle?.settled, timing: timing)
-            // Record the geometry before the frame leaves, so any action referring to it is mapped with it. ROI crops
-            // never replace it: their coordinates are mapped back to the viewport by the daemon.
-            if request.roi == nil {
+            let job = FrameJob(request: request, display: display, viewport: viewport, captureRegion: captureRegion, mapper: mapper,
+                               imageMapper: imageMapper, coverageTarget: coverageTarget, edge: edge, quality: q, blocklist: blocklist,
+                               maskSecure: maskSecure, legacySettle: legacySettle, lastInputNs: lastInputNs, restartedNs: restartedNs,
+                               frameRequestId: frameRequestId)
+            await FramePipeline.produce(job, capture: capture, ax: ax, client: client) { size in
                 await MainActor.run { [weak self] in
                     guard let self, self.selectedDisplayID == display.id else { return }
-                    self.frameGeometry = (display.id, mapper, encoded.pixelSize)
+                    self.frameGeometry = (display.id, mapper, size)
                     self.overlayModel.mapper = mapper
                 }
             }
-            client.sendScreenFrame(imageBytes: encoded.data, meta: meta)
-            Flight.rec("capture", "frame.sent", [
-                "request": .string(frameRequestId), "frame_id": .string(meta.frameId), "trigger": .string(trigger.rawValue),
-                "display_id": .of(display.id), "region": Flight.rect(viewport), "capture_region": Flight.rect(captureRegion),
-                "covered": Flight.rect(frame.coveredRect), "source_pixels": Flight.size(frame.pixelSize),
-                "size": Flight.size(encoded.pixelSize), "mime": .string(encoded.mimeType), "bytes": .of(encoded.data.count),
-                "quality": .of(q), "max_edge": .of(edge), "wait_ms": .of(waitedMs), "prepare_ms": .of(prepareMs),
-                "compose_ms": .of(composeMs), "ax_ms": .of(axMs), "frame_age_ms": .of(timing.frameAgeMs),
-                "ax_elements": .of(meta.axElements.count), "include_ax": .bool(includeAx), "batch_id": .of(request.batchId),
-                "observation_id": .of(request.observationId), "settle_ms": .of(settle?.ms), "settled": .of(settle?.settled),
-                "frontmost": .of(snapshot.frontmost?.name), "window_title": .of(snapshot.frontmost?.windowTitle),
-                "redactions": .array(regions.map { ["reason": .string($0.reason), "pixel_rect": Flight.rect($0.pixelRect)] }),
-            ])
-            log.info("frame sent \(trigger.rawValue, privacy: .public) \(Int(encoded.pixelSize.width))x\(Int(encoded.pixelSize.height)) ax=\(meta.axElements.count) compose=\(composeMs, format: .fixed(precision: 1))ms")
         }
     }
 

@@ -76,9 +76,14 @@ enum FrameComposer {
             }
             prepared.bitmap.draw(labels)
         }
-        guard let data = prepared.bitmap.jpeg(quality: quality) else { return nil }
+        let hardware = JPEGEncoderChoice.prefersVideoToolbox(quality: quality) && useHardwareJPEG
+            ? HardwareJPEGEncoder.shared.encode(prepared.bitmap, quality: quality) : nil
+        guard let data = hardware ?? prepared.bitmap.jpeg(quality: quality) else { return nil }
         return EncodedFrame(data: data, mimeType: "image/jpeg", pixelSize: prepared.size)
     }
+
+    /// VideoToolbox JPEG for q63–67 (see JPEGEncoderChoice); the bench flips it to compare.
+    nonisolated(unsafe) static var useHardwareJPEG = true
 
     private static let labelLock = NSLock()
     private static var labelCache: [String: CGImage] = [:]

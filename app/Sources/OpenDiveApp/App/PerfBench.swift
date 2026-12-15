@@ -292,6 +292,23 @@ enum PerfBench {
                                "width": .of(Int(size.width)), "height": .of(Int(size.height)), "bytes": .of(bytes), "stats": PerfStats(times).json])
             }
         }
+        // Phase 3: VideoToolbox JPEG vs ImageIO on the production vImage path (VT is used only for q63–67).
+        for (edgeValue, quality) in [(1024, 65), (896, 60), (768, 65)] {
+            for hardware in [false, true] {
+                FrameComposer.useHardwareJPEG = hardware
+                var times: [Double] = [], bytes = 0
+                for _ in 0..<n {
+                    let t0 = perfNowNs()
+                    guard let prepared = FrameComposer.prepare(frame: frame, region: region, maxEdge: edgeValue) else { break }
+                    let data = hardware ? HardwareJPEGEncoder.shared.encode(prepared.bitmap, quality: quality) : prepared.bitmap.jpeg(quality: quality)
+                    times.append(perfMs(t0, perfNowNs()))
+                    bytes = data?.count ?? 0
+                }
+                board.add("encode.jpeg_engine", "\(hardware ? "videotoolbox" : "imageio")_\(edgeValue)_q\(quality) (scale+encode)", times, note: kb(bytes))
+            }
+        }
+        FrameComposer.useHardwareJPEG = true
+
         // Redaction cost (two secure-field blocks with labels) on the production path.
         var redacted: [Double] = []
         let fakeRegions = [RedactionRegion(reason: "secure_field", pixelRect: CGRect(x: 100, y: 100, width: 300, height: 40), normalizedBounds: [0, 0, 1, 1]),
@@ -710,6 +727,19 @@ enum PerfBench {
             board.add("actions", "key_press_\(s) (start→keyDown in app)", keyArrive)
             board.add("actions", "type_text_\(s) \(text.count) chars", typing, note: "\(delivered)/\(text.count) delivered")
             board.add("actions", "type_text_\(s) per char", perChar)
+            // Paste crossover: a 45-char ASCII string typed key by key vs pasted (Fastest pastes ≥40).
+            let savedMenu = NSApp.mainMenu
+            NSApp.mainMenu = LiveSelfTest.pasteMenu()
+            var pasteMs: [Double] = []
+            let long = String(repeating: "abcde fghi", count: 5)[...].prefix(45)
+            for _ in 0..<5 {
+                bench.resetEvents()
+                let t0 = perfNowNs()
+                _ = await executor.execute(payload(.typeText, ActionArgs(text: String(long)), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
+                pasteMs.append(perfMs(t0, perfNowNs()))
+            }
+            NSApp.mainMenu = savedMenu
+            board.add("actions", "type_text_\(s) 45 chars (\(InputPolicy.shouldPaste(String(long), speed: speed) ? "paste" : "typed"))", pasteMs)
         }
         // OS floor: one raw CGEvent click, no glide/holds.
         var raw: [Double] = []
@@ -955,8 +985,103 @@ enum PerfBench {
         }
         arenaJSON += await reactiveEngineArena(board, bench: bench, engine: engine,
                                                modes: modes.map { ($0.name, $0.trials, $0.size, $0.distractors, $0.rapid) })
+        arenaJSON += await reactiveModesArena(board, bench: bench, engine: engine)
         board.facts["arena"] = .array(arenaJSON)
         await engine.stop()
+    }
+
+    /// Every ReactiveTargetEngine detector live on the bench window: diff_centroid (white square on the static canvas),
+    /// template_match (pattern captured from a basis shown at start), text_match (Vision, "CLICK ME" label) and
+    /// ax_appear (a real NSButton "Allow" appearing). color_blob is the `reactive_engine/*` rows above.
+    private static func reactiveModesArena(_ board: Board, bench: BenchWindow, engine: ScreenCaptureEngine) async -> [JSONValue] {
+        let executor = ActionExecutor()
+        let reactive = ReactiveTargetEngine(capture: engine, executor: executor, ax: AXSnapshotter())
+        let display = bench.display
+        let viewport = display.quartzBounds
+        func norm(_ r: CGRect) -> [Int] {
+            [Int((r.minX - viewport.minX) / viewport.width * 1000), Int((r.minY - viewport.minY) / viewport.height * 1000),
+             Int(((r.maxX - viewport.minX) / viewport.width * 1000).rounded(.up)), Int(((r.maxY - viewport.minY) / viewport.height * 1000).rounded(.up))]
+        }
+        let canvas = bench.canvasGlobalRect
+        let roi = [norm(canvas)[0] + 1, norm(canvas)[1] + 1, norm(canvas)[2] - 1, norm(canvas)[3] - 1]
+        let ended = OSAllocatedUnfairLock<ReactiveEndedPayload?>(initialState: nil)
+        reactive.onEnded = { payload in ended.withLock { $0 = payload } }
+        struct ModeRun {
+            let name: String
+            let mode: ReactiveMode
+            let signature: ReactiveSignature
+            let kind: BenchWindow.TargetKind
+            let size: CGSize
+        }
+        let patternSize = CGSize(width: 120, height: 48)
+        var runs = [
+            ModeRun(name: "diff_centroid", mode: .diffCentroid, signature: ReactiveSignature(minAreaPx: 400, maxAreaPx: 40_000, diffThreshold: 40),
+                    kind: .square(BGRAColor(r: 245, g: 245, b: 245)), size: CGSize(width: 50, height: 50)),
+            ModeRun(name: "template_match", mode: .templateMatch, signature: ReactiveSignature(tolerance: 24), kind: .pattern, size: patternSize),
+            ModeRun(name: "text_match", mode: .textMatch, signature: ReactiveSignature(text: "click me"), kind: .text("CLICK ME"),
+                    size: CGSize(width: 170, height: 44)),
+            ModeRun(name: "ax_appear", mode: .axAppear, signature: ReactiveSignature(axRole: "AXButton", axLabel: "Allow"), kind: .button("Allow"),
+                    size: CGSize(width: 110, height: 32)),
+        ]
+        if !AXIsProcessTrusted() { runs.removeLast() }
+        var out: [JSONValue] = []
+        for run in runs {
+            guard !bench.userInterrupted() else { break }
+            ended.withLock { $0 = nil }
+            bench.clearTargets()
+            var signature = run.signature
+            if run.mode == .templateMatch {
+                let basis = bench.showBasis(size: patternSize)
+                try? await Task.sleep(nanoseconds: 200_000_000) // the stream must hold the basis
+                signature.templateRoi = norm(basis)
+            }
+            let trials = 12
+            let start = ReactiveStartPayload(reactiveId: "arena-\(run.name)", displayId: display.id, roi: roi, mode: run.mode,
+                                             signature: signature, action: ReactiveActionSpec(tool: .mouseClick), cooldownMs: 0,
+                                             stableFrames: 1, maxActions: trials, maxCpm: 6000, timeoutMs: 60_000,
+                                             stopOn: ReactiveStopOn(count: trials))
+            guard case .success(let limits) = ReactiveLimits.validate(start, mode: .act) else { continue }
+            reactive.start(ReactiveTargetEngine.Context(start: start, limits: limits, viewport: viewport, displayID: display.id,
+                                                        blocklist: SensitiveAppBlocklist(), maskSecureFields: false, secureRects: []))
+            try? await Task.sleep(nanoseconds: 150_000_000) // template captured / diff baseline / AX observer armed
+            if run.mode == .templateMatch {
+                bench.clearTargets()
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            var reaction: [Double] = [], hits = 0, attempts = 0
+            for _ in 0..<trials {
+                guard !bench.userInterrupted() else {
+                    reactive.abort(.userOverride)
+                    break
+                }
+                try? await Task.sleep(nanoseconds: UInt64.random(in: 300_000_000...600_000_000))
+                bench.resetEvents()
+                let target = bench.spawn(run.kind, size: run.size)
+                attempts += 1
+                guard let down = await bench.waitMouseDown(timeout: 1.5) else { continue }
+                bench.noteSyntheticCursor()
+                reaction.append(perfMs(target.shownNs, down.ns))
+                if target.rect.insetBy(dx: -2, dy: -2).contains(down.global) { hits += 1 }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                bench.clearTargets()
+            }
+            bench.clearTargets()
+            for _ in 0..<60 where ended.withLock({ $0 }) == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+            if ended.withLock({ $0 }) == nil { reactive.abort(.cancelled) }
+            for _ in 0..<60 where ended.withLock({ $0 }) == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+            let summary = ended.withLock { $0 }
+            let accuracy = attempts > 0 ? Double(hits) / Double(attempts) * 100 : 0
+            let mean = PerfStats(reaction).mean
+            board.add("arena.modes", "reactive_engine/\(run.name) reaction", reaction,
+                      note: String(format: "hit %.0f%% (%d/%d), %.0f clicks/min bound; engine %@ actions=%d stale=%d content→post p50=%.1f ms",
+                                   accuracy, hits, attempts, mean > 0 ? 60_000 / mean : 0, summary?.reason.rawValue ?? "?",
+                                   summary?.actions ?? 0, summary?.staleRejected ?? 0, summary?.reactionP50Ms ?? 0))
+            out.append(["driver": "reactive_engine", "mode": .string(run.name), "reaction": PerfStats(reaction).json, "hits": .of(hits),
+                        "attempts": .of(attempts), "accuracy_pct": .of(accuracy), "engine_reason": .of(summary?.reason.rawValue),
+                        "engine_actions": .of(summary?.actions), "engine_stale_rejected": .of(summary?.staleRejected),
+                        "engine_reaction_p50_ms": .of(summary?.reactionP50Ms)])
+        }
+        return out
     }
 
     /// The production ReactiveTargetEngine (color_blob, full-canvas ROI) driving the arena: one run per mode,
@@ -1186,6 +1311,72 @@ final class BenchWindow {
         return Target(rect: globalRect(rect), shownNs: perfNowNs(), shownDate: Date())
     }
 
+    enum TargetKind {
+        case square(BGRAColor)
+        case pattern
+        case text(String)
+        case button(String)
+    }
+
+    /// One target of `kind` at a random free spot (5-mode arena). Buttons report their own mouseDown.
+    func spawn(_ kind: TargetKind, size: CGSize) -> Target {
+        clearTargets()
+        let bounds = canvas.bounds.insetBy(dx: 40, dy: 40)
+        let avoid = [patch.frame.insetBy(dx: -20, dy: -20)] + (lastTargetViewRect.map { [$0.insetBy(dx: -20, dy: -20)] } ?? [])
+        var rect = NSRect(x: bounds.midX, y: bounds.midY, width: size.width, height: size.height)
+        for _ in 0..<50 {
+            let r = NSRect(x: .random(in: bounds.minX...(bounds.maxX - size.width)), y: .random(in: bounds.minY...(bounds.maxY - size.height)),
+                           width: size.width, height: size.height)
+            if !avoid.contains(where: { $0.intersects(r) }) { rect = r; break }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let view = makeView(kind, frame: rect)
+        canvas.addSubview(view)
+        targets.append(view)
+        lastTargetViewRect = rect
+        CATransaction.commit()
+        CATransaction.flush()
+        view.displayIfNeeded()
+        CATransaction.flush()
+        return Target(rect: globalRect(rect), shownNs: perfNowNs(), shownDate: Date())
+    }
+
+    /// Shows the template-match basis pattern at a fixed spot and returns its Quartz global rect.
+    func showBasis(size: CGSize) -> CGRect {
+        let rect = NSRect(x: canvas.bounds.midX - size.width / 2, y: 30, width: size.width, height: size.height)
+        let view = makeView(.pattern, frame: rect)
+        canvas.addSubview(view)
+        targets.append(view)
+        view.displayIfNeeded()
+        CATransaction.flush()
+        return globalRect(rect)
+    }
+
+    private func makeView(_ kind: TargetKind, frame: NSRect) -> NSView {
+        switch kind {
+        case .square(let color):
+            let view = NSView(frame: frame)
+            view.wantsLayer = true
+            view.layer?.backgroundColor = Self.cg(color)
+            return view
+        case .pattern:
+            return PatternTargetView(frame: frame)
+        case .text(let text):
+            return TextTargetView(frame: frame, text: text)
+        case .button(let title):
+            let button = BenchButton(frame: frame)
+            button.title = title
+            button.bezelStyle = .rounded
+            button.onMouseDown = { [weak self] global, ns in self?.recordMouseDown(global, ns) }
+            return button
+        }
+    }
+
+    private func recordMouseDown(_ global: CGPoint, _ ns: UInt64) {
+        mouseDowns.append(MouseDown(global: global, ns: ns))
+    }
+
     private func addTarget(_ rect: NSRect, color: BGRAColor) {
         let view = NSView(frame: rect)
         view.wantsLayer = true
@@ -1274,6 +1465,49 @@ final class BenchWindow {
             }
         }
         return nil
+    }
+}
+
+/// Distinctive two-tone block for template matching (dark body, light bars).
+final class PatternTargetView: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 0.15, green: 0.15, blue: 0.2, alpha: 1).setFill()
+        bounds.fill()
+        NSColor(srgbRed: 0.95, green: 0.85, blue: 0.2, alpha: 1).setFill()
+        NSRect(x: 8, y: 8, width: bounds.width * 0.45, height: 8).fill()
+        NSRect(x: bounds.width * 0.55, y: bounds.height - 16, width: bounds.width * 0.4, height: 8).fill()
+        NSColor(srgbRed: 0.2, green: 0.8, blue: 0.9, alpha: 1).setFill()
+        NSRect(x: bounds.width * 0.4, y: bounds.height * 0.35, width: 14, height: bounds.height * 0.3).fill()
+    }
+}
+
+/// Plain text label (no control behaviour, so clicks reach the canvas).
+final class TextTargetView: NSView {
+    let text: String
+    init(frame: NSRect, text: String) {
+        self.text = text
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 28), .foregroundColor: NSColor.white]
+        (text as NSString).draw(at: CGPoint(x: 6, y: 4), withAttributes: attrs)
+    }
+}
+
+/// Real NSButton that reports its mouseDown time before normal handling (ax_appear arena).
+final class BenchButton: NSButton {
+    var onMouseDown: ((CGPoint, UInt64) -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        let ns = perfNowNs()
+        let cocoa = window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+        onMouseDown?(CGPoint(x: cocoa.x, y: primaryMaxY - cocoa.y), ns)
+        super.mouseDown(with: event)
     }
 }
 

@@ -79,6 +79,14 @@ final class ActionExecutor: @unchecked Sendable {
             "frontmost": .of(NSWorkspace.shared.frontmostApplication?.localizedName),
         ])
 
+        // Never post input into a system authentication dialog or the login window (checked again before each action).
+        if InputPolicy.isProtectedFrontmost(bundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
+            log.error("refused batch \(payload.batchId, privacy: .public): protected system UI frontmost (\(front, privacy: .public))")
+            Flight.rec("action", "refused.protected_ui", ["frontmost": .string(front)])
+            return result(.error, actionId: firstId, completed: 0, error: "A system authentication dialog is frontmost (\(front)); input refused")
+        }
+
         // Defense-in-depth Guide lock: refuse before touching anything.
         if let blocked = payload.actions.first(where: { !InputPolicy.isAllowed($0.tool, mode: mode) }) {
             log.notice("refused batch \(payload.batchId, privacy: .public) in guide mode")
@@ -97,6 +105,11 @@ final class ActionExecutor: @unchecked Sendable {
         var completed = 0
         for (index, action) in payload.actions.enumerated() {
             if isAborted { return result(.aborted, actionId: action.actionId, completed: completed) }
+            if action.tool != .wait, action.tool != .focusApp,
+               InputPolicy.isProtectedFrontmost(bundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+                return result(.error, actionId: action.actionId, completed: completed,
+                              error: "A system authentication dialog became frontmost; input refused")
+            }
             let actionStart = Date()
             hooks.actionStarted(action)
             Flight.rec("action", "start", payload: action, extra: ["index": .of(index), "batch_id": .string(payload.batchId)])
@@ -212,7 +225,7 @@ final class ActionExecutor: @unchecked Sendable {
                 try keyChord(KeyChord(keyCode: 51, modifiers: []))      // Delete
                 try interruptibleSleep(pacing.keystrokeDelay)
             }
-            if text.count > InputPolicy.pasteThreshold {
+            if InputPolicy.shouldPaste(text, speed: pacing.speed) {
                 try await paste(text)
             } else {
                 try typeText(text, pacing: pacing)

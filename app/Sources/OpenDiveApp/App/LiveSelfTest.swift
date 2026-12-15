@@ -180,6 +180,11 @@ enum LiveSelfTest {
         }
         check(hits > 0 && misses <= max(2, hits / 10), "AX round trip: \(hits) elements hit-test back into Calendar at their mapped centre, \(misses) misses (of \(snapshot.elements.count))")
 
+        // 3b. Phase 3 typing speed into a real third-party field (Calendar search; cleared afterwards).
+        await calendarSearchTyping(pid: front.pid, snapshot: snapshot, mapper: mapper, check: check) { actions, mapper, speed in
+            await run(actions, mapper: mapper, speed: speed)
+        }
+
         // 4. Read-only: what ⌘N (as KeyMap encodes it) triggers in Calendar's menus. Creating events is deliberately not
         // automated here: a cleanup that used undo removed an event that predated the test (see handoff).
         if let chord = try? KeyMap.chord(["cmd", "n"]) {
@@ -242,21 +247,50 @@ enum LiveSelfTest {
             return NSApp.isActive && window.isKeyWindow
         }
 
-        // Under InputPolicy.pasteThreshold so it goes through real keystrokes (longer text is pasted with ⌘V, which this
-        // menu-less scratch app cannot handle).
+        // Real keystrokes: the 78-char sample is non-ASCII (never pasted below 80), the 25-char one is under the Fastest
+        // paste threshold. Each runs 3× per speed: Phase 3 pacing (~7 / ~4 ms per char) must be lossless every time.
         let sample = "Lunch @ 12:30? ~$15 (50% off) {ok} [x] <y> a_b+c=d|e/f\\g; \"q\" 'r' `s` - café 🙂"
-        assert(sample.count <= InputPolicy.pasteThreshold)
-        for speed in [SpeedMode.normal, .fastest] {
+        let short = "the quick brown fox jumps"
+        assert(sample.count <= InputPolicy.pasteThreshold && !InputPolicy.shouldPaste(sample, speed: .fastest))
+        assert(!InputPolicy.shouldPaste(short, speed: .fastest))
+        for text in [short, sample] {
+            for speed in [SpeedMode.normal, .fastest] {
+                var exact = 0, submitted = 0, worst = "", ms: [Int] = []
+                for _ in 0..<3 {
+                    let ready = await prepare("")
+                    let started = Date()
+                    let result = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])),
+                                            spec(.typeText, ActionArgs(text: text, submit: true))], mapper, speed)
+                    ms.append(Int(Date().timeIntervalSince(started) * 1000))
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    let typed = field.stringValue
+                    if ready, result.status == .ok, typed == text { exact += 1 } else { worst = typed }
+                    if recorder.value == text { submitted += 1 }
+                }
+                check(exact == 3 && submitted == 3,
+                      "type_text \(speed.rawValue) \(text.count) chars ×3: exact \(exact)/3 submitted \(submitted)/3 in \(ms) ms" +
+                      (worst.isEmpty ? "" : " got=\"\(worst)\""))
+            }
+        }
+
+        // Clipboard paste (Fastest ≥40-char ASCII, any speed >80): needs an Edit ▸ Paste key equivalent, which this
+        // accessory app gets from a temporary main menu. The user's clipboard must come back unchanged.
+        let savedMenu = NSApp.mainMenu
+        NSApp.mainMenu = Self.pasteMenu()
+        defer { NSApp.mainMenu = savedMenu }
+        let original = NSPasteboard.general.string(forType: .string)
+        let originalTypes = NSPasteboard.general.pasteboardItems?.first?.types.map(\.rawValue) ?? []
+        for (label, text, speed) in [("fastest 45-char ASCII", String(repeating: "paste-me ", count: 5), SpeedMode.fastest),
+                                     ("normal 120-char", String(repeating: "long paste text ", count: 7) + "end", SpeedMode.normal)] {
             let ready = await prepare("")
             let started = Date()
-            let result = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])),
-                                    spec(.typeText, ActionArgs(text: sample, submit: true))], mapper, speed)
+            let result = await run([spec(.typeText, ActionArgs(text: text))], mapper, speed)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            let typed = field.stringValue
-            check(ready && result.status == .ok && typed == sample && recorder.value == sample,
-                  "type_text \(speed.rawValue): \(sample.count) chars in \(ms)ms status=\(result.status.rawValue) key=\(ready) " +
-                  "exact=\(typed == sample) submitted=\(recorder.value == sample)" + (typed == sample ? "" : " got=\"\(typed)\""))
+            try? await Task.sleep(nanoseconds: 500_000_000) // past the 250 ms clipboard restore
+            let restored = NSPasteboard.general.string(forType: .string) == original
+                && (NSPasteboard.general.pasteboardItems?.first?.types.map(\.rawValue) ?? []) == originalTypes
+            check(ready && result.status == .ok && field.stringValue == text && restored,
+                  "paste \(label): exact=\(field.stringValue == text) in \(ms) ms, clipboard restored=\(restored)")
         }
         let ready = await prepare("stale text")
         let result = await run([spec(.typeText, ActionArgs(text: "Fresh", clearFirst: true))], mapper, .normal)
@@ -401,6 +435,67 @@ private final class DoubleClickPad: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { doubleClicks += 1 } else if event.clickCount == 1 { singleClicks += 1 }
+    }
+}
+
+extension LiveSelfTest {
+    /// Minimal main menu so ⌘V reaches the first responder's `paste:` in this menu-less accessory app.
+    static func pasteMenu() -> NSMenu {
+        let main = NSMenu()
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        main.addItem(editItem)
+        return main
+    }
+
+    /// type_text into Calendar's search field (harmless UI state; cleared afterwards): proves Phase 3 typing speed is
+    /// lossless in a real third-party AppKit text field, read back through AX.
+    fileprivate static func calendarSearchTyping(
+        pid: pid_t, snapshot: AXSnapshot, mapper: CoordinateMapper, check: (Bool, String) -> Void,
+        run: (_ actions: [ActionSpec], _ mapper: CoordinateMapper, _ speed: SpeedMode) async -> ActionResultPayload
+    ) async {
+        func spec(_ tool: ActionTool, _ args: ActionArgs) -> ActionSpec {
+            ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
+        }
+        guard let search = snapshot.elements.first(where: {
+            ($0.role == "AXSearchField" || $0.role == "AXTextField") && ($0.label ?? "").lowercased().contains("search")
+        }), search.bounds.count == 4 else {
+            check(false, "Calendar search field not found in AX snapshot")
+            return
+        }
+        let app = AXUIElementCreateApplication(pid)
+        func focusedValue() -> String? {
+            var focused: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+                  let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+            var value: CFTypeRef?
+            // swiftlint:disable:next force_cast
+            guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &value) == .success else { return nil }
+            return value as? String
+        }
+        let b = search.bounds.map(Double.init)
+        let click = spec(.mouseClick, ActionArgs(x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2))
+        for (text, speed) in [("quick brown fox 1234 xyzq", SpeedMode.normal), ("quick brown fox 1234 xyzq", .fastest),
+                              ("Lunch @ 12:30? ~$15 (50% off) {ok} [x] <y> a_b+c=d|e/f; \"q\" 'r' - cafe", .fastest)] {
+            _ = await run([click], mapper, .normal)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let started = Date()
+            let result = await run([spec(.typeText, ActionArgs(text: text, clearFirst: true))], mapper, speed)
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            let value = focusedValue()
+            check(result.status == .ok && value == text,
+                  "Calendar search type_text \(speed.rawValue) \(text.count) chars in \(ms) ms: exact=\(value == text)" +
+                  (value == text ? "" : " got=\"\(value ?? "nil")\""))
+        }
+        // Clean up: clear the field and leave search.
+        _ = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])), spec(.keyPress, ActionArgs(keys: ["delete"])),
+                       spec(.keyPress, ActionArgs(keys: ["escape"]))], mapper, .normal)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check((focusedValue() ?? "").isEmpty, "Calendar search cleared afterwards (value=\"\(focusedValue() ?? "")\")")
     }
 }
 

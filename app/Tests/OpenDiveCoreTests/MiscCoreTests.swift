@@ -156,8 +156,8 @@ final class InputPolicyTests: XCTestCase {
     }
 
     func testPacingMatchesSpec() {
-        // Phase 2 hill-climb: Normal glide 180 → 120 ms; Fastest warps (no glide).
-        XCTAssertEqual(ExecutionPacing.forSpeed(.normal).cursorAnimation, 0.120)
+        // Hill-climb: Normal glide 180 → 120 (Phase 2) → 55 ms (Phase 3); Fastest warps (no glide).
+        XCTAssertEqual(ExecutionPacing.forSpeed(.normal).cursorAnimation, 0.055)
         XCTAssertEqual(ExecutionPacing.forSpeed(.fastest).cursorAnimation, 0)
         XCTAssertEqual(ExecutionPacing.forSpeed(.normal).settle, 0.150)
         XCTAssertEqual(ExecutionPacing.forSpeed(.fastest).settle, 0.050)

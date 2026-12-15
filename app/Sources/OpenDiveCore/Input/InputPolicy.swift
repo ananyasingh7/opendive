@@ -29,6 +29,28 @@ public enum InputPolicy {
 
     /// Type via clipboard paste above this many characters (SPEC §5.2A type_text).
     public static let pasteThreshold = 80
+    /// Fastest: plain printable ASCII at least this long is pasted. Measured crossover (Phase 3 bench): paste costs a
+    /// fixed ~130 ms (⌘V + 120 ms for the app to read the clipboard) vs ~4 ms/char typing, so shorter text types faster.
+    public static let fastestPasteThreshold = 40
+
+    /// System authentication / login UI that synthetic input must never reach (a password dialog appeared mid
+    /// self-test in Phase 3 and took the keystrokes meant for the scratch field).
+    public static let protectedFrontmostBundles: Set<String> = [
+        "com.apple.securityagent", "com.apple.loginwindow", "com.apple.coreautha", "com.apple.localauthentication.uiagent",
+        "com.apple.screensaver.engine",
+    ]
+
+    public static func isProtectedFrontmost(bundleId: String?) -> Bool {
+        guard let id = bundleId?.lowercased() else { return false }
+        return protectedFrontmostBundles.contains(id)
+    }
+
+    /// Paste instead of per-key typing? Non-ASCII, control characters and newlines always type in Fastest below 80.
+    public static func shouldPaste(_ text: String, speed: SpeedMode) -> Bool {
+        if text.count > pasteThreshold { return true }
+        guard speed == .fastest, text.count >= fastestPasteThreshold else { return false }
+        return text.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value < 0x7F }
+    }
 }
 
 /// Speed-dependent pacing (SPEC §3.2).
@@ -54,19 +76,25 @@ public struct ExecutionPacing: Equatable, Sendable {
     public var chordHold: TimeInterval = 0.008
     /// Gap between `repeat`ed key_press chords (never after the last one).
     public var keyRepeatGap: TimeInterval = 0.020
+    /// The speed these values were made for (paste policy).
+    public var speed: SpeedMode = .normal
 
-    /// Phase 2 (perf bench): Fastest drops the glide (warp + one mouseMoved) and keeps only the holds that native
-    /// controls need; Normal stays human-paced but without the 30 ms hover / 25 ms hold / 180 ms glide of Phase 1.
+    /// Fastest drops the glide (warp + one mouseMoved) and keeps only the holds native controls need (Phase 2); Normal
+    /// is still a visible glide but tightened twice (Phase 1: 180/30/25 ms → Phase 2: 120/15/18 → Phase 3: 55/8/12).
     public static func forSpeed(_ speed: SpeedMode) -> ExecutionPacing {
         switch speed {
         case .normal:
-            return ExecutionPacing(cursorAnimation: 0.120, settle: 0.150, interActionDelay: 0.040,
-                                   keystrokeDelay: 0.013, keyHold: 0.010, preSubmitDelay: 0.040,
-                                   clickHover: 0.015, clickHold: 0.018, multiClickGap: 0.060, chordHold: 0.008, keyRepeatGap: 0.020)
+            // Phase 3: 55 ms glide, 8 ms hover, 12 ms hold (click ≈ 75–85 ms); ~7 ms/char typing.
+            return ExecutionPacing(cursorAnimation: 0.055, settle: 0.150, interActionDelay: 0.020,
+                                   keystrokeDelay: 0.0035, keyHold: 0.0025, preSubmitDelay: 0.030,
+                                   clickHover: 0.008, clickHold: 0.012, multiClickGap: 0.060, chordHold: 0.008, keyRepeatGap: 0.015,
+                                   speed: .normal)
         case .fastest:
+            // Phase 3: ~3–4 ms/char typing.
             return ExecutionPacing(cursorAnimation: 0, settle: 0.050, interActionDelay: 0.010,
-                                   keystrokeDelay: 0.007, keyHold: 0.005, preSubmitDelay: 0.040,
-                                   clickHover: 0.002, clickHold: 0.006, multiClickGap: 0.035, chordHold: 0.005, keyRepeatGap: 0.008)
+                                   keystrokeDelay: 0.0015, keyHold: 0.0012, preSubmitDelay: 0.020,
+                                   clickHover: 0.002, clickHold: 0.006, multiClickGap: 0.035, chordHold: 0.005, keyRepeatGap: 0.008,
+                                   speed: .fastest)
         }
     }
 }

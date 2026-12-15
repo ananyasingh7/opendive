@@ -27,11 +27,11 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 197/197 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 203/203 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
-  $ swift test                       → Executed 197 tests, with 0 failures (0 unexpected)
+  $ swift test                       → Executed 203 tests, with 0 failures (0 unexpected)
   $ ./scripts/bundle.sh release      → build/OpenDive.app assembled; signed with "Terminal Local Signing"; codesign --verify --strict OK
   $ swift format lint (4-space cfg)  → 0 import-order / naming / force-try findings (formatting-only rules not enforced; no repo lint config exists)
   $ open -n -W build/OpenDive.app --args --live-selftest <report>   → RESULT: all checks passed (see live-test section below)
@@ -676,3 +676,104 @@ Notes on the table:
 - Reactive engine against third-party apps (arena only). `text_match`, `template_match` and `ax_appear` are unit-tested or partially exercised, not arena-measured.
 - ChatGPT desktop's tiny AX tree (native app; not fixable via Chromium attributes).
 - Display 4 (portrait DELL) dropped out of the display list during the session (environment), so its two `mouse_move` checks were not generated in the final self-test.
+
+## Phase 3 Hill-Climb — Phase 2 → Phase 3 Scoreboard
+
+*2026-12-15. The user approved the Phase 2 decisions (`AXManualAccessibility` with `AXEnhancedUserInterface` fallback, the 2-frame quiet settle, the faster glide).*
+
+**Status at hand-off:**
+- `swift build`: 0 warnings. `swift test`: **203/203**.
+- `--v11-integration` against the **real** Python daemon: **all checks passed**.
+- **Live input tests (`--live-selftest`, the input/arena parts of `--perf-bench`) are PAUSED at the user's request.** See "Incident" below.
+- The release bundle has **not** been re-signed since the incident. Run `./scripts/bundle.sh release` before the paused live runs.
+
+### Incident (must read)
+- During the first Phase 3 `--live-selftest`, a macOS authentication dialog (**`com.apple.SecurityAgent`**) appeared and took focus. It came after the `mouse_move` checks and before the typing checks; its requester is unknown.
+- The self-test's synthetic keystrokes (sample sentences, ⌘A, Return) most likely went into that dialog, which may have registered wrong-password submissions. Every input check failed, and `focus_app` reported SecurityAgent frontmost. The user was told and asked to handle the dialog.
+- **Fix (production):** `ActionExecutor` now refuses any batch, and any action mid-batch, while a protected system UI is frontmost. `InputPolicy.protectedFrontmostBundles`: SecurityAgent, loginwindow, coreautha, LocalAuthentication UI agent, ScreenSaverEngine. Unit-tested.
+- **TODO before resuming:** make `--live-selftest` and `--perf-bench` check this before every step too, beyond the executor's own refusal.
+
+### 1. Live Swift ↔ real Python daemon v1.1 integration (`--v11-integration <report>`)
+
+**How it works**
+- **Real daemon process:** spawns `uv run --project <daemon> python <launcher>`. The launcher (written at runtime, kept in the report's work dir) runs the **unmodified** `opendive_daemon.main`; it only sets `harness.API` (the OpenRouter base URL) to a local HTTP stand-in (`FakeOpenRouter`). The stand-in streams scripted SSE tool calls `inspect_region(250,250,750,750)` → `wait(150)` → `task_complete`. No network, no real key.
+- **Production app code:** the app side runs `DaemonClient` and the new **`FramePipeline`**, extracted from `AppModel` so AppModel and the harness share one code path for frames and `executeAndPush`.
+- **Checks:** both sides' flight recorders, the daemon's stderr, and the stand-in's request bodies.
+- **Cleanup:** the work dir (frames and AX of the user's screen) is deleted afterwards.
+
+**Result: all 15 checks pass.**
+- `OPENDIVE_READY` capabilities parsed: `["post_action_push","roi_capture","frame_timing"]`.
+- `session.start` with all 4 app capabilities accepted by the strict Pydantic validator (state.changed → LISTENING/session_started).
+- turn_start full frame, then `request_frame{reason: roi, roi:[250,250,750,750], include_ax:false, request_id, basis_frame_id}`. The ROI frame (103 KB, compose 2.8 ms, 0 AX) was **correlated by the daemon** (`frame.received reason=roi`).
+- `action.execute` carried `capture_after{max_edge 768, q 65, include_ax true, settle_ms_max 70}`.
+- `action.result` went out **before** the pushed frame (app flight-log seq 31 < 36). The daemon accepted the **pushed** post_action frame **without fallback**, with `settle_ms`, `settled` and `timing {captured_at_ms, frame_age_ms 6.2, compose_ms 5.4, ax_ms 2.8, bytes}`.
+- 0 `ipc.error` / `frame.timeout` / invalid tool args; no 1007 close; no tracebacks.
+- 3 LLM rounds, and the ROI crop and the pushed frame both reached the LLM request bodies.
+
+**Wire bugs found and fixed**
+- **`settle_ms` for input-less batches.** A `wait`-only batch posts no input, so `settle_ms` was measured from `lastInputNs = 0` and came out as **648,890,919 ms**, with `settled:false`. It now uses the batch end when the batch posted no input.
+- **Harness (not product):** the stand-in answered the daemon's httpx `HEAD /models` preconnect with a body, which desynced keep-alive (`RemoteProtocolError`).
+
+**Observations**
+- The daemon's `mono_ms` and the app's `timing.captured_at_ms` are on the **same monotonic clock**, so frame age can be computed across the two processes.
+- The pushed frame hit the 70 ms Fastest cap with `settled:false`, because the Claude Code spinner was animating in the viewport. That's correct behaviour.
+
+### 2. Pacing (implemented and unit-tested; **live verification pending**, see Incident)
+
+| | Phase 2 | Phase 3 |
+|---|---|---|
+| Normal click | glide 120 + hover 15 + hold 18 (173 ms execute) | **55 + 8 + 12** (target ~75–85 ms), inter-action 40 → 20 ms |
+| Normal type_text | 13 + 10 ms/char (≈24 ms/char measured) | **3.5 + 2.5** (≈7 ms/char) |
+| Fastest type_text | 7 + 5 ms/char (≈13 ms/char measured) | **1.5 + 1.2** (≈4 ms/char) |
+| preSubmit (normal / fastest) | 40 / 40 ms | 30 / 20 ms |
+
+- **Paste policy** (`InputPolicy.shouldPaste`):
+  - any text over 80 chars (as before);
+  - **Fastest: printable-ASCII text of ≥40 chars.** Paste is a fixed ~130 ms (⌘V + 120 ms for the app to read the clipboard) against ~4 ms/char, so the requested ≥24 would be *slower* than typing.
+  - Non-ASCII text and newlines are always typed.
+- **The live self-test will verify:**
+  - NSButton 15/15, double-click 5/5 and key repeat 20/20 at both speeds;
+  - 25- and 78-char exact ×3 into an NSTextField at both speeds;
+  - paste exact with the **clipboard restored** (string and types);
+  - **type_text into Calendar's search field** (harmless, cleared afterwards), 25-char Normal/Fastest and 74-char Fastest, read back through AX.
+- **`--perf-bench` actions** adds the 45-char crossover row (typed vs pasted).
+
+### 3. VideoToolbox JPEG vs vImage + ImageIO (offline, release build, synthetic text-dense 2589×1440 frame; encode only, after a shared vImage scale)
+
+| Size / quality | ImageIO | VideoToolbox | Bytes (IO vs VT) |
+|---|---|---|---|
+| 1024 / q65 | 1.74 / 1.84 ms | **1.01 / 1.12 ms** | 171.0 vs 171.8 KB (+0.5 %) |
+| 896 / q60 | 1.22 / 1.35 ms | 0.87 / 0.92 ms | 116.6 vs **128.1 KB (+10 %)** |
+| 768 / q65 | 0.91 / 0.98 ms | **0.77 / 0.81 ms** | 92.4 vs 93.0 KB (+0.7 %) |
+
+- **Quality sweep:** VideoToolbox's JPEG `Quality` is **two-level** on this machine. Below 0.60 the output is ~70 % of the ImageIO-q65 bytes; at 0.60 or above it is pinned at ImageIO-q65-equivalent output for every value. It cannot honour q55, q75 or q80.
+- **Decision:** `JPEGEncoderChoice.prefersVideoToolbox` = **q63–67 only**, which is strictly faster at ±1 % bytes. ImageIO handles every other quality.
+- **Where it applies:** today's daemon profiles (turn_start / capture_after q65) take the VideoToolbox path; ROI q75 stays on ImageIO.
+- **Code:** `OpenDiveCore/Capture/HardwareJPEGEncoder` (cached session per size). Its output is checked to decode as `public.jpeg` at the right size. It does not report whether the media engine was used (`hw=?`).
+- **Pending:** the live `--perf-bench` `encode.jpeg_engine` rows on real frames.
+
+### 4. Reactive detectors (offline, release build, full 2589×1440 viewport)
+
+| Mode | Phase 2 | Phase 3 |
+|---|---|---|
+| `color_blob` | — | 1.72 / 1.81 ms |
+| `diff_centroid` | — | 1.00 / 1.01 ms (+0.68 ms per baseline grid) |
+| `template_match` | 0.19 ms but **~20 px off** (14×4-sample coarse grid) | **1.39 / 1.40 ms, ≤6 px** (3-level pyramid, see below) |
+| `text_match` (Vision `.fast`, 1280×720 ROI) | cold first call 214 ms | **12.8 ms p50**; cold start paid by a warm-up at run start; `recognitionLanguages = en-US` |
+| `ax_appear` | 20 Hz poll (≤50 ms + walk) | **event-driven:** AXObserver (created / window created / layout / focus / value / title) triggers an immediate lookup; reaction measured from the notification; the 50 ms poll stays as a fallback |
+
+- **Template-match pyramid:** a scout pass keeps the top 8 candidates with non-maximum suppression, then coarse refinement (short side ≥8 samples), then fine refinement, each within ±2 steps.
+- **5-mode live arena** (`arena.modes`, ready to run): diff_centroid (white square), template_match (pattern captured from a basis shown at start), text_match ("CLICK ME" label), ax_appear (a real `NSButton` "Allow" appearing), each 12 trials. color_blob keeps its 4 arena variants. **Pending live run.**
+
+### Phase 2 → Phase 3 summary
+
+| Metric | Phase 2 | Phase 3 |
+|---|---|---|
+| v1.1 against the real daemon | unit tests only | **15/15 live checks; 2 wire bugs fixed** (settle_ms; harness keep-alive) |
+| JPEG encode, 1024 / q65 | 1.7 ms (ImageIO) | **1.0 ms (VideoToolbox)**, same bytes |
+| template_match, full viewport | 0.19 ms, wrong by ~20 px | 1.39 ms, ≤6 px |
+| text_match cold start | 214 ms | warmed before the first target |
+| ax_appear | 50 ms poll | AX notifications |
+| Normal click / type_text | 173 ms / 24 ms per char | 55 + 8 + 12 / ≈7 ms per char (**live check pending**) |
+| Fastest type_text | 13 ms per char | ≈4 ms/char; 45+-char ASCII pasted (**live check pending**) |
+| Input into system auth dialogs | possible | **refused** |

@@ -99,75 +99,124 @@ public enum DiffCentroidDetector {
     }
 }
 
-/// Grayscale template captured from a basis frame and searched at a coarse scale.
+/// Grayscale template captured from a basis frame, searched as a 3-level pyramid: a very coarse pass over the whole ROI
+/// keeps the 8 best candidates (Phase 3 offline bench: 0.19 ms for 2589×1440, but only ~20 px accurate), then a coarse
+/// (short side ≥ 8 samples) and a fine pass refine each candidate inside a ±2-step window.
 public struct TemplateMatcher: Sendable {
-    public let factor: Int
-    public let width: Int
-    public let height: Int
-    public let pixels: [UInt8]
+    struct Level: Sendable {
+        let factor: Int
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+    }
+
+    let scout: Level
+    let coarse: Level
+    let fine: Level
     /// Size of the template in buffer pixels.
     public let sourceSize: CGSize
+    public var factor: Int { coarse.factor }
+    public var width: Int { coarse.width }
+    public var height: Int { coarse.height }
 
-    /// `factor` is chosen so the coarse template's long edge is ~12–16 samples (fast, still discriminative).
     public init?(_ view: BGRAView, rect: CGRect) {
         let area = rect.intersection(view.bounds).integral
         guard !area.isNull, area.width >= 4, area.height >= 4 else { return nil }
-        let f = max(1, Int(max(area.width, area.height)) / 14)
-        let w = Int(area.width) / f, h = Int(area.height) / f
-        guard w >= 2, h >= 2 else { return nil }
-        var out = [UInt8](repeating: 0, count: w * h)
-        for y in 0..<h {
-            for x in 0..<w {
-                out[y * w + x] = UInt8(clamping: view.luma(Int(area.minX) + x * f, Int(area.minY) + y * f))
+        let shortSide = Int(min(area.width, area.height)), longSide = Int(max(area.width, area.height))
+        // Coarse: short side ≥ 8 samples, long side ≤ 48. Fine: about 3× denser.
+        let coarseFactor = max(1, min(shortSide / 8, max(1, longSide / 48 + 1)))
+        let fineFactor = max(1, coarseFactor / 3)
+        func level(_ f: Int) -> Level? {
+            let w = Int(area.width) / f, h = Int(area.height) / f
+            guard w >= 2, h >= 2 else { return nil }
+            var out = [UInt8](repeating: 0, count: w * h)
+            for y in 0..<h {
+                for x in 0..<w { out[y * w + x] = UInt8(clamping: view.luma(Int(area.minX) + x * f, Int(area.minY) + y * f)) }
+            }
+            return Level(factor: f, width: w, height: h, pixels: out)
+        }
+        let scoutFactor = max(coarseFactor, longSide / 14)
+        guard let sc = level(scoutFactor), let c = level(coarseFactor), let fl = level(fineFactor) else { return nil }
+        scout = sc
+        coarse = c
+        fine = fl
+        sourceSize = area.size
+    }
+
+    /// Lowest-SAD placement of `level` with origins inside `origins` (buffer pixels, stepped by the level factor).
+    private func search(_ view: BGRAView, level: Level, origins: CGRect, limit: Int) -> (x: Int, y: Int, sad: Int)? {
+        search(view, level: level, origins: origins, limit: limit, keep: 1).first
+    }
+
+    /// Up to `keep` best placements, at least one template apart (non-maximum suppression).
+    private func search(_ view: BGRAView, level: Level, origins: CGRect, limit: Int, keep: Int) -> [(x: Int, y: Int, sad: Int)] {
+        let f = level.factor
+        let bounds = view.bounds
+        let minX = max(0, Int(origins.minX)), minY = max(0, Int(origins.minY))
+        let maxX = min(Int(bounds.width) - level.width * f, Int(origins.maxX))
+        let maxY = min(Int(bounds.height) - level.height * f, Int(origins.maxY))
+        guard maxX >= minX, maxY >= minY else { return [] }
+        // Luma of every sample the search touches, once (coarse grid of the search window).
+        let cols = (maxX - minX) / f + level.width, rows = (maxY - minY) / f + level.height
+        var grid = [UInt8](repeating: 0, count: cols * rows)
+        for y in 0..<rows {
+            for x in 0..<cols {
+                grid[y * cols + x] = UInt8(clamping: view.luma(min(Int(bounds.width) - 1, minX + x * f), min(Int(bounds.height) - 1, minY + y * f)))
             }
         }
-        factor = f
-        width = w
-        height = h
-        pixels = out
-        sourceSize = area.size
+        var top: [(x: Int, y: Int, sad: Int)] = []
+        var cutoff = limit + 1 // SAD a placement must beat to enter `top`
+        let separation = max(level.width, level.height) * f / 2
+        grid.withUnsafeBufferPointer { g in
+            level.pixels.withUnsafeBufferPointer { t in
+                for oy in 0...((maxY - minY) / f) {
+                    for ox in 0...((maxX - minX) / f) {
+                        var sad = 0
+                        var ty = 0
+                        while ty < level.height, sad < cutoff {
+                            let grow = (oy + ty) * cols + ox, trow = ty * level.width
+                            for tx in 0..<level.width { sad += abs(Int(g[grow + tx]) - Int(t[trow + tx])) }
+                            ty += 1
+                        }
+                        guard sad < cutoff else { continue }
+                        let x = minX + ox * f, y = minY + oy * f
+                        if let near = top.firstIndex(where: { abs($0.x - x) < separation && abs($0.y - y) < separation }) {
+                            if sad < top[near].sad { top[near] = (x, y, sad) }
+                        } else {
+                            top.append((x, y, sad))
+                        }
+                        top.sort { $0.sad < $1.sad }
+                        if top.count > keep { top.removeLast() }
+                        if top.count == keep { cutoff = top[keep - 1].sad }
+                    }
+                }
+            }
+        }
+        return top
     }
 
     /// Best match inside `roi` whose mean absolute luma difference is ≤ `maxMeanDiff` (0..255).
     public func detect(_ view: BGRAView, roi: CGRect, maxMeanDiff: Int) -> Detection? {
         let area = roi.intersection(view.bounds).integral
-        guard !area.isNull else { return nil }
-        let f = factor
-        let cols = Int(area.width) / f, rows = Int(area.height) / f
-        guard cols >= width, rows >= height else { return nil }
-        // Coarse copy of the search area once (luma per coarse sample).
-        var search = [UInt8](repeating: 0, count: cols * rows)
-        for y in 0..<rows {
-            for x in 0..<cols {
-                search[y * cols + x] = UInt8(clamping: view.luma(Int(area.minX) + x * f, Int(area.minY) + y * f))
-            }
+        guard !area.isNull, area.width >= sourceSize.width, area.height >= sourceSize.height else { return nil }
+        let origins = CGRect(x: area.minX, y: area.minY, width: area.width - sourceSize.width, height: area.height - sourceSize.height)
+        // Scout: generous limit (coarse sampling blurs edges), keep 8 candidates.
+        let candidates = search(view, level: scout, origins: origins, limit: 2 * maxMeanDiff * scout.width * scout.height, keep: 8)
+        guard !candidates.isEmpty else { return nil }
+        func refine(_ c: (x: Int, y: Int, sad: Int), from step: Int, level: Level) -> (x: Int, y: Int, sad: Int)? {
+            // ±2 steps: a coarse optimum can sit almost two steps from the true one (sampling phase).
+            let s = CGFloat(2 * step)
+            let window = CGRect(x: CGFloat(c.x) - s, y: CGFloat(c.y) - s, width: 2 * s, height: 2 * s)
+                .intersection(origins.insetBy(dx: -0.5, dy: -0.5))
+            return search(view, level: level, origins: window, limit: Int.max / 4)
         }
-        let limit = maxMeanDiff * width * height
-        var best = limit + 1, bestX = -1, bestY = -1
-        search.withUnsafeBufferPointer { s in
-            pixels.withUnsafeBufferPointer { t in
-                for oy in 0...(rows - height) {
-                    for ox in 0...(cols - width) {
-                        var sad = 0
-                        var ty = 0
-                        while ty < height, sad < best {
-                            let srow = (oy + ty) * cols + ox, trow = ty * width
-                            for tx in 0..<width { sad += abs(Int(s[srow + tx]) - Int(t[trow + tx])) }
-                            ty += 1
-                        }
-                        if sad < best {
-                            best = sad
-                            bestX = ox
-                            bestY = oy
-                        }
-                    }
-                }
-            }
-        }
-        guard bestX >= 0, best <= limit else { return nil }
-        let origin = CGPoint(x: area.minX + CGFloat(bestX * f), y: area.minY + CGFloat(bestY * f))
-        let bounds = CGRect(origin: origin, size: sourceSize)
-        return Detection(point: CGPoint(x: bounds.midX, y: bounds.midY), bounds: bounds, areaPx: Int(sourceSize.width * sourceSize.height),
-                         score: Double(best) / Double(width * height))
+        let coarseBest = candidates.compactMap { refine($0, from: scout.factor, level: coarse) }.min { $0.sad < $1.sad }
+        guard let rough = coarseBest, rough.sad <= maxMeanDiff * coarse.width * coarse.height else { return nil }
+        let refined = refine(rough, from: coarse.factor, level: fine) ?? rough
+        let score = Double(refined.sad) / Double(fine.width * fine.height)
+        guard score <= Double(maxMeanDiff) else { return nil }
+        let bounds = CGRect(origin: CGPoint(x: refined.x, y: refined.y), size: sourceSize)
+        return Detection(point: CGPoint(x: bounds.midX, y: bounds.midY), bounds: bounds,
+                         areaPx: Int(sourceSize.width * sourceSize.height), score: score)
     }
 }

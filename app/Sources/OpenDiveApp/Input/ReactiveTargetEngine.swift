@@ -122,6 +122,8 @@ final class ReactiveTargetEngine: @unchecked Sendable {
             finish(.error, error: "template_roi could not be captured from the current frame")
             return
         }
+        if ctx.start.mode == .axAppear { startAXObserver() }
+        if ctx.start.mode == .textMatch { Self.visionWarmup }
         listener = capture.addFrameListener { [weak self] frame in self?.offer(frame) }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.02, repeating: 0.02, leeway: .milliseconds(2))
@@ -146,7 +148,7 @@ final class ReactiveTargetEngine: @unchecked Sendable {
     }
 
     private func tick() {
-        guard var run, let ctx = context, !abortRequested else { return }
+        guard let run, let ctx = context, !abortRequested else { return }
         let now = MachClock.nowNs()
         if let reason = run.stopReason(nowNs: now) {
             finish(reason)
@@ -167,23 +169,9 @@ final class ReactiveTargetEngine: @unchecked Sendable {
                 return
             }
         }
-        if ctx.start.mode == .axAppear, now &- lastAXPollNs > 50_000_000 {
-            lastAXPollNs = now
-            let signature = ctx.start.signature ?? ReactiveSignature()
-            let found = ax.findElement(role: signature.axRole, label: signature.axLabel, in: roiGlobal)
-            if let found {
-                let point = CGPoint(x: found.midX, y: found.midY)
-                run.noteSeen(nowNs: now)
-                self.run = run
-                if stale.isStale(evidenceNs: now, detection: point) {
-                    self.run?.noteStale()
-                } else if stability.observe(point) {
-                    act(at: point, seenNs: now)
-                }
-            } else {
-                _ = stability.observe(nil)
-            }
-        }
+        // ax_appear: AXObserver notifications trigger an immediate check; this 50 ms poll is the fallback for apps
+        // that post no notifications.
+        if ctx.start.mode == .axAppear, now &- lastAXPollNs > 50_000_000 { axCheck(now: now) }
         // Static screen after our action: SCStream sends nothing new, so re-examine the last frame once the stale
         // window has passed (a target that is still there is real).
         if ctx.start.mode != .axAppear, let recheck = stale.recheckAtNs, now >= recheck,
@@ -193,6 +181,75 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         }
         emitEventIfDue()
     }
+
+    private func axCheck(now: UInt64) {
+        guard let ctx = context, run != nil, !abortRequested else { return }
+        lastAXPollNs = now
+        let signature = ctx.start.signature ?? ReactiveSignature()
+        guard let found = ax.findElement(role: signature.axRole, label: signature.axLabel, in: roiGlobal) else {
+            _ = stability.observe(nil)
+            return
+        }
+        let point = CGPoint(x: found.midX, y: found.midY)
+        run?.noteSeen(nowNs: now)
+        if stale.isStale(evidenceNs: now, detection: point) {
+            run?.noteStale()
+        } else if stability.observe(point) {
+            act(at: point, seenNs: axNotifiedNs ?? now)
+        }
+        axNotifiedNs = nil
+    }
+
+    // MARK: AX notifications (ax_appear)
+
+    private var axObserver: AXObserver?
+    /// When the last AX notification arrived (reaction is measured from it).
+    private var axNotifiedNs: UInt64?
+
+    private func startAXObserver() {
+        guard let pid = frontPid else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            var observer: AXObserver?
+            let callback: AXObserverCallback = { _, _, _, refcon in
+                guard let refcon else { return }
+                let engine = Unmanaged<ReactiveTargetEngine>.fromOpaque(refcon).takeUnretainedValue()
+                let at = MachClock.nowNs()
+                engine.queue.async {
+                    if engine.axNotifiedNs == nil { engine.axNotifiedNs = at }
+                    engine.axCheck(now: at)
+                }
+            }
+            guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+            let app = AXUIElementCreateApplication(pid)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            for name in [kAXCreatedNotification, kAXWindowCreatedNotification, kAXLayoutChangedNotification,
+                         kAXFocusedUIElementChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification] {
+                AXObserverAddNotification(observer, app, name as CFString, refcon)
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            self.queue.async { self.axObserver = observer }
+        }
+    }
+
+    private func stopAXObserver() {
+        guard let observer = axObserver else { return }
+        axObserver = nil
+        DispatchQueue.main.async {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+    }
+
+    /// Vision's first request costs ~50–200 ms (model load; Phase 3 offline bench): pay it before the first target.
+    private static let visionWarmup: Void = {
+        let ctx = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                            bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        if let image = ctx?.makeImage() {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .fast
+            try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        }
+    }()
 
     private func process(_ frame: CapturedFrame, evidenceNs: UInt64? = nil) {
         guard let ctx = context, run != nil, !abortRequested else { return }
@@ -260,6 +317,8 @@ final class ReactiveTargetEngine: @unchecked Sendable {
             return
         }
         if let listener { capture.removeFrameListener(listener) }
+        stopAXObserver()
+        axNotifiedNs = nil
         listener = nil
         ticker?.cancel()
         ticker = nil
@@ -357,6 +416,7 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .fast
         request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["en-US"]
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do { try withExtendedLifetime(bitmap) { try handler.perform([request]) } } catch { return nil }
         let wanted = text.lowercased()
