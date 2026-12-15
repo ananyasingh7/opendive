@@ -44,11 +44,11 @@ Every action result describes execution only. Inspect the FRESH post-action scre
 before the next decision. Verify the actual goal, including the frontmost app, before claiming success.
 On error or stopped_on_ui_change, check error and completed_count. Recover without duplicating effects.
 Stay strictly inside the target app's window. If focus changes unexpectedly, refocus first.
-Prefer a current AX element_id over guessing pixels. Use key_press for ONE chord (modifiers and
+Check matching_AX_IDs in session_state first. When the requested control is listed, call mouse_click with element_id only and reason, never x/y. Use key_press for ONE chord (modifiers and
 one key). Use repeat or separate actions for sequences. Batch predictable edits with batch_actions (Normal 2-3, Fastest 2-6).
 Verify focus, recipient and fields before submitting or sending. Stop a batch before modal transitions.
-AX lines group exact IDs by role. Repeated labels include bounds. Use inspect_region if offered for
-tiny details, alone. On cropped views use crop-local normalized coordinates for every point.
+AX groups by role. For numbered labels, e42=7 means ID e42 has label number 7 in place of #.
+Ambiguous labels include bounds. Only inspect a crop for unresolved details. Use crop-local 0..1000 points.
 NEVER press cmd+m, cmd+option+m, cmd+h, cmd+option+h, cmd+q or cmd+option+w or click red/yellow
 window traffic-light buttons unless the user explicitly requests that window operation.
 Give a short action reason. Launch apps via focus_app with the requested name, then try Spotlight (cmd+space,
@@ -123,7 +123,12 @@ def summarize(previous, turns):
 
 
 def grouped_ax(elements):
-    labels = Counter((e.label or "").strip().casefold() for e in elements)
+    """Never renumber AX targets. Factor repeated numeric labels such as dates."""
+
+    def quoted(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    labels = Counter((e.label or "")[:160].strip().casefold() for e in elements)
     groups = {}
     for e in elements:
         label = (e.label or "")[:160]
@@ -132,16 +137,54 @@ def grouped_ax(elements):
             value.append(e.value[:200])
         if not label.strip() or labels[label.strip().casefold()] != 1:
             value.append(e.bounds)
-        groups.setdefault(e.role, []).append(
-            e.id
-            + "="
-            + json.dumps(
-                value[0] if len(value) == 1 else value,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        # Use explicit mappings, never assume IDs or numbers are consecutive.
+        match = (
+            re.search(r"[0-9]+", label)
+            if len(value) == 1 and "#" not in label
+            else None
         )
-    return "\n".join(role + " " + " ".join(rows) for role, rows in groups.items())
+        pattern = label[: match.start()] + "#" + label[match.end() :] if match else None
+        key = e.id if re.fullmatch(r"e[0-9]+", e.id) else quoted(e.id)
+        groups.setdefault((e.role, pattern), []).append(
+            (key, value[0] if len(value) == 1 else value, match[0] if match else None)
+        )
+    lines = []
+    regular = {}
+    for (role, pattern), rows in groups.items():
+        if pattern and len(rows) >= 3:
+            lines.append(
+                role
+                + " "
+                + quoted(pattern)
+                + " "
+                + " ".join(f"{key}={number}" for key, _, number in rows)
+            )
+        else:
+            regular.setdefault(role, []).extend(
+                key + "=" + quoted(value) for key, value, _ in rows
+            )
+    return "\n".join(
+        [role + " " + " ".join(rows) for role, rows in regular.items()] + lines
+    )
+
+
+def goal_matches(goal, elements):
+    """Surface uniquely labelled controls whose whole label occurs in the goal."""
+
+    def terms(text):
+        return re.findall(r"\w+", text.casefold())
+
+    words = set(terms(goal))
+    labels = Counter((e.label or "").strip().casefold() for e in elements)
+    hits = []
+    for e in elements:
+        label = (e.label or "").strip()
+        if not label or e.secure or len(label) > 100 or labels[label.casefold()] != 1:
+            continue
+        tokens = terms(label)
+        if tokens and set(tokens) <= words:
+            hits.append((len(tokens), e.id, label))
+    return {key: label for _, key, label in sorted(hits, reverse=True)[:4]}
 
 
 class Context:
@@ -150,6 +193,7 @@ class Context:
         self.turns = []
         self.summary = []
         self.number = 0
+        self.matches = {}
 
     async def add(self, instruction, frame, delta="", hint=""):
         if instruction:
@@ -164,6 +208,7 @@ class Context:
             )
         if hint:
             text += "\n" + hint
+        self.matches = {}
         placeholder = "[No current frame]"
         if frame:
             meta, raw = frame
@@ -189,6 +234,7 @@ class Context:
                 separators=(",", ":"),
             )
             text += "\n" + grouped_ax(meta.ax_elements)
+            self.matches = goal_matches(self.goal, meta.ax_elements)
         if self.turns:
             self.turns[-1].image = None
             self.turns[-1].text = self.turns[-1].text.split("\nAX:")[0]
@@ -211,6 +257,7 @@ class Context:
                 "No desktop input" if cfg.mode == "guide" else "Verify transitions",
             ],
             "active_annotations": annotations,
+            **({"matching_AX_IDs": self.matches} if self.matches else {}),
         }
         messages = [{"role": "system", "content": SYSTEM}]
         if self.summary:

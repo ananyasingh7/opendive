@@ -226,7 +226,11 @@ async def payload(
     if variant in ("no_image", "lookup", "focused"):
         msg.pop(1)
     if variant == "no_elements":
-        msg[0]["text"] = msg[0]["text"].split('"elements":')[0] + '"elements":{}}'
+        msg[0]["text"] = (
+            msg[0]["text"].split("\nAX:", 1)[0]
+            + "\nAX:"
+            + msg[0]["text"].split("\nAX:", 1)[1].split("\n", 1)[0]
+        )
     if variant == "minimal":
         body["reasoning"] = {"effort": "minimal"}
     return body, meta, len(raw), box

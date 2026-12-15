@@ -10,7 +10,11 @@ from pathlib import Path
 
 import pytest
 
+from opendive_daemon.protocol import encode
+from opendive_daemon.state import uid
+
 from .support import emit, frame, session
+from .test_reflex import PLAN
 
 DAEMON = Path(__file__).resolve().parents[1]
 MESSAGES = DAEMON.parent / "app/Sources/OpenDiveCore/IPC/Messages.swift"
@@ -101,26 +105,71 @@ async def test_all_single_actions_and_batch():
     reason="requires the Swift project and toolchain",
 )
 def test_swift_codable_round_trip():
-    payloads = asyncio.run(serialized_batches())
+    batches = asyncio.run(serialized_batches())
+    has_extensions = MESSAGES.with_name("MessagesV11.swift").exists()
+    payloads = {"batches": batches}
+    if has_extensions:
+        key = uid()
+        batches.append(
+            batches[0]
+            | {
+                "capture_after": {
+                    "observation_id": key,
+                    "max_edge": 1024,
+                    "quality": 65,
+                    "settle_ms_max": 140,
+                    "include_ax": True,
+                }
+            }
+        )
+        payloads["roi"] = json.loads(
+            encode(
+                "perception.request_frame",
+                request_id=key,
+                basis_frame_id=uid(),
+                reason="roi",
+                roi=[10, 10, 150, 150],
+                max_edge=1024,
+                quality=75,
+                include_ax=False,
+            )
+        )["payload"]
+        payloads["start"] = json.loads(
+            encode(
+                "reactive.start",
+                reactive_id=key,
+                basis_frame_id=uid(),
+                display_id=1,
+                **PLAN,
+            )
+        )["payload"]
+        payloads["cancel"] = json.loads(
+            encode("reactive.cancel", reactive_id=key, reason="barge_in")
+        )["payload"]
+        # Swift omits nil optionals during re-encoding.
+        payloads["start"]["action"].pop("keys")
     # These two independent types are used by state/overlay payloads elsewhere
     # in Messages.swift. The action definitions themselves are compiled unchanged.
     harness = """
 import Foundation
 public typealias SessionState = String
 public typealias JSONValue = String
+struct Commands: Codable {
+    let batches: [ActionExecutePayload]
+    #if V11
+    let roi: RequestFramePayload
+    let start: ReactiveStartPayload
+    let cancel: ReactiveCancelPayload
+    #endif
+}
 let input = FileHandle.standardInput.readDataToEndOfFile()
-let commands = try JSONDecoder().decode([ActionExecutePayload].self, from: input)
+let commands = try JSONDecoder().decode(Commands.self, from: input)
 FileHandle.standardOutput.write(try JSONEncoder().encode(commands))
 """
     with tempfile.TemporaryDirectory(dir=DAEMON) as directory:
         work = Path(directory)
         main = work / "main.swift"
-        # v1.1 peers may declare optional payload types outside Messages.swift.
-        # This test exercises the original nine v1 actions without extensions.
-        source = MESSAGES.read_text()
-        for name in ("FrameTiming", "CaptureAfterSpec"):
-            if name in source and f"struct {name}" not in source:
-                harness = f"public typealias {name} = String\n" + harness
+        extensions = MESSAGES.with_name("MessagesV11.swift")
         main.write_text(harness)
         binary = work / "decode"
         subprocess.run(
@@ -129,6 +178,7 @@ FileHandle.standardOutput.write(try JSONEncoder().encode(commands))
                 "-module-cache-path",
                 str(work / "modules"),
                 str(MESSAGES),
+                *(["-D", "V11", str(extensions)] if has_extensions else []),
                 str(main),
                 "-o",
                 str(binary),

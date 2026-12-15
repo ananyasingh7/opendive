@@ -149,3 +149,101 @@ def test_grouped_ambiguous():
     )
     assert rows.count("AXButton") == 1 and rows.count("[1,2,3,4]") == 3
     assert all(f"e{i}=" in rows for i in range(4))
+
+
+@pytest.mark.anyio
+async def test_numbered_ax_keeps_sparse_ids_and_forgets_old_matches():
+    from opendive_daemon.harness import Context
+    from opendive_daemon.protocol import Settings
+
+    ctx = Context()
+    rows = [
+        {
+            "id": eid,
+            "label": f"Meeting {n}",
+            "role": "AXButton",
+            "bounds": [0, 10, 20, 30],
+        }
+        for n, eid in [(6, "e67"), (12, "e3"), (9, "e009")]
+    ]
+    await ctx.add("Select meeting 12", (frame(ax_elements=rows), b"one"))
+    msg = ctx.messages(Settings(), {})[-1]["content"]
+    assert 'AXButton "Meeting #" e67=6 e3=12 e009=9' in msg[0]["text"]
+    assert '"e3": "Meeting 12"' in msg[-1]["text"]
+    await ctx.add("", (frame(ax_elements=[]), b"two"))
+    history = ctx.messages(Settings(mode="guide"), {})
+    assert "e3=" not in str(history)
+    assert "matching_AX_IDs" not in history[-1]["content"][-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_crop_batch_and_guide_overlay_mapping():
+    s = await negotiated("roi_capture")
+    try:
+        s.observed = frame(trigger="roi", roi=[100, 200, 500, 800], ax_elements=[])
+        args = {
+            "actions": [
+                {
+                    "tool": "mouse_drag",
+                    "args": {
+                        "from_x": 0,
+                        "from_y": 0,
+                        "to_x": 1000,
+                        "to_y": 1000,
+                        "reason": "drag",
+                    },
+                },
+                {
+                    "tool": "scroll",
+                    "args": {
+                        "x": 500,
+                        "y": 500,
+                        "dx": 0,
+                        "dy": -10,
+                        "reason": "scroll",
+                    },
+                },
+            ]
+        }
+        task = asyncio.create_task(s.tool("batch_actions", json.dumps(args)))
+        batch = await nth(s, "action.execute", 1)
+        assert batch["actions"][0]["args"] == {
+            "from_x": 100,
+            "from_y": 200,
+            "to_x": 500,
+            "to_y": 800,
+        }
+        assert batch["actions"][1]["args"] == {"x": 300, "y": 500, "dx": 0, "dy": -10}
+        await ack(s, batch, count=2)
+        await task
+        s.cfg.mode = "guide"
+        await s.tool(
+            "annotate_draw",
+            json.dumps({"strokes": [{"points": [[0, 0], [500, 500], [1000, 1000]]}]}),
+        )
+        data = s.ws.get("overlay.command")[-1]["annotation"]["data"]
+        assert data["strokes"][0]["points"] == [[100, 200], [300, 500], [500, 800]]
+    finally:
+        await s.close()
+
+
+@pytest.mark.anyio
+async def test_push_metadata_must_follow_ack():
+    s = await negotiated("post_action_push")
+    try:
+        t = asyncio.create_task(s.tool("wait", '{"ms":100,"reason":"wait"}'))
+        b = await nth(s, "action.execute", 1)
+        ids = {
+            "observation_id": b["capture_after"]["observation_id"],
+            "batch_id": b["batch_id"],
+        }
+        stale = frame(trigger="post_action", **ids)
+        await s.handle("perception.frame_meta", stale)
+        await ack(s, b)
+        await s.binary(*unpack(screen(1, stale.frame_id, b"stale")))
+        await t
+        assert not s.push.frame
+        fresh = await pair(s, **ids)
+        assert (await s.capture("post_action"))[0] == fresh
+    finally:
+        await s.close()

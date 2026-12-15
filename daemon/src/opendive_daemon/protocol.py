@@ -1,4 +1,4 @@
-"""Version 1. Validate both directions at the socket boundary."""
+"""Version 1 with negotiated 1.1 extensions. Validate both directions at the socket boundary."""
 
 import struct
 import time
@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, create_model, model_validator
 
-CAPABILITIES = ["post_action_push", "roi_capture", "frame_timing"]
+CAPABILITIES = ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 Mode = Literal["act", "guide"]
 Speed = Literal["normal", "fastest"]
@@ -151,7 +151,114 @@ class FrameMeta(Schema):
         return self
 
 
+Byte = Annotated[int, Field(ge=0, le=255)]
+Count = Annotated[int, Field(ge=1, le=300)]
+Milliseconds = Annotated[int, Field(ge=1, le=60000)]
+
+
+class Signature(Schema):
+    rgb: Annotated[list[Byte], Field(min_length=3, max_length=3)] | None = None
+    tolerance: Byte | None = None
+    min_area_px: int | None = Field(default=None, ge=1)
+    max_area_px: int | None = Field(default=None, ge=1)
+    template_roi: Bounds | None = None
+    text: Name | None = None
+    ax_role: Name | None = None
+    ax_label: Name | None = None
+    diff_threshold: Byte | None = None
+
+
+class ReflexAction(Schema):
+    tool: Literal["mouse_click", "key_press"]
+    button: Literal["left", "right", "middle"] | None = "left"
+    keys: list[Name] | None = None
+    offset_x: int = 0
+    offset_y: int = 0
+
+
+class StopOn(Schema):
+    signature_absent_ms: Milliseconds | None = None
+    count: Count | None = None
+
+
+class ReactiveClick(Schema):
+    mode: Literal[
+        "color_blob", "diff_centroid", "template_match", "text_match", "ax_appear"
+    ]
+    roi: Bounds
+    signature: Signature
+    action: ReflexAction
+    cooldown_ms: int = Field(default=30, ge=0, le=60000)
+    stable_frames: int = Field(default=1, ge=1)
+    max_actions: Count
+    max_cpm: int = Field(gt=0)
+    timeout_ms: Milliseconds
+    stop_on: StopOn = Field(default_factory=StopOn)
+
+    @model_validator(mode="after")
+    def check_spec(self) -> Self:
+        sig = self.signature
+        for box in (self.roi, sig.template_roi):
+            if box and (box[0] >= box[2] or box[1] >= box[3]):
+                raise ValueError("empty ROI")
+        if sig.min_area_px and sig.max_area_px and sig.min_area_px > sig.max_area_px:
+            raise ValueError("invalid area range")
+        if not {
+            "color_blob": sig.rgb,
+            "diff_centroid": sig.diff_threshold is not None,
+            "template_match": sig.template_roi,
+            "text_match": (sig.text or "").strip(),
+            "ax_appear": (sig.ax_label or "").strip() or (sig.ax_role or "").strip(),
+        }[self.mode]:
+            raise ValueError("missing signature for mode")
+        if (self.action.tool == "key_press") != bool(self.action.keys):
+            raise ValueError("keys required only for key_press")
+        return self
+
+
+class ReactiveStart(ReactiveClick):
+    reactive_id: UID
+    basis_frame_id: UID | None = None
+    display_id: int
+
+
+class ReactiveEvent(Schema):
+    reactive_id: UID
+    actions: int = Field(ge=0)
+    last_reaction_ms: float | None = None
+    stale_rejected: int = Field(ge=0)
+
+
+class ReactiveEnded(Schema):
+    reactive_id: UID
+    reason: Literal[
+        "done",
+        "count_reached",
+        "absent_timeout",
+        "timeout",
+        "user_override",
+        "esc_esc",
+        "session_stop",
+        "window_changed",
+        "redacted",
+        "blocked_guide_mode",
+        "cancelled",
+        "error",
+    ]
+    actions: int = Field(ge=0)
+    misses: int = Field(ge=0)
+    stale_rejected: int = Field(ge=0)
+    elapsed_ms: float
+    clicks_per_min: float
+    reaction_mean_ms: float | None = None
+    reaction_p50_ms: float | None = None
+    reaction_p95_ms: float | None = None
+    error: str | None = None
+
+
 Incoming = {
+    "reactive.event": ReactiveEvent,
+    "reactive.ended": ReactiveEnded,
     "ping": Empty,
     "session.start": schema(
         "Start",
@@ -232,6 +339,12 @@ Annotation = schema(
     data=Highlight | Arrow | Callout | Diagram | schema("Draw", strokes=list[Stroke]),
 )
 Outgoing = {
+    "reactive.start": ReactiveStart,
+    "reactive.cancel": schema(
+        "ReactiveCancel",
+        reactive_id=UID,
+        reason=Literal["barge_in", "user_override", "session_stop", "daemon_cancel"],
+    ),
     "pong": Empty,
     "state.changed": schema("Change", state=State, previous=State, reason=str),
     "perception.request_frame": schema(

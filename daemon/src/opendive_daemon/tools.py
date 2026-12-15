@@ -8,7 +8,17 @@ from typing import Literal, Self
 from pydantic import Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from .protocol import Color, Coord, Edge, Name, Point, Schema, Stroke, schema
+from .protocol import (
+    Color,
+    Coord,
+    Edge,
+    Name,
+    Point,
+    ReactiveClick,
+    Schema,
+    Stroke,
+    schema,
+)
 
 # Accept old tool arguments without advertising risk tags to the model.
 Risk = SkipJsonSchema[Literal["low", "medium", "high"]]
@@ -329,6 +339,8 @@ def compact_schema(value):
 @cache
 def catalog(guide, capabilities=frozenset()):
     available = TOOLS.copy()
+    if not guide and "reactive_reflex" in capabilities:
+        available["reactive_click"] = ReactiveClick
     if "roi_capture" in capabilities:
         available["inspect_region"] = Inspect
     return [
@@ -337,6 +349,18 @@ def catalog(guide, capabilities=frozenset()):
             "function": {
                 "name": name,
                 "parameters": compact_schema(cls.model_json_schema()),
+                **(
+                    {
+                        "description": (
+                            "Act only. For explicitly requested repeated visual targets, call alone on a full frame. "
+                            "Use a tight normalized ROI and one signature: color_blob rgb, diff_centroid diff_threshold, "
+                            "template_match template_roi, text_match text or ax_appear ax_label/ax_role. "
+                            "Verify the ending frame. Never repeat sends, submits or window operations."
+                        )
+                    }
+                    if name == "reactive_click"
+                    else {}
+                ),
             },
         }
         for name, cls in available.items()

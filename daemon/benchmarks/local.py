@@ -19,7 +19,15 @@ import uvicorn
 import websockets
 
 from benchmarks.fixtures import fixture, payload
-from opendive_daemon.harness import PROFILES, Call, Context, Router, request
+from opendive_daemon.harness import (
+    PROFILES,
+    Call,
+    Context,
+    Router,
+    grouped_ax,
+    request,
+    serialize,
+)
 from opendive_daemon.main import create_app
 from opendive_daemon.protocol import (
     Settings,
@@ -336,6 +344,8 @@ async def main(root):
     data["ms"] = {
         "ax_compress": cpu(lambda: zlib.compress(ax_raw, 1)),
         "ax_decompress": cpu(lambda: zlib.decompress(ax_zip)),
+        "grouped_ax": cpu(lambda: grouped_ax(m.ax_elements)),
+        "serializer": cpu(lambda: serialize(body)),
         "ax_dump": cpu(
             lambda: dump(
                 {
@@ -383,6 +393,40 @@ async def main(root):
     data["bytes"]["recording_per_triplet"] = (
         sum(p.stat().st_size for p in Path(root).rglob("*") if p.is_file()) / 40
     )
+    data["profile_history"] = {}
+    for speed, prof in PROFILES.items():
+        goal, frame, _ = fixture(width=prof.edge, q=prof.quality)
+        ctx = Context()
+        cfg = Settings(mode="guide", speed=speed)
+        for i in range(1, 21):
+            await ctx.add(
+                goal if i == 1 else "", frame, "" if i == 1 else "mouse_click"
+            )
+            if i == 20:
+                data["profile_history"][speed] = len(
+                    serialize(
+                        request(
+                            cfg,
+                            ctx.messages(cfg, {}),
+                            capabilities=frozenset({"roi_capture"}),
+                        )
+                    )
+                )
+                break
+            ctx.turns[-1].history.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [Call(str(i), "mouse_click", ARGS).wire()],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(i),
+                        "content": '{"status":"ok","completed_count":1}',
+                    },
+                ]
+            )
     data["loopback"] = {}
     for speed in PROFILES:
         data["loopback"][speed + "_push"] = await asyncio.wait_for(

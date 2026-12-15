@@ -100,3 +100,11 @@
   - **Pacing tightened (pending live verification):** Normal click `55 + 8 + 12 ms` (target `~75–85 ms`), Normal `type_text` `~7 ms/char`, Fastest `type_text` `~4 ms/char` with ≥40-char ASCII clipboard-paste crossover.
   - **SecurityAgent Safety Guard (production fix):** Added `InputPolicy.protectedFrontmostBundles` (`SecurityAgent`, `loginwindow`, `coreautha`, `LocalAuthentication`, `ScreenSaverEngine`) so `ActionExecutor` refuses all synthetic input whenever a system auth dialog is frontmost.
   - **Status:** **203/203** Swift tests (0 warnings) + **178/178** daemon tests = **381/381 passing**. Paused live `--live-selftest`, `--perf-bench` (5-mode arena + live VT/pacing), and `./scripts/bundle.sh release` signing until the user handles the `SecurityAgent` Keychain prompt on screen; **Codex** paused until **2:39 AM ET** reset (auto-wakeup scheduled at 2:42 AM ET for Item 4 `reactive_click` + end-to-end DeepSeek benchmarks).
+
+- **2026-12-15 02:49 — Daemon Phase 2 Final (`reactive_click` + Full IPC v1.1 + Goal-Matched AX, `Codex`):**
+  - Resumed automatically after 2:39 AM ET reset and completed Priorities 4 & 5:
+    - Implemented `reactive_click` tool (ACT mode only, all 5 reflex modes validated, 300 actions / 60 s caps, stale focus/secure/destructive-chord rejection, barge-in/override/stop cancel, `reactive.event` + `reactive.ended` + `reactive_end` verification frame). Advertises all 4 v1.1 capabilities (`post_action_push`, `roi_capture`, `frame_timing`, `reactive_reflex`).
+    - Compiled actual Swift `Messages.swift` + `MessagesV11.swift` in daemon tests to prove exact wire round-trip across legacy actions, `capture_after`, `roi`, `reactive.start`, and `reactive.cancel`.
+    - Compact grouped AX + goal-matched unique-control pinning shrank AX text **2,703 → 618 B** (`1,191 → 301` tokens, **3.96× smaller**); 15/17 exact Calendar target hits with AX (0/3 without); **49/49 (100%) live TCP/TLS reuse** across all Phase 2 OpenRouter calls; simulated ACK→frame **0.80 ms** Normal / **0.68 ms** Fastest.
+    - **Key Phase 3 finding:** Tool schemas now dominate **~5,787 of 7,362 input tokens (78% of prompt!)**, including `+1,155` tokens added by verbose `inspect_region` + `reactive_click` schemas.
+  - **Status:** **206/206** daemon tests + Ruff clean + **203/203** Swift tests = **409/409 passing**.

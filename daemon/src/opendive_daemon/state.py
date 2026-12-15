@@ -14,7 +14,16 @@ from pydantic import ValidationError
 from .diagnostics import preview
 from .harness import PROFILES, Context, Router, calendar_grid
 from .progress import MAX_ACTIONS, Progress, action_cost
-from .protocol import CAPABILITIES, MIC, SCREEN, State, Telemetry, encode, screen_parts
+from .protocol import (
+    CAPABILITIES,
+    MIC,
+    SCREEN,
+    ReactiveClick,
+    State,
+    Telemetry,
+    encode,
+    screen_parts,
+)
 from .recorder import Recorder
 from .safety import desktop_block
 from .tools import (
@@ -22,6 +31,7 @@ from .tools import (
     KEY_ERROR,
     TOOLS,
     Inspect,
+    Keys,
     annotation,
     public_speech,
     viewport,
@@ -29,7 +39,8 @@ from .tools import (
 from .voice import Voice
 
 LOG = logging.getLogger(__name__)
-DESKTOP = frozenset(ACTIONS) | {"batch_actions"}
+DESKTOP = frozenset(ACTIONS) | {"batch_actions", "reactive_click"}
+REACTIVE_GRACE = 1.0
 FRAME_TIMEOUT = 0.65
 
 
@@ -39,6 +50,19 @@ def uid():
 
 class Halt(Exception):
     pass
+
+
+class Reflex:
+    """Only the matching terminal message arms the verification frame latch."""
+
+    def __init__(self):
+        loop = asyncio.get_running_loop()
+        self.id = uid()
+        self.ended = loop.create_future()
+        self.frame = loop.create_future()
+        self.actions = 0
+        self.pending_meta = None
+        self.cancelled = False
 
 
 class Observation:
@@ -54,6 +78,7 @@ class Observation:
             "settle_ms_max": profile.settle_ms_max,
         }
         self.deadline = None
+        self.pending_meta = None
         self.fallback = False
         self.ready = asyncio.Event()
         self.frame = None
@@ -61,6 +86,7 @@ class Observation:
     def accept(self, meta, raw):
         if (
             self.deadline is None
+            or meta is self.pending_meta
             or self.frame
             or (meta.observation_id or "").lower() != self.options["observation_id"]
         ):
@@ -93,6 +119,8 @@ class Session:
         self.frame = self.meta = self.image = None
         self.roi_wait = self.crop = None
         self.inspections = 0
+        self.reflex = None
+        self.reflex_used = False
         self.capabilities = frozenset()
         self.push = None
         self.fresh = asyncio.Event()
@@ -182,6 +210,17 @@ class Session:
                 self.state,
             )
             task.cancel(self.safe(reason))
+        if self.reflex:
+            await self.cancel_reflex(
+                self.reflex,
+                "user_override"
+                if reason in ("mouse_move", "mouse_click", "esc_esc", "stop_button")
+                else "session_stop"
+                if destination == State.IDLE
+                else "barge_in"
+                if reason in ("barge_in", "new_input")
+                else "daemon_cancel",
+            )
         self.voice.silence()
         batch = self.batch
         self.clear_turn()
@@ -251,6 +290,18 @@ class Session:
                 self.meta = self.image = None
                 return
             self.seen_frames.append(frame_id)
+            run = self.reflex
+            if (
+                self.meta.trigger == "reactive_end"
+                and not self.meta.roi
+                and run
+                and run.ended.done()
+                and not run.ended.cancelled()
+                and not run.cancelled
+                and self.meta is not run.pending_meta
+                and not run.frame.done()
+            ):
+                run.frame.set_result((self.meta, self.image[1]))
             if self.roi_wait and self.meta.trigger == "roi":
                 request_id, basis, roi, future = self.roi_wait
                 if (
@@ -328,7 +379,7 @@ class Session:
                 self.fresh.clear()
             if self.state != State.IDLE and (
                 old.mode != self.cfg.mode
-                or (display_changed and not follow)
+                or (display_changed and (not follow or self.reflex is not None))
                 or self.capped()
             ):
                 await self.interrupt(
@@ -349,6 +400,36 @@ class Session:
                     await self.barge()
                 if old.ptt_active and not self.cfg.ptt_active:
                     self.voice.enqueue((b"", True, True))
+            return
+        if event in ("reactive.event", "reactive.ended"):
+            run = self.reflex
+            matched = bool(
+                run
+                and run.id == p.reactive_id.lower()
+                and not run.ended.done()
+                and not run.cancelled
+            )
+            self.recorder.event(event, matched=matched, **p.model_dump())
+            if matched:
+                run.actions = max(run.actions, p.actions)
+                if event == "reactive.ended":
+                    run.pending_meta = self.meta
+                    run.ended.set_result(p)
+                    LOG.info(
+                        "reactive.ended reason=%s actions=%d p50_ms=%s p95_ms=%s cpm=%s",
+                        p.reason,
+                        p.actions,
+                        p.reaction_p50_ms,
+                        p.reaction_p95_ms,
+                        p.clicks_per_min,
+                    )
+                    if p.reason in ("session_stop", "esc_esc", "user_override"):
+                        await self.interrupt(
+                            State.PAUSED_USER_TAKEOVER
+                            if p.reason == "user_override"
+                            else State.IDLE,
+                            p.reason,
+                        )
             return
         if event == "action.result":
             self.receive_result(p)
@@ -404,6 +485,7 @@ class Session:
                     or done == ids
                 ):
                     if self.push:
+                        self.push.pending_meta = self.meta
                         self.push.deadline = (
                             monotonic()
                             + (self.push.options["settle_ms_max"] + 80) / 1000
@@ -603,6 +685,114 @@ class Session:
         )
         return result.model_dump_json()
 
+    async def cancel_reflex(self, run, reason):
+        if run.cancelled or (run.ended.done() and not run.ended.cancelled()):
+            return
+        run.cancelled = True
+        self.recorder.event(
+            "reactive.cancel", reactive_id=run.id, reason=reason, actions=run.actions
+        )
+        await self.send("reactive.cancel", reactive_id=run.id, reason=reason)
+        run.ended.cancel()
+
+    async def reactive_click(self, args):
+        if blocked := desktop_block(self.cfg.mode, self.state):
+            return blocked
+        if self.capped():
+            raise Halt("spend_cap")
+        basis = self.observed
+        if (
+            not basis
+            or basis.roi
+            or not self.cfg.display
+            or basis.display_id != self.cfg.display.id
+            or not self.frame
+            or self.frame[0].frontmost_app != basis.frontmost_app
+        ):
+            return "Need a current full frame in the same window."
+        if (
+            self.reflex_used
+            or self.action_count
+            or self.progress.dispatched >= MAX_ACTIONS
+        ):
+            return "Run at most one reactive loop per command, alone in its response."
+        if args.action.keys:
+            try:
+                chord = Keys(keys=args.action.keys, reason="reactive")
+            except ValidationError:
+                return KEY_ERROR
+            if error := chord.window_error(self.context.goal):
+                self.recorder.event(
+                    "action.blocked",
+                    reason="window_shortcut",
+                    keys=chord.keys,
+                    error=error,
+                )
+                return error
+            args.action.keys = chord.keys
+
+        def intersects(a, b):
+            return all(a[i] < b[i + 2] and b[i] < a[i + 2] for i in (0, 1))
+
+        for meta in (basis, self.frame[0]):
+            masked = [r.bounds for r in meta.redacted_regions] + [
+                e.bounds for e in meta.ax_elements if e.secure
+            ]
+            if any(
+                intersects(region, box)
+                for box in masked
+                for region in (args.roi, args.signature.template_roi)
+                if region
+            ):
+                return "Reactive region intersects redacted or secure content."
+        run = self.reflex = Reflex()
+        self.reflex_used = True
+        self.action_count += 1
+        self.progress.dispatched += 1
+        opts = args.model_dump(exclude_none=True)
+        opts.update(
+            reactive_id=run.id,
+            basis_frame_id=basis.frame_id,
+            display_id=basis.display_id,
+        )
+        opts["action"] = args.action.model_dump()
+        try:
+            await self.change(State.ACTING, "reactive_start")
+            self.recorder.event("reactive.start", **opts)
+            await self.send("reactive.start", **opts)
+            try:
+                async with asyncio.timeout(args.timeout_ms / 1000 + REACTIVE_GRACE):
+                    result = await asyncio.shield(run.ended)
+            except TimeoutError:
+                await self.cancel_reflex(run, "daemon_cancel")
+                await self.entry(
+                    "tool", "Reactive loop timed out. Its final state is unknown."
+                )
+                raise Halt("reactive_timeout") from None
+            if result.reason in ("session_stop", "user_override", "esc_esc"):
+                raise Halt(result.reason)
+            self.progress.completed[args.action.tool] += result.actions
+            # Don't execute trailing parallel calls on stale coordinates.
+            self.action_issue = True
+            await self.change(State.THINKING, "reactive_ended")
+            try:
+                await asyncio.wait_for(asyncio.shield(run.frame), FRAME_TIMEOUT)
+            except TimeoutError:
+                self.recorder.event(
+                    "frame.timeout", reason="reactive_end", reactive_id=run.id
+                )
+                await self.entry(
+                    "tool",
+                    "No reactive verification frame arrived. Stopped without retrying.",
+                )
+                raise Halt("missing_reactive_frame") from None
+            if result.error:
+                await self.entry("tool", result.error, tool_summary="reactive_click")
+            return result.model_dump_json(exclude={"reactive_id"}, exclude_none=True)
+        finally:
+            if not self.closed:
+                await self.cancel_reflex(run, "daemon_cancel")
+
     async def inspect(self, args):
         if (
             not self.observed
@@ -649,6 +839,8 @@ class Session:
 
     async def tool(self, name, raw):
         model = TOOLS.get(name)
+        if name == "reactive_click" and "reactive_reflex" in self.capabilities:
+            model = ReactiveClick
         if name == "inspect_region" and "roi_capture" in self.capabilities:
             model = Inspect
         if not model:
@@ -656,7 +848,7 @@ class Session:
             return "Unknown tool"
         try:
             args = model.model_validate_json(raw)
-            if self.observed and self.observed.roi:
+            if self.observed and self.observed.roi and name != "reactive_click":
                 args = viewport(args, self.observed.roi)
         except ValidationError as exc:
             LOG.warning("tool.invalid_arguments turn=%s name=%s", self.turn_id, name)
@@ -675,6 +867,8 @@ class Session:
             self.recorder.event("tool.invalid_arguments", name=name, arguments=raw)
             return "Invalid tool arguments. Check the schema."
         await self.entry("tool", name, tool_summary=name)
+        if name == "reactive_click":
+            return await self.reactive_click(args)
         if name == "inspect_region":
             return await self.inspect(args)
         if name in ACTIONS:
@@ -793,6 +987,18 @@ class Session:
                 self.push = None
 
     async def capture(self, reason):
+        if reason == "post_action" and self.reflex:
+            run, self.reflex = self.reflex, None
+            self.frame = run.frame.result()
+            meta = self.frame[0]
+            self.recorder.event(
+                "frame.received",
+                reason="reactive_end",
+                reactive_id=run.id,
+                frame_id=meta.frame_id,
+                timing=meta.timing,
+            )
+            return self.frame
         if reason == "post_action" and self.push:
             return await self.pushed_frame(self.push)
         if reason == "post_action":
@@ -974,6 +1180,8 @@ class Session:
                     await self.change(State.LISTENING, reason)
 
     def clear_turn(self):
+        self.reflex = None
+        self.reflex_used = False
         self.roi_wait = self.crop = None
         self.inspections = 0
         self.push = None
@@ -1056,7 +1264,9 @@ class Session:
                 return "missing_post_action_frame"
             if finished:
                 return finished
-            if any(c.name in DESKTOP for c in calls):
+            if any(c.name in DESKTOP for c in calls) or (
+                not self.crop and any(c.name == "inspect_region" for c in calls)
+            ):
                 rejected += 1
                 if rejected >= 3:
                     await self.entry(

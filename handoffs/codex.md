@@ -7,6 +7,7 @@
 ---
 
 ## Mission Checklist
+- [x] Phase 2 transport, negotiated IPC v1.1, grouped AX, ROI zoom, reactive loop delegation and before/after measurements
 - [x] Scaffold `daemon/` as a `uv`-managed Python 3.12+ package (`pyproject.toml`, `opendive-daemon` CLI entrypoint)
 - [x] Implement authenticated loopback WebSocket server (`--port 0 --token-stdin`, `OPENDIVE_READY` stdout handshake, `Origin` rejection, 2s ping/pong + stdin EOF clean exit)
 - [x] Implement Pydantic message schemas & big-endian binary codec matching `docs/IPC_CONTRACT.md` 100% (`0x01` mic PCM, `0x02` TTS PCM, `0x03` screen frame)
@@ -15,7 +16,7 @@
   - `provider: { sort: "latency", require_parameters: true }` + optional `zdr: true`
   - `Normal` vs `Fastest` profiles (minimal reasoning for likely Calendar grids in Normal, otherwise off, frame resolution/quality, action batching)
   - Streaming tool-call execution (dispatch each tool call as soon as its JSON finishes streaming)
-  - 3-tier sliding image-frame context pruner + pinned `<session_state>` tail block
+  - Latest-only image and grouped AX context in both modes, bounded text history and pinned `<session_state>` tail block
   - Live token/cost accounting + optional per-session spend cap
 - [x] Implement complete tool catalog & router (desktop actions, `batch_actions`, `annotate_highlight`, `annotate_arrow`, `annotate_callout`, `annotate_diagram`, `annotate_draw`, `clear_annotations`, `speak`, `task_complete`) + `Guide` mode enforcement
 - [x] Implement autonomous Act dispatch without countdowns or approvals, retaining takeover and emergency stop per the latest product decision.
@@ -29,13 +30,13 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Performance Phase 1 complete.** See [Performance Hill-Climb Baseline & Plan](#performance-hill-climb-baseline--plan). Benchmarks and proposals only. Production behavior is unchanged.
+- **Phase 2 daemon complete.** See [Phase 2 Scoreboard](#phase-2-scoreboard-before-vs-after). Native reaction time and sustained clicks/min remain to be measured with the running app.
 - **Status:** `IMPLEMENTED_AND_TESTED`
-- **Last Verified Command:** `uv run --project daemon pytest` passed all 167 tests in 13.57s on Apple Silicon, Python 3.12.14. Ruff lint and formatting passed for 32 files. Offline Silero, Whisper and Kokoro recording smoke test passed.
+- **Last Verified Command:** `uv run --project daemon pytest` passed all 206 tests in 14.98 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 36 files.
 
 ## Contract Proposals / Blockers for Orchestrator
 
-- Phase 1 proposes negotiated post-action push, AX compression, region captures and bounded native watch-and-act. See [IPC proposals](#ipc-proposals-for-orchestrator-and-swift) below. No extension is active in v1.
+- Phase 2 implements the four locked extensions by mutual capability negotiation. AX grouping is local to the prompt. For future consideration, echo the reactive ID on verification frames to distinguish late frames from a previous loop. v1.1 supplies no such field, so the daemon requires matching reactive.ended followed by a fresh reactive_end frame from the selected display. No contract edits.
 
 - The user's flight recorder request supersedes the opt-in, text-only logging policy in SPEC and the previous example default in IPC v1. Keep the existing `local_text_log` boolean. Swift should describe the full screen, audio and model data it controls and send an explicit false before session start when disabled. The daemon owns `latest-daemon` and folders with a `daemon.jsonl` marker. No IPC schema change. Neither reference file was edited.
 
@@ -444,4 +445,33 @@ uv run ruff format --check src tests benchmarks
 - IPC checkpoint passed 175 tests in 13.80 s. The existing standalone Swift v1 decoder test now supplies placeholder aliases for two optional Swift types when defined outside Messages.swift. It verifies the unchanged nine v1 action payloads only. Python tests exercise negotiated payloads, invalid IDs, fallback and the late push race.
 - Context checkpoint passed 178 tests in 14.27 s with Ruff lint and format clean. Latest-only media and AX apply to Guide and Act. Role grouping retains exact IDs and bounds on blank or duplicated labels. New read-only inspect_region requires negotiated roi_capture, a basis frame, matching request ID and rectangle. It requests 1024 Q75 without AX, then maps validated crop-relative coordinates back into viewport coordinates. Added cross-app focus and window, AX and image deltas plus batching guidance.
 - Repeated `cd daemon && uv run --with pillow python -m benchmarks.local > benchmarks/context_after.json` and `uv run --with pillow python -m benchmarks.checkpoint --live` (context_after.jsonl). Guide turn 20 at fixed 1440 Q80 went from three images and 20 AX tables, 509,493 B to one each, 163,629 B. AX text 2,703 → 1,013 B. Reference prompt 7,346 → 6,707 tokens. Full Normal 131,029 B / 7,202 tokens → 89,929 B / 6,351 tokens. Fastest 97,313 B / 6,992 tokens → 65,959 B / 6,207 tokens. Normal tool 600.415 → 659.570 ms and Fastest 544.194 → 499.646 ms (single samples). Four more calls reused connections. Combined 8-call spend $0.001586458. No native click rate or universal accuracy claim.
-- **Paused at 7% five-hour capacity before priority 4**, reset scheduled Dec 15 at 02:39 Eastern. Advertise only post_action_push, roi_capture and frame_timing until reactive_reflex is implemented. Remaining work is priority 4 including reactive protocol and tool, cancellation, metrics and verification frame, then priority 5 full tests and final scoreboard. Checkpoint command from root with PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache' was `uv run --project daemon pytest -q --tb=short` and from daemon `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks`.
+- Paused after priority 3 at 7% remaining with clean pytest and Ruff checkpoints. Resumed after the Dec 15 02:39 Eastern reset and completed priorities 4 and 5.
+- Reactive checkpoint passed 203 tests. The daemon now advertises all four capabilities. Only Act with negotiated reactive_reflex exposes reactive_click. All five signatures validate before dispatch. One loop per user command counts as one dispatch, capped separately at 300 native actions and 60 s. Reject stale focus, secure intersections and unrequested destructive key chords. Barge-in, override, stop or configuration interruption cancels the loop. Match event and ended IDs, record actions, stale rejections, p50/p95 and CPM, then require verification before continuing. Missing end or frame halts the turn. The final Swift round-trip tests supersede the interim aliases above and compile the real Messages.swift and MessagesV11.swift for legacy actions, capture_after, crop requests, reactive.start and reactive.cancel.
+- Final context tuning grouped repeated numbered labels while keeping exact sparse IDs. The first compact trial selected e33 on only 2/6 AX requests. Pin up to four unique controls matching words in the current goal and clear matches on every observation. The interim phase2_match no-AX trial still included a pin and is excluded from the comparisons below. The final control removes both AX and the pin.
+
+### Final measured results
+
+Production Router, DeepSeek via InferenceNet. Public Apple Calendar sidebar screenshot with a manually constructed 46-element AX fixture. Times are client medians in ms. Tool time ends at the first complete arguments. Phase 1 scores use the original benchmark hit rule. Phase 2 scores count the exact requested e33 ID. Request bytes are serialized HTTP body bytes.
+
+| Case | Bytes | Input tokens | TTFT | Tool | Total | Hits |
+|---|---:|---:|---:|---:|---:|---:|
+| Before, 1440 Q80 | 162249 | 7346 | 493.118 | 579.678 | 601.007 | 5/6 |
+| After, 1440 Q80 v1 | 160314 | 6563 | 414.377 | 502.283 | 520.623 | 6/6 |
+| After, 1440 Q80 without AX or pin | 159578 | 6262 | 433.748 | 581.798 | 599.933 | 0/3 |
+| Before, Normal 1280 Q75 | 131029 | 7202 | 531.021 | 662.704 | 688.341 | 2/3 |
+| After, Normal 1024 Q65 v1 | 89630 | 6207 | 448.415 | 542.290 | 559.077 | 3/3 |
+| After, Normal 1024 Q65 v1.1 | 92800 | 7362 | 481.052 | 576.373 | 592.501 | 3/3 |
+| Before, Fastest 1024 Q70 | 97313 | 6992 | 437.650 | 552.769 | 559.174 | 3/3 |
+| After, Fastest 768 Q65 v1 | 65660 | 6063 | 465.761 | 586.826 | 603.997 | 1/3 |
+| After, Fastest 768 Q65 v1.1 | 68830 | 7218 | 504.639 | 582.178 | 604.637 | 2/2 |
+
+- All 49 paid Phase 2 calls reused TCP after warmup, compared with 0/6 in the original trace. Combined reported spend was $0.008847240. The final run spent $0.003111882 on 20 calls, reaching the script's soft $0.003 cutoff before the third v1.1 Fastest trial. Of 17 final AX calls, 15 selected e33. Two v1 Fastest calls guessed pixels (150,369) and (166,346). No conclusion about general accuracy from this single task. Cache state, load and sample count vary. Fastest median tool time increased despite smaller payloads.
+- AX text shrank from 2,703 to 618 B. The incremental prompt cost including metadata and matches fell from 1,191 to 301 tokens (3.96× smaller). Enabling both new Act tool schemas adds 3,170 B and 1,155 tokens versus the new v1 catalog. With all capabilities, Normal and Fastest body bytes fell 29.2% and 29.3%, while total input tokens rose by 160 and 226 respectively.
+- Guide turn 20 at fixed 1440 Q80 fell from 509,493 B to 163,330 B, three images and 20 AX tables to one of each. With the new settings and ROI tool it measured 93,055 B Normal and 69,084 B Fastest. Act also retained one image and one AX table. Median serialization fell from 0.338833 to 0.015979 ms (300 samples). Context add plus messages rose from 0.160958 to 0.217563 ms.
+- Recorder-on authenticated WebSocket loopback, 10 samples per profile. Median action ACK to paired frame fell from 155.062 to 0.796417 ms Normal and 53.140 to 0.684563 ms Fastest. Push p95 was 1.007589 and 0.977254 ms. Same-build v1 pulls measured 155.225667 and 55.091770 ms. The simulated Swift peer had pre-encoded frames ready immediately. These numbers exclude native settle, compositor, AX extraction, encoding and physical input. No live desktop clicks were issued. Verify the 150 ms / 350 CPM target separately on a native target with reactive.ended telemetry.
+
+### Phase 2 verification commands
+
+From daemon/ the final benchmarks used `uv run --with pillow python -m benchmarks.local > benchmarks/phase2_local_final.json` and `uv run --with pillow python -m benchmarks.checkpoint --live --full --reps 3 > benchmarks/phase2_final.jsonl`. Intermediate live runs used the same checkpoint module with `--live` or `--live --full`. Outputs are local ignored files. No private desktop screenshots were sent.
+
+From daemon/ ran `uv run ruff format src tests benchmarks`, `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` (36 files clean). From repository root exported `PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache'` and ran `uv run --project daemon pytest` (206 passed in 14.98 s). The last regressions cover sparse numbered labels and stale pin removal, crop-relative batches and Guide drawings, and metadata arriving before ACK.
