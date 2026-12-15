@@ -309,9 +309,42 @@ PRIVATE_SPEECH = re.compile(
     r"<[^>]*(?:think|reason|analysis|reflection)|\b(?:analysis|thoughts?|reasoning|plan)\s*:"
     r"|\b(?:the )?user(?:['’]s| is| said| says| wants| asked| asks| requested| needs| has| would| instructed| wrote| told| meant| likely| may| intends)\b"
     r"|\b(?:i (?:need to|should|must|will now|can see|think|have to|could|am going to)|let me|let['’]s think|we (?:should|need to)|chain of thought|tool[_ ]call|task_complete|system prompt)\b"
+    r"|(?:^|\n)\s*(?:i['’]ll (?:now |first )?|you (?:asked|want|said)\b|i am now\b)"
     r"|(?:^|\n)\s*(?:step \d+|first,|next,|now,|okay,|ok,)|```",
     re.IGNORECASE,
 )
+
+
+def spoken_reply(text, goal):
+    """Keep full public text in the drawer. Don't speak a cut-off sentence."""
+    if re.search(
+        r"^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:explain\b|why\b|walk me through\b|read (?:it |this |that )?aloud\b)"
+        r"|\b(?:in detail|more details|an explanation|in depth)\b",
+        goal.strip(),
+        re.IGNORECASE,
+    ):
+        return text
+    first = re.split(r"(?<=[.!?。！？])\s+|(?<=[。！？])", text, maxsplit=1)[0]
+    # Long parenthetical expansions (company, exchange and ticker, for example)
+    # are useful on screen but very expensive to spell out in speech.
+    brief = re.sub(r"^([A-Z]{1,6}) \([^()]+: \1\)", r"\1", first)
+    # Prices and percentages expand into many spoken words. Prefer just the
+    # first complete clause for numeric lists and explanatory asides.
+    if (
+        len(brief.split()) <= 15
+        and len(brief) <= 110
+        and len(re.findall(r"\d", brief)) < 10
+        and " — " not in brief
+    ):
+        return brief
+    clause = re.split(r"[,;:]\s+|\s+[—–]\s+", brief, maxsplit=1)[0]
+    if (
+        3 <= len(clause.split()) <= 15
+        and len(clause) <= 110
+        and clause.count("(") == clause.count(")")
+    ):
+        return clause.rstrip(".") + "."
+    return "The full response is in the transcript."
 
 
 def public_speech(text):

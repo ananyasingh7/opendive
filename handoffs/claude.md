@@ -27,7 +27,8 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 240/240 unit tests pass (Final Live Verification, 2026-12-15), signed release bundle passes `--v11-integration` 23/23 against the real daemon, `--live-selftest` 30/30 and the full `--perf-bench` incl. all 5 reactive modes at 100 % (see the Final Live Verification Scoreboard at the end). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status (v0.0.2, 2026-12-15):** floating pill replaced by the animated 3D wireframe orb; orb snap-back permanently fixed; voice responses (TTS) toggle + instant interrupt (click / Esc / toggle-off / voice barge-in) with v1.1 `tts_enabled` + `audio.interrupt`. 0 warnings (clean rebuild), **271/271** tests, signed release bundle. See "v0.0.2 — Orb, Snap-Back Fix, Voice Interrupt" and "v0.0.2 Wave 2 — R3 Pre-Click Occlusion Guard" at the end.
+- **Status (v0.0.1):** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 240/240 unit tests pass (Final Live Verification, 2026-12-15), signed release bundle passes `--v11-integration` 23/23 against the real daemon, `--live-selftest` 30/30 and the full `--perf-bench` incl. all 5 reactive modes at 100 % (see the Final Live Verification Scoreboard at the end). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
@@ -1000,3 +1001,258 @@ Input 48 kHz, 13.75 ms total; output 44.1 kHz, **137.7 ms** output latency → `
 ### Intermittent, not fixed
 - **Calendar search paste (Fastest 70 chars): 1 failure in 9 runs.** All input went to Calendar while it was frontmost and the executor reported `ok`, but the field was empty and the search field had collapsed. Likely Calendar collapses an empty search field between ⌘A/Delete and the slightly later ⌘V. The typed rows start about 7 ms after Delete and never hit this. This is Calendar-specific; the paste path is otherwise verified (scratch field and 8 of 9 Calendar runs).
 - Runs taken while the user was interacting (HID idle 1–11 s) produced `user_override` / focus refusals in the arena and self-test. That is the intended behaviour of the guards.
+
+---
+
+## v0.0.2 — Orb, Snap-Back Fix, Voice Interrupt (2026-12-15)
+
+Scope: `app/**` + this file only. No daemon / contract / spec / mockup edits. Implements the orchestrator's backward-compatible v1.1 additions (`tts_enabled`, `audio.interrupt`) exactly as written in `docs/IPC_CONTRACT.md`. The daemon schema (`daemon/src/opendive_daemon/protocol.py`, read-only check) already accepts both.
+
+### What the latest user run showed (`latest-app.jsonl`, 19:55–19:57 UTC)
+- **Audio route:** Yeti USB mic in, **Bluetooth output** (AirPods). `aec.decision = skipBluetooth` (`route.involvesBluetooth` covers the output side too), so `aec=false` and `echo_tail_ms=300`.
+- **Why the user could not barge in:** one reply played for **18.8 s** (`echo_gate.closed` 19:55:59.341 → `echo_gate.released held_s=18.796`). For that whole time, `TTSEchoGate` made `gateAndChunk` replace every mic block with `chunker.appendSilence(...)`. The daemon received only zeros, so its VAD could never detect the user and never sent `audio.stop_playback{barge_in}`. The `barge_in` stops in the log all come *after* playback had ended (next utterances). It was a hard mute by design (the AirPods echo-loop fix), with no escape hatch.
+- **Window behaviour:**
+  - No `setFrame` logs exist. Code audit:
+    - `PillPanelController.fit()` re-centred one panel around the anchor on every `drawerOpen` / `notice` / `displays` / `voiceCaption.isVisible` change, then **clamped the whole panel to `visibleFrame`**.
+    - Actions show the wide "working" caption (up to 560 pt + padding).
+    - With the bar parked near a screen edge, the clamp shifted the entire panel, and the bar with it, toward the centre: the reported "moved back".
+
+### 1. The orb (replaces the pill)
+- **New files:**
+  - `UI/OrbView.swift`: renderer.
+  - `UI/OrbPanelController.swift`: panels and interaction.
+  - `UI/OrbControls.swift`: controls popover and whisper caption.
+  - Core: `Overlay/OrbBehavior.swift` (mood mapping and click policy).
+- **Removed:** `UI/PillPanelController.swift`.
+- **Renamed:** `UI/PillViews.swift` → `UI/HUDComponents.swift`. It keeps `SegmentedPair`, `PillIconButton`, `VoiceCaptionChip` and `TranscriptRow`; the pill, waveform and old drawer are deleted.
+- **Rendering:** SwiftUI `Canvas` inside a `TimelineView`.
+  - Frame rate: 60 fps when active, 30 fps in idle/paused, and paused entirely while hidden.
+  - Geometry: 12 latitude ribbons × 72 segments on a deforming sphere. Each ribbon has 3 travelling harmonics plus an audio harmonic, vertical "lift", helical twist and a tilt toward the viewer, with perspective projection.
+  - Layers: back halves are drawn dim, front halves bright with an additive (`plusLighter`) blurred bloom layer plus a crisp stroke. There is a dark translucent glass disc with rim and specular highlight, and a palette-tinted aura.
+  - `OrbAnimator` integrates the phases (no `t*speed`), so mood changes never jump. Colours and motion cross-fade with a ~200 ms time constant.
+  - The orb reads `model.orbMood`, `orbAudioLevel()` and `orbPulse` through a closure each frame. Nothing is `@ObservedObject`, so the rest of the UI never re-renders at 60 Hz.
+  - Capture, VideoToolbox and reactive code are untouched.
+- **Palettes (`OrbStyle.of`), per orb1/orb2:**
+
+  | Mood | Colours | Motion |
+  |---|---|---|
+  | idle | blue ↔ soft magenta | slow breathing |
+  | listening | cyan ↔ magenta | mic RMS drives undulation and radial swell |
+  | thinking | electric blue ↔ neon coral | fast helix and ripple |
+  | acting | emerald ↔ amber | fast flowing deformation; a crisp pulse ring on every executed action and reactive event (`orbPulse`) |
+  | speaking | warm yellow ↔ lavender | driven by the TTS loudness envelope |
+  | paused | dim slate | — |
+  | alert (countdown/confirm) | coral ↔ amber | — |
+
+- **TTS loudness envelope:** `AudioEngine.ttsLevel` reads a fixed 64-entry (start, end, rms) ring, filled when each chunk is scheduled. It costs one vDSP RMS per chunk and no allocation.
+- **Mood resolution:** `OrbMood.resolve(state:speaking:reflexActive:)`. Priority: alert > idle > speaking > reflex > state.
+- **Preview:** `--render-previews <dir>` now writes `orb-moods.png` (every mood at 3×, low and high audio level) and `orb-controls.png`.
+- **Interaction (`OrbHitView`):**
+  - The hit area is circular.
+  - **Press while speaking** interrupts at mouse-*down*: `interruptSpeech(.userClick)` is a local flush plus `audio.interrupt`.
+  - **Click** otherwise toggles the controls.
+  - **Drag** anywhere (3 pt threshold) moves the orb live.
+  - **Right-click or ctrl-click** toggles the controls.
+  - **Hover for 0.7 s** opens them; hover-opened controls auto-close 0.9 s after the pointer leaves the orb and the controls. A click or focus pins them.
+- **Controls popover** (own key-capable non-activating panel):
+  - header showing state/activity, transcript toggle and Settings;
+  - command field (Return sends);
+  - Act/Guide and Normal/Fastest;
+  - **voice on/off** (speaker icon), mic mute, **Interrupt** (speech plus pause of the current action), pause/resume, display picker, Start/End session;
+  - the transcript expands inside the popover.
+  - It closes on Esc and on a click in another app.
+- **Whisper caption:** its own click-through panel, shown only while the voice caption is active or a brief notice is up.
+- **Visibility:** the orb stays in standby between sessions (Settings → Shortcuts & display → "Show orb between sessions", default on).
+- **Main menu → Session:** "Orb controls" (⌘K), "Stop speaking" (⌘.).
+
+### 2. Snap-back fix (permanent)
+- **Panel audit:** every `setFrame`, `setFrameOrigin`, `center()` and `setContentSize` was checked.
+
+  | Window | Status |
+  |---|---|
+  | `OverlayWindow` | full-screen annotation layer |
+  | `TakeoverChip` | its own chip |
+  | `AppDelegate`/`LiveSelfTest` `center()` | their own windows |
+  | Old `PillPanelController.fit()` | the culprit; deleted |
+
+- **New invariant:** the orb panel is a fixed 108 × 108 pt. `orbPanel` frame writes happen only in:
+  - `init` (restore);
+  - `moveOrb(to:)`, called only from a user drag, Settings "Reset position", or `screensChanged()` when the orb is **off every screen**.
+- **Child panels:** the caption and controls are separate panels positioned by the pure `OrbGeometry.layout(center:caption:popover:screens:)`. The orb frame there depends only on the center.
+  - The popover auto-flips above → below → right → left and slides along its edge to stay on screen.
+  - The caption takes the opposite vertical side, or stacks beyond the popover in corners.
+- **AppKit nudging blocked:** `OrbPanel.constrainFrameRect` returns the frame unchanged, `isMovable = false` and `animationBehavior = .none`.
+- **Persistence (`Core/Overlay/OrbPlacement.swift`):**
+  - `OrbAnchorBook` stores per-display anchors keyed by the CoreGraphics display UUID: the global center plus the relative position, and the last display.
+  - It is saved as JSON in `UserDefaults` under `orb.anchors.v1`, written **only on drag end**.
+  - `resolveCenter` restores the exact point while it is on a connected display. A re-arranged monitor maps to the same relative spot. An unplugged monitor falls back to the user's spot on another display; only a point off every screen is clamped.
+  - A runtime display loss moves the orb but is not persisted, so when the display returns, the orb returns to it.
+  - The v0.0.1 `pillAnchor.v2` is migrated once.
+- **Tests (`OrbPlacementTests`, 12):**
+  - exact restore;
+  - default;
+  - per-display undock/redock;
+  - clamping only when off-screen;
+  - re-arranged display;
+  - runtime screen change leaves an on-screen orb alone;
+  - **zero snap-back:** 4 parked edge/corner spots × every `SessionState` × speaking × 3 caption sizes × 3 popover sizes all keep an identical orb frame;
+  - a full session timeline (start → actions → speaking → popover → pause → stop → restart) always restores the user's spot;
+  - popover flips;
+  - attachments stay on screen, off the sphere and off each other;
+  - mood mapping;
+  - click/drag policy.
+
+### 3. Voice responses toggle + instant interrupt / barge-in
+- **Wire (Core):**
+  - `SessionStartPayload.ttsEnabled` and `SessionConfigUpdatePayload.ttsEnabled` (`"tts_enabled"`, omitted when nil).
+  - `MessageType.audioInterrupt = "audio.interrupt"`.
+  - `AudioInterruptPayload { reason: user_click | user_hotkey | tts_muted | user_barge_in }`.
+  - `session.start` always sends the setting; `settings.configPayload` includes it too.
+- **Setting:** `SettingsStore.ttsEnabled`, `UserDefaults` key `ttsEnabled`, default `true`. It appears in:
+  - Settings → Local voice;
+  - the menu bar ("Voice responses On/Off", plus "Stop speaking" while talking);
+  - the orb controls.
+- **Toggling** sends `session.config_update {tts_enabled}` immediately. Turning it off also flushes playback locally and sends `audio.interrupt {tts_muted}`.
+- **`AppModel.interruptSpeech(reason:)`** runs `AudioEngine.interruptPlayback`:
+  - `player.stop()` with the measured `flush_ms` recorded in Flight `audio/tts.interrupted` (synchronous; well under 5 ms);
+  - `TTSEchoGate.interrupted()`, which is a flush **without the decay tail**, so the user's next syllable is not zeroed;
+  - `TTSInterruptLatch`, which drops chunks of the interrupted reply still in flight until the stream has been quiet for 350 ms. A new reply only starts after STT + LLM.
+
+  Then it sends `audio.interrupt`.
+- **Triggers:**
+  - orb press (`user_click`);
+  - popover Interrupt (`user_click`);
+  - **single physical Esc** via `HumanOverrideTap.onEscape`, non-synthetic and non-repeat, only while TTS is audible (`user_hotkey`). Esc × 2 still ends the session.
+  - menu "Stop speaking";
+  - TTS toggle off (`tts_muted`);
+  - voice barge-in (`user_barge_in`).
+- **Defensive local drops:** `enqueueTTS` drops frames while TTS is disabled or the interrupt latch is active, so an older daemon that keeps streaming cannot restart speech.
+- **Voice barge-in design (`Core/Audio/BargeInDetector.swift`):**
+  - While the echo gate holds the mic (no AEC), each tap block's RMS feeds an adaptive detector:
+    - it learns the speaker-bleed level, with capped learning during a 250 ms warm-up;
+    - the threshold is `max(0.035, 3.5 × bleed)`, and the learned bleed is capped at 0.06, so close-mic speech can always win;
+    - it fires once when speech stays above the threshold for **280 ms**, tolerating 90 ms syllable dips.
+  - On firing, the gate opens and the **pre-roll** is forwarded instead of zeros. The pre-roll is `PreRollRing`: the last 0.5 s of real 16 kHz audio, allocated once, with no hot-path allocation. The daemon's VAD/STT therefore hears the start of the sentence.
+  - Then playback is flushed and `audio.interrupt {user_barge_in}` is sent.
+  - Bleed (AirPods into a desk mic, ~0.002–0.02) never fires, so the AirPods echo-loop fix holds.
+  - Setting: "Interrupt by talking" (`voiceBargeIn`, default on). Click and Esc interrupts work regardless.
+- **Tests (`TTSInterruptTests` 10 + `PreRollRingTests` 1):**
+  - wire fields (`tts_enabled` on/off/omitted, a minimal config update, the `audio.interrupt` envelope and reason values);
+  - the interrupt opens the mic with no tail and ignores late callbacks;
+  - 20 s of fluctuating bleed never fires;
+  - loud bleed raises the threshold adaptively but speech still wins;
+  - sustained speech fires once within 0.5 s and re-arms per reply;
+  - a 150 ms cough does not fire;
+  - warm-up blocks an instant fire;
+  - the latch drops in-flight chunks and resumes on quiet;
+  - pre-roll ordering across wraparound.
+- **Existing audio tests:** `PhaseFourAudioTests` and the other existing tests are unchanged and green.
+
+### Hot paths
+- **`SCStream`, VideoToolbox, `FramePipeline`, `ReactiveTargetEngine`:** untouched. AppModel only increments `orbPulse` inside its existing `reactive.onEvent` closure.
+- **AudioEngine tap path:** additions are an RMS comparison, a memcpy into the preallocated ring, and an integer clock read. The only allocations are the existing outgoing 1024-byte chunks.
+
+### Verification (inside `app/`)
+```text
+$ swift package clean && swift build   → Build complete! 0 warnings, 0 errors
+$ swift test                           → Executed 263 tests, with 0 failures (240 existing + 23 new)
+$ ./scripts/bundle.sh release          → signed with "Terminal Local Signing"; codesign --verify --strict OK
+$ .build/debug/OpenDive --render-previews <scratch>  → orb-moods.png / orb-controls.png checked against orb1/orb2
+$ swift format lint (new files)        → no findings beyond formatting-only rules
+```
+- **Not run this pass:** live harnesses (`--v11-integration`, `--live-selftest`, `--perf-bench`) and on-device orb interaction.
+- **Why:** the user's own OpenDive instance (pid 11450, launched from `app/build/`) was running, and its bundle was replaced on disk. **Relaunch to get v0.0.2.**
+
+### Manual checks to do on-device
+1. **Drag and persistence:** drag the orb to a screen edge, trigger actions, start and stop sessions, then quit and relaunch. The orb must not move.
+2. **Interrupt and barge-in on AirPods output:**
+   - Click the orb while it speaks; press Esc while it speaks; talk over it. Each should cut speech instantly.
+   - Check Flight `audio/tts.interrupted flush_ms` and `audio/barge_in {rms, threshold, bleed, pre_roll_ms}` to tune `bleedRatio` / `absoluteFloor` if needed.
+3. **Voice off:** toggle voice off mid-reply. Speech should stop, and the daemon log should show `audio.interrupt{tts_muted}` and `tts_enabled=false`.
+
+### Proposals (not implemented; contract/daemon owners)
+- **19.** `audio.stop_playback` / binary `0x02` frames carry no reply or utterance id, so the app uses the 350 ms quiet-gap latch to drop in-flight chunks after a user interrupt. A `reply_id` on TTS frames, or an `audio.tts_begin{reply_id}` marker, would make this exact.
+- **20.** Optional `audio.interrupt.at_ms` (playback position) would let the daemon know how much of a reply the user actually heard, for conversational context.
+
+---
+
+## v0.0.2 Wave 2 — R3 Pre-Click Occlusion Guard (2026-12-15)
+
+**Goal:** stop wrong-app clicks when another app's window has popped over the target point between observation and click (Rex over Calendar). Spec: `handoffs/research_projects.md` §R3.
+
+### Design change from the R3 sketch (decided with the user)
+- **Measurement first:** in the user's latest run (`latest-app.jsonl`, 25 actions), the newest frame was **372–1,170 ms old** at every `action.start`, because each action follows model inference. **0/25 were under the 250 ms gate.**
+- **Why the cached list fails:** a guard fed only by `FramePipeline`'s cached `WindowInventory` would never run. A list taken at observation time also cannot contain a window that appeared *after* the screenshot, which is exactly the incident.
+- **Chosen design: parallel prefetch.**
+  - Every non-reflex pointer action starts `WindowStackPrefetch.start()` first: one `CGWindowList` read on a dedicated background queue.
+  - The read overlaps target resolution, the cursor glide and the hover settle.
+  - Just before mouse-down the executor checks the list **only if it is already there** (`ready` is a lock read and never waits).
+  - The click path gains no waiting and no `CGWindowList` call; the list is at most one glide old (≪ 250 ms).
+- **Measured on this Mac** (200 reads, `-O`, scratch harness since deleted):
+
+  | p50 | p95 | p99 | max |
+  |---|---|---|---|
+  | 0.68 ms | 0.96 ms | 3.72 ms | 3.88 ms |
+
+  - **Normal:** mouse-down comes ≥63 ms after start (55 ms glide + 8 ms hover), so the check always runs.
+  - **Fastest:** warp + 2 ms hover, so the check runs ~95–98 % of the time; the slow tail is skipped and logged as `action/occlusion.skipped {no_inventory}`.
+  - **Fastest `mouse_drag`:** there is no hover before button-down, so the check is usually skipped. This is accepted rather than adding a wait.
+
+### Code
+- **`OpenDiveCore/Safety/OcclusionGuard.swift`** (pure):
+  - Types: `StackWindow` (pid, bundle, owner, bounds, layer, alpha), `WindowStackSnapshot` (front-to-back + `capturedAtNs`), `OcclusionGuard.check(...)`.
+  - Verdict order:
+    1. no list → skip;
+    2. age ≥ 250 ms → skip;
+    3. no observed app → skip;
+    4. filter out OpenDive's pid, alpha ≤ 0.01, layer < 0 or ≥ 1000, and degenerate sizes;
+    5. observed app has no window → skip;
+    6. topmost window at the point is the observed app (bundle, case-insensitive, or same pid) → clear;
+    7. another app on top, and the point is inside an observed-app window *or* came from an `element_id` → **occluded**;
+    8. otherwise → clear (an intentional cross-window, desktop or Dock click).
+  - Exception to rule 7: a non-normal-layer window (`layer > 0`) that fully contains the covered target window is treated as a click-through overlay (screen recorders, annotation tools) and logged as `overlayIgnored`.
+- **Refusal string:** `OcclusionGuard.refusal = "occluded: point covered by another app's window; re-observe"`. It never names the other app. The executor throws `ExecutorError.occluded`, so the batch returns `status=error` with that string, nothing is posted, and the daemon re-observes.
+- **`Capture/FrameComposer.swift`:** `WindowInventory.stack()` does the same single walk as `onScreenWindows()` plus pid, layer and alpha.
+- **`Input/ActionExecutor.swift`:**
+  - `WindowStackPrefetch`.
+  - `guardOcclusion(at:viaElement:windows:action:)`, called from `click(beforeDown:)`.
+    - It runs after the hover settle and before the first button-down; the overlay ripple now fires after the check.
+    - It also runs after the glide and before `mouse_drag`'s button-down.
+  - Covers `mouse_click` (left, right, middle, double and triple) and `mouse_drag`.
+  - **Not** applied to `mouse_move`, `scroll`, keyboard, `focus_app`, or any reflex path (`reflexClick`/`reflexKey` and `ReactiveTargetEngine` are untouched).
+- **Expected app:**
+  - `FramePipeline.produce(onFrontmost:)` reports each sent frame's `frontmost_app`; AppModel forwards it to `executor.noteObservedFrontmost`.
+  - The batch snapshots it into `RunState.expectedBundleId`.
+  - A `focus_app` that reaches frontmost replaces it, so "focus Calendar, then click" protects Calendar.
+  - Harnesses that never call `noteObservedFrontmost` (v11 integration, self-test, perf bench) get `noExpectedApp`, which means no check and no behaviour change.
+- **Flight events:**
+  - `action/occluded`: tool, point, expected bundle, `via_element`, and the occluder's name, bundle, layer and bounds. Local only.
+  - `action/occlusion.skipped {no_inventory|stale}`.
+  - `action/occlusion.overlay_ignored`.
+
+### Tests (`OcclusionGuardTests`, 8)
+- An unobstructed click is allowed.
+- Rex above Calendar at the point is **refused**, and the refusal does not contain the app name.
+- An `element_id` target outside Calendar's listed windows: refused when covered, allowed for plain coordinates.
+- OpenDive's orb (layer 25), overlay (layer 101) and an alpha-0 full-screen window are ignored.
+- A full-cover layer-27 recorder overlay is `overlayIgnored`, but a full-cover *normal* window is occluded.
+- Stale lists (250 ms, 1,170 ms) are skipped, 249 ms is checked, and a missing list or no expected app is skipped.
+- A side-by-side Safari click outside Calendar is allowed whichever window is on top, as is a desktop click.
+- Calendar quit → skipped; Calendar's own popover (same pid) above its main window → clear; bundle ids match case-insensitively.
+
+### Verification (inside `app/`)
+```text
+$ swift package clean && swift build   → 0 warnings, 0 errors
+$ swift test                           → Executed 271 tests, with 0 failures (263 + 8 OcclusionGuardTests)
+$ ./scripts/bundle.sh release          → signed "Terminal Local Signing"; codesign --verify --strict OK
+```
+- **Not run:** `--perf-bench`, `--live-selftest`, `--v11-integration`. They post real input, and the user's own OpenDive (pid 11450) is running. They don't send observed-app updates, so the guard is skipped there, but the parallel `CGWindowList` read still happens, which is what the latency gate should measure.
+- **Gate to run on a quiet desktop:** `--perf-bench` Normal and Fastest click rows (81.7 ms and 16.1 ms baselines) and the arena must not move beyond noise.
+
+### Housekeeping note
+- My two `--render-previews` runs in the previous wave wrote flight logs into the real `~/.local/share/opendive/logs/app/` (pids 11893 and 65621, display/permission and overlay-preview events only) and repointed `latest-app.jsonl`.
+- Both files were deleted and the symlink restored to the user's session log (`20261215_103412_pid11450.jsonl`).
+- Future preview renders must set `OPENDIVE_LOG_DIR` to a scratch directory.
+
+### Proposals (daemon/contract owners)
+- **21.** The daemon could treat `error` beginning with `"occluded:"` as a re-observe signal: immediately request a fresh `include_ax` frame and retry, instead of counting it toward the "three rejected desktop requests" stop.

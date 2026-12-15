@@ -364,7 +364,7 @@ Communication between `OpenDive.app` (client) and `opendive-daemon` (server) run
 
 ### 11.1 Planned Directory Layout
 ```text
-/Users/ananyasingh/opendive/
+opendive/
 ├── SPEC.md                          # This specification
 ├── Makefile                         # Dev scripts (setup, build-app, run-daemon, run, test)
 ├── app/                             # Native macOS Swift / SwiftUI app (SwiftPM / Xcode)

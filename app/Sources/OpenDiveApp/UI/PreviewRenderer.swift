@@ -20,7 +20,9 @@ enum PreviewRenderer {
         model.seedPreviewContent()
         let permissions = PermissionCenter()
 
-        render(PillDockView(model: model).background(Theme.stage), name: "pill-drawer", to: dir)
+        render(orbGallery(), name: "orb-moods", to: dir)
+        render(OrbControlsView(model: model, settings: settings, openSettings: {}).padding(24).background(Theme.stage),
+               name: "orb-controls", to: dir)
         render(VStack(alignment: .center, spacing: 10) {
             VoiceCaptionChip(caption: .listening, level: 0.7)
             VoiceCaptionChip(caption: .transcribing(""), level: 0)
@@ -40,6 +42,36 @@ enum PreviewRenderer {
         render(overlaySample(), name: "overlay", to: dir)
         print("rendered previews to \(dir.path)")
         return true
+    }
+
+    /// Every mood at 3× (orb1.png / orb2.png parity check), two time offsets each so motion variety is visible.
+    private static func orbGallery() -> some View {
+        let moods = OrbMood.allCases
+        return VStack(spacing: 18) {
+            ForEach([0.0, 2.7], id: \.self) { offset in
+                HStack(spacing: 18) {
+                    ForEach(moods, id: \.self) { mood in
+                        VStack(spacing: 6) {
+                            Canvas { context, size in
+                                let animator = OrbAnimator()
+                                let level: Float = mood == .listening || mood == .speaking ? (offset > 0 ? 0.9 : 0.4) : 0
+                                // Converge style/level, then render a representative frame.
+                                for k in 0...(90 + Int(offset * 30)) {
+                                    animator.step(now: Double(k) / 30,
+                                                  input: OrbFrameInput(mood: mood, level: level, pulse: 0, hovering: false))
+                                }
+                                context.scaleBy(x: 3, y: 3)
+                                OrbRenderer.draw(in: &context, size: CGSize(width: size.width / 3, height: size.height / 3), animator: animator)
+                            }
+                            .frame(width: OrbGeometry.panelSide * 3, height: OrbGeometry.panelSide * 3)
+                            Text(mood.rawValue).font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .background(Color.black)
     }
 
     private static func overlaySample() -> some View {

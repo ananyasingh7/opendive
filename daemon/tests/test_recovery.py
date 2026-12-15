@@ -86,7 +86,7 @@ async def finish(s, key, status):
 async def test_takeover_recovers_with_new_command(source, takeover):
     s, requests = await start()
     try:
-        await emit(s, "user.text_input", text="open Calendar")
+        await emit(s, "user.text_input", text="open Calendar and check the window")
         old = await dispatch(s)
         previous = s.task
         if takeover == "pause":

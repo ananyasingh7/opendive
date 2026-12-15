@@ -1,0 +1,3138 @@
+{
+  "$defs": {
+    "Action": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Action Id",
+          "type": "string"
+        },
+        "args": {
+          "additionalProperties": true,
+          "title": "Args",
+          "type": "object"
+        },
+        "tool": {
+          "enum": [
+            "mouse_click",
+            "mouse_move",
+            "mouse_drag",
+            "scroll",
+            "type_text",
+            "key_press",
+            "focus_app",
+            "wait"
+          ],
+          "title": "Tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id",
+        "tool",
+        "args"
+      ],
+      "title": "Action",
+      "type": "object"
+    },
+    "Annotation": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Highlight"
+            },
+            {
+              "$ref": "#/$defs/Arrow"
+            },
+            {
+              "$ref": "#/$defs/Callout"
+            },
+            {
+              "$ref": "#/$defs/Diagram"
+            },
+            {
+              "$ref": "#/$defs/Draw"
+            }
+          ],
+          "title": "Data"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "highlight",
+            "arrow",
+            "callout",
+            "diagram",
+            "draw"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "ttl_ms": {
+          "title": "Ttl Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "ttl_ms",
+        "data"
+      ],
+      "title": "Annotation",
+      "type": "object"
+    },
+    "App": {
+      "additionalProperties": false,
+      "properties": {
+        "bundle_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bundle Id"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "window_title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Window Title"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "App",
+      "type": "object"
+    },
+    "Arrow": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "enum": [
+            "amber",
+            "blue"
+          ],
+          "title": "Color",
+          "type": "string"
+        },
+        "from": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "From",
+          "type": "array"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "to": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "To",
+          "type": "array"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "color",
+        "label"
+      ],
+      "title": "Arrow",
+      "type": "object"
+    },
+    "Callout": {
+      "additionalProperties": false,
+      "properties": {
+        "pos": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Pos",
+          "type": "array"
+        },
+        "style": {
+          "enum": [
+            "info",
+            "step",
+            "warning"
+          ],
+          "title": "Style",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pos",
+        "text",
+        "style"
+      ],
+      "title": "Callout",
+      "type": "object"
+    },
+    "Cancel": {
+      "additionalProperties": false,
+      "properties": {
+        "batch_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Batch Id",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "barge_in",
+            "user_override",
+            "session_stop"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "batch_id",
+        "reason"
+      ],
+      "title": "Cancel",
+      "type": "object"
+    },
+    "Capture": {
+      "additionalProperties": false,
+      "properties": {
+        "basis_frame_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basis Frame Id"
+        },
+        "include_ax": {
+          "default": true,
+          "title": "Include Ax",
+          "type": "boolean"
+        },
+        "max_edge": {
+          "title": "Max Edge",
+          "type": "integer"
+        },
+        "quality": {
+          "title": "Quality",
+          "type": "integer"
+        },
+        "reason": {
+          "enum": [
+            "turn_start",
+            "observe",
+            "post_action",
+            "roi"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "roi": {
+          "anyOf": [
+            {
+              "items": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Roi"
+        }
+      },
+      "required": [
+        "reason",
+        "max_edge",
+        "quality"
+      ],
+      "title": "Capture",
+      "type": "object"
+    },
+    "CaptureAfter": {
+      "additionalProperties": false,
+      "properties": {
+        "include_ax": {
+          "title": "Include Ax",
+          "type": "boolean"
+        },
+        "max_edge": {
+          "title": "Max Edge",
+          "type": "integer"
+        },
+        "observation_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Observation Id",
+          "type": "string"
+        },
+        "quality": {
+          "title": "Quality",
+          "type": "integer"
+        },
+        "settle_ms_max": {
+          "title": "Settle Ms Max",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "observation_id",
+        "max_edge",
+        "quality",
+        "include_ax",
+        "settle_ms_max"
+      ],
+      "title": "CaptureAfter",
+      "type": "object"
+    },
+    "Change": {
+      "additionalProperties": false,
+      "properties": {
+        "previous": {
+          "$ref": "#/$defs/State"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        }
+      },
+      "required": [
+        "state",
+        "previous",
+        "reason"
+      ],
+      "title": "Change",
+      "type": "object"
+    },
+    "Diagram": {
+      "additionalProperties": false,
+      "properties": {
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/Edge"
+          },
+          "title": "Edges",
+          "type": "array"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/Node"
+          },
+          "title": "Nodes",
+          "type": "array"
+        },
+        "pos": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Pos",
+          "type": "array"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pos",
+        "title",
+        "nodes",
+        "edges"
+      ],
+      "title": "Diagram",
+      "type": "object"
+    },
+    "Display": {
+      "additionalProperties": false,
+      "properties": {
+        "height": {
+          "title": "Height",
+          "type": "integer"
+        },
+        "id": {
+          "title": "Id",
+          "type": "integer"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scale": {
+          "title": "Scale",
+          "type": "number"
+        },
+        "width": {
+          "title": "Width",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "width",
+        "height",
+        "scale"
+      ],
+      "title": "Display",
+      "type": "object"
+    },
+    "Draw": {
+      "additionalProperties": false,
+      "properties": {
+        "strokes": {
+          "items": {
+            "$ref": "#/$defs/Stroke"
+          },
+          "title": "Strokes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "strokes"
+      ],
+      "title": "Draw",
+      "type": "object"
+    },
+    "Edge": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "minLength": 1,
+          "title": "From",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "title": "Label",
+          "type": "string"
+        },
+        "to": {
+          "minLength": 1,
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "title": "Edge",
+      "type": "object"
+    },
+    "Element": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Bounds",
+          "type": "array"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "secure": {
+          "default": false,
+          "title": "Secure",
+          "type": "boolean"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "bounds"
+      ],
+      "title": "Element",
+      "type": "object"
+    },
+    "Empty": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "Empty",
+      "type": "object"
+    },
+    "Execute": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Actions",
+          "type": "array"
+        },
+        "batch_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Batch Id",
+          "type": "string"
+        },
+        "capture_after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaptureAfter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "speed": {
+          "enum": [
+            "normal",
+            "fastest"
+          ],
+          "title": "Speed",
+          "type": "string"
+        },
+        "stop_on_ui_change": {
+          "title": "Stop On Ui Change",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "batch_id",
+        "speed",
+        "stop_on_ui_change",
+        "actions"
+      ],
+      "title": "Execute",
+      "type": "object"
+    },
+    "FrameMeta": {
+      "additionalProperties": false,
+      "properties": {
+        "ax_elements": {
+          "items": {
+            "$ref": "#/$defs/Element"
+          },
+          "title": "Ax Elements",
+          "type": "array"
+        },
+        "basis_frame_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basis Frame Id"
+        },
+        "batch_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Batch Id"
+        },
+        "display_id": {
+          "title": "Display Id",
+          "type": "integer"
+        },
+        "frame_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Frame Id",
+          "type": "string"
+        },
+        "frontmost_app": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/App"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "height": {
+          "title": "Height",
+          "type": "integer"
+        },
+        "mime_type": {
+          "enum": [
+            "image/webp",
+            "image/jpeg"
+          ],
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "observation_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observation Id"
+        },
+        "redacted_regions": {
+          "items": {
+            "$ref": "#/$defs/Region"
+          },
+          "title": "Redacted Regions",
+          "type": "array"
+        },
+        "roi": {
+          "anyOf": [
+            {
+              "items": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Roi"
+        },
+        "settle_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Settle Ms"
+        },
+        "settled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Settled"
+        },
+        "timing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trigger": {
+          "enum": [
+            "on_demand",
+            "diff",
+            "post_action",
+            "roi",
+            "reactive_end"
+          ],
+          "title": "Trigger",
+          "type": "string"
+        },
+        "width": {
+          "title": "Width",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "frame_id",
+        "mime_type",
+        "display_id",
+        "width",
+        "height",
+        "trigger",
+        "ax_elements",
+        "redacted_regions"
+      ],
+      "title": "FrameMeta",
+      "type": "object"
+    },
+    "Highlight": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Bounds",
+          "type": "array"
+        },
+        "color": {
+          "enum": [
+            "amber",
+            "blue",
+            "danger"
+          ],
+          "title": "Color",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "pulse": {
+          "title": "Pulse",
+          "type": "boolean"
+        },
+        "shape": {
+          "enum": [
+            "box",
+            "circle",
+            "spotlight"
+          ],
+          "title": "Shape",
+          "type": "string"
+        }
+      },
+      "required": [
+        "shape",
+        "bounds",
+        "color",
+        "label",
+        "pulse"
+      ],
+      "title": "Highlight",
+      "type": "object"
+    },
+    "IncomingMessage": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/incoming.action.result"
+        },
+        {
+          "$ref": "#/$defs/incoming.audio.interrupt"
+        },
+        {
+          "$ref": "#/$defs/incoming.models.download_request"
+        },
+        {
+          "$ref": "#/$defs/incoming.models.status_request"
+        },
+        {
+          "$ref": "#/$defs/incoming.perception.frame_meta"
+        },
+        {
+          "$ref": "#/$defs/incoming.ping"
+        },
+        {
+          "$ref": "#/$defs/incoming.reactive.ended"
+        },
+        {
+          "$ref": "#/$defs/incoming.reactive.event"
+        },
+        {
+          "$ref": "#/$defs/incoming.session.config_update"
+        },
+        {
+          "$ref": "#/$defs/incoming.session.pause"
+        },
+        {
+          "$ref": "#/$defs/incoming.session.resume"
+        },
+        {
+          "$ref": "#/$defs/incoming.session.start"
+        },
+        {
+          "$ref": "#/$defs/incoming.session.stop"
+        },
+        {
+          "$ref": "#/$defs/incoming.user.confirmation_response"
+        },
+        {
+          "$ref": "#/$defs/incoming.user.override"
+        },
+        {
+          "$ref": "#/$defs/incoming.user.text_input"
+        }
+      ]
+    },
+    "Interrupt": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "enum": [
+            "user_click",
+            "user_hotkey",
+            "tts_muted",
+            "user_barge_in"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "Interrupt",
+      "type": "object"
+    },
+    "Level": {
+      "additionalProperties": false,
+      "properties": {
+        "is_speaking": {
+          "title": "Is Speaking",
+          "type": "boolean"
+        },
+        "rms": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Rms",
+          "type": "number"
+        },
+        "speech_prob": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Speech Prob",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rms",
+        "speech_prob",
+        "is_speaking"
+      ],
+      "title": "Level",
+      "type": "object"
+    },
+    "Models": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "downloading": {
+          "title": "Downloading",
+          "type": "boolean"
+        },
+        "progress": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Progress",
+          "type": "number"
+        },
+        "stt_ready": {
+          "title": "Stt Ready",
+          "type": "boolean"
+        },
+        "tts_ready": {
+          "title": "Tts Ready",
+          "type": "boolean"
+        },
+        "vad_ready": {
+          "title": "Vad Ready",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stt_ready",
+        "tts_ready",
+        "vad_ready",
+        "downloading",
+        "progress",
+        "detail"
+      ],
+      "title": "Models",
+      "type": "object"
+    },
+    "Node": {
+      "additionalProperties": false,
+      "properties": {
+        "highlight": {
+          "default": false,
+          "title": "Highlight",
+          "type": "boolean"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "title": "Node",
+      "type": "object"
+    },
+    "OutgoingMessage": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/outgoing.action.cancel_batch"
+        },
+        {
+          "$ref": "#/$defs/outgoing.action.execute"
+        },
+        {
+          "$ref": "#/$defs/outgoing.audio.level"
+        },
+        {
+          "$ref": "#/$defs/outgoing.audio.stop_playback"
+        },
+        {
+          "$ref": "#/$defs/outgoing.audio.stt_transcript"
+        },
+        {
+          "$ref": "#/$defs/outgoing.models.status"
+        },
+        {
+          "$ref": "#/$defs/outgoing.overlay.command"
+        },
+        {
+          "$ref": "#/$defs/outgoing.perception.request_frame"
+        },
+        {
+          "$ref": "#/$defs/outgoing.pong"
+        },
+        {
+          "$ref": "#/$defs/outgoing.reactive.cancel"
+        },
+        {
+          "$ref": "#/$defs/outgoing.reactive.start"
+        },
+        {
+          "$ref": "#/$defs/outgoing.safety.prompt"
+        },
+        {
+          "$ref": "#/$defs/outgoing.state.changed"
+        },
+        {
+          "$ref": "#/$defs/outgoing.transcript.append"
+        },
+        {
+          "$ref": "#/$defs/outgoing.transcript.delta"
+        }
+      ]
+    },
+    "Overlay": {
+      "additionalProperties": false,
+      "properties": {
+        "annotation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Ids",
+          "type": "array"
+        },
+        "op": {
+          "enum": [
+            "add",
+            "clear"
+          ],
+          "title": "Op",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "ids"
+      ],
+      "title": "Overlay",
+      "type": "object"
+    },
+    "Override": {
+      "additionalProperties": false,
+      "properties": {
+        "aborted_batch_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aborted Batch Id"
+        },
+        "kind": {
+          "enum": [
+            "mouse_move",
+            "mouse_click",
+            "esc_esc",
+            "stop_button"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "last_completed_index": {
+          "default": -1,
+          "title": "Last Completed Index",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "Override",
+      "type": "object"
+    },
+    "Prompt": {
+      "additionalProperties": false,
+      "properties": {
+        "action_summary": {
+          "title": "Action Summary",
+          "type": "string"
+        },
+        "anchor_bounds": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Anchor Bounds",
+          "type": "array"
+        },
+        "countdown_ms": {
+          "anyOf": [
+            {
+              "const": 3000,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Countdown Ms"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "request_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Request Id",
+          "type": "string"
+        },
+        "risk_level": {
+          "enum": [
+            "medium",
+            "high"
+          ],
+          "title": "Risk Level",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "risk_level",
+        "title",
+        "description",
+        "action_summary",
+        "anchor_bounds",
+        "countdown_ms"
+      ],
+      "title": "Prompt",
+      "type": "object"
+    },
+    "ReactiveCancel": {
+      "additionalProperties": false,
+      "properties": {
+        "reactive_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Reactive Id",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "barge_in",
+            "user_override",
+            "session_stop",
+            "daemon_cancel"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reactive_id",
+        "reason"
+      ],
+      "title": "ReactiveCancel",
+      "type": "object"
+    },
+    "ReactiveEnded": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "minimum": 0,
+          "title": "Actions",
+          "type": "integer"
+        },
+        "clicks_per_min": {
+          "title": "Clicks Per Min",
+          "type": "number"
+        },
+        "elapsed_ms": {
+          "title": "Elapsed Ms",
+          "type": "number"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "misses": {
+          "minimum": 0,
+          "title": "Misses",
+          "type": "integer"
+        },
+        "reaction_mean_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reaction Mean Ms"
+        },
+        "reaction_p50_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reaction P50 Ms"
+        },
+        "reaction_p95_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reaction P95 Ms"
+        },
+        "reactive_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Reactive Id",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "done",
+            "count_reached",
+            "absent_timeout",
+            "timeout",
+            "user_override",
+            "esc_esc",
+            "session_stop",
+            "window_changed",
+            "redacted",
+            "blocked_guide_mode",
+            "cancelled",
+            "error"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "stale_rejected": {
+          "minimum": 0,
+          "title": "Stale Rejected",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reactive_id",
+        "reason",
+        "actions",
+        "misses",
+        "stale_rejected",
+        "elapsed_ms",
+        "clicks_per_min"
+      ],
+      "title": "ReactiveEnded",
+      "type": "object"
+    },
+    "ReactiveEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "minimum": 0,
+          "title": "Actions",
+          "type": "integer"
+        },
+        "last_reaction_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Reaction Ms"
+        },
+        "reactive_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Reactive Id",
+          "type": "string"
+        },
+        "stale_rejected": {
+          "minimum": 0,
+          "title": "Stale Rejected",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reactive_id",
+        "actions",
+        "stale_rejected"
+      ],
+      "title": "ReactiveEvent",
+      "type": "object"
+    },
+    "ReactiveStart": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ReflexAction"
+        },
+        "basis_frame_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basis Frame Id"
+        },
+        "cooldown_ms": {
+          "default": 30,
+          "maximum": 60000,
+          "minimum": 0,
+          "title": "Cooldown Ms",
+          "type": "integer"
+        },
+        "display_id": {
+          "title": "Display Id",
+          "type": "integer"
+        },
+        "max_actions": {
+          "maximum": 300,
+          "minimum": 1,
+          "title": "Max Actions",
+          "type": "integer"
+        },
+        "max_cpm": {
+          "exclusiveMinimum": 0,
+          "title": "Max Cpm",
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "color_blob",
+            "diff_centroid",
+            "template_match",
+            "text_match",
+            "ax_appear"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "reactive_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Reactive Id",
+          "type": "string"
+        },
+        "roi": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Roi",
+          "type": "array"
+        },
+        "signature": {
+          "$ref": "#/$defs/Signature"
+        },
+        "stable_frames": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Stable Frames",
+          "type": "integer"
+        },
+        "stop_on": {
+          "$ref": "#/$defs/StopOn"
+        },
+        "timeout_ms": {
+          "maximum": 60000,
+          "minimum": 1,
+          "title": "Timeout Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "roi",
+        "signature",
+        "action",
+        "max_actions",
+        "max_cpm",
+        "timeout_ms",
+        "reactive_id",
+        "display_id"
+      ],
+      "title": "ReactiveStart",
+      "type": "object"
+    },
+    "Reason": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "Reason",
+      "type": "object"
+    },
+    "ReflexAction": {
+      "additionalProperties": false,
+      "properties": {
+        "button": {
+          "anyOf": [
+            {
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "left",
+          "title": "Button"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keys"
+        },
+        "offset_x": {
+          "default": 0,
+          "title": "Offset X",
+          "type": "integer"
+        },
+        "offset_y": {
+          "default": 0,
+          "title": "Offset Y",
+          "type": "integer"
+        },
+        "tool": {
+          "enum": [
+            "mouse_click",
+            "key_press"
+          ],
+          "title": "Tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "title": "ReflexAction",
+      "type": "object"
+    },
+    "Region": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "items": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Bounds",
+          "type": "array"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "bounds"
+      ],
+      "title": "Region",
+      "type": "object"
+    },
+    "Response": {
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "enum": [
+            "approve",
+            "deny",
+            "cancel_countdown",
+            "execute_now"
+          ],
+          "title": "Decision",
+          "type": "string"
+        },
+        "request_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Request Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "decision"
+      ],
+      "title": "Response",
+      "type": "object"
+    },
+    "Result": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Action Id",
+          "type": "string"
+        },
+        "batch_id": {
+          "anyOf": [
+            {
+              "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Batch Id"
+        },
+        "completed_count": {
+          "title": "Completed Count",
+          "type": "integer"
+        },
+        "elapsed_ms": {
+          "title": "Elapsed Ms",
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "aborted",
+            "blocked_guide_mode",
+            "error"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id",
+        "status",
+        "completed_count",
+        "elapsed_ms"
+      ],
+      "title": "Result",
+      "type": "object"
+    },
+    "STT": {
+      "additionalProperties": false,
+      "properties": {
+        "final": {
+          "title": "Final",
+          "type": "boolean"
+        },
+        "latency_ms": {
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "final",
+        "latency_ms"
+      ],
+      "title": "STT",
+      "type": "object"
+    },
+    "Settings": {
+      "additionalProperties": false,
+      "properties": {
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Display"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "local_text_log": {
+          "default": true,
+          "title": "Local Text Log",
+          "type": "boolean"
+        },
+        "mic_muted": {
+          "default": false,
+          "title": "Mic Muted",
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "act",
+          "enum": [
+            "act",
+            "guide"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "model": {
+          "default": "deepseek/deepseek-v4.1-flash-1214",
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "openrouter_api_key": {
+          "default": "",
+          "title": "Openrouter Api Key",
+          "type": "string"
+        },
+        "ptt_active": {
+          "default": false,
+          "title": "Ptt Active",
+          "type": "boolean"
+        },
+        "ptt_enabled": {
+          "default": false,
+          "title": "Ptt Enabled",
+          "type": "boolean"
+        },
+        "sort_latency": {
+          "default": true,
+          "title": "Sort Latency",
+          "type": "boolean"
+        },
+        "speed": {
+          "default": "normal",
+          "enum": [
+            "normal",
+            "fastest"
+          ],
+          "title": "Speed",
+          "type": "string"
+        },
+        "spend_cap_usd": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Spend Cap Usd"
+        },
+        "tts_enabled": {
+          "default": true,
+          "title": "Tts Enabled",
+          "type": "boolean"
+        },
+        "voice": {
+          "default": "af_heart",
+          "pattern": "^[a-z]{2}_[a-z0-9_]+$",
+          "title": "Voice",
+          "type": "string"
+        },
+        "zdr_only": {
+          "default": false,
+          "title": "Zdr Only",
+          "type": "boolean"
+        }
+      },
+      "title": "Settings",
+      "type": "object"
+    },
+    "Signature": {
+      "additionalProperties": false,
+      "properties": {
+        "ax_label": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ax Label"
+        },
+        "ax_role": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ax Role"
+        },
+        "diff_threshold": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diff Threshold"
+        },
+        "max_area_px": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Area Px"
+        },
+        "min_area_px": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Area Px"
+        },
+        "rgb": {
+          "anyOf": [
+            {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rgb"
+        },
+        "template_roi": {
+          "anyOf": [
+            {
+              "items": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Template Roi"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "tolerance": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tolerance"
+        }
+      },
+      "title": "Signature",
+      "type": "object"
+    },
+    "Start": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Capabilities",
+          "type": "array"
+        },
+        "display": {
+          "$ref": "#/$defs/Display"
+        },
+        "mode": {
+          "enum": [
+            "act",
+            "guide"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "ptt_enabled": {
+          "title": "Ptt Enabled",
+          "type": "boolean"
+        },
+        "speed": {
+          "enum": [
+            "normal",
+            "fastest"
+          ],
+          "title": "Speed",
+          "type": "string"
+        },
+        "tts_enabled": {
+          "default": true,
+          "title": "Tts Enabled",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "speed",
+        "display",
+        "ptt_enabled"
+      ],
+      "title": "Start",
+      "type": "object"
+    },
+    "State": {
+      "enum": [
+        "IDLE",
+        "LISTENING",
+        "THINKING",
+        "ACTING",
+        "GUIDING",
+        "PAUSED_USER_TAKEOVER",
+        "COUNTDOWN_BUFFER",
+        "AWAITING_CONFIRMATION"
+      ],
+      "title": "State",
+      "type": "string"
+    },
+    "Stop": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "enum": [
+            "barge_in",
+            "session_stop",
+            "tts_muted",
+            "user_interrupt"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "Stop",
+      "type": "object"
+    },
+    "StopOn": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "anyOf": [
+            {
+              "maximum": 300,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Count"
+        },
+        "signature_absent_ms": {
+          "anyOf": [
+            {
+              "maximum": 60000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Signature Absent Ms"
+        }
+      },
+      "title": "StopOn",
+      "type": "object"
+    },
+    "Stroke": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "default": "amber",
+          "title": "Color",
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "items": {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "title": "Points",
+          "type": "array"
+        },
+        "width": {
+          "default": 2.5,
+          "title": "Width",
+          "type": "number"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "title": "Stroke",
+      "type": "object"
+    },
+    "Telemetry": {
+      "additionalProperties": false,
+      "properties": {
+        "cached_tokens": {
+          "default": 0,
+          "title": "Cached Tokens",
+          "type": "integer"
+        },
+        "completion_tokens": {
+          "default": 0,
+          "title": "Completion Tokens",
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": 0,
+          "title": "Prompt Tokens",
+          "type": "integer"
+        },
+        "session_cost_usd": {
+          "default": 0.0,
+          "title": "Session Cost Usd",
+          "type": "number"
+        },
+        "ttft_ms": {
+          "default": 0,
+          "title": "Ttft Ms",
+          "type": "integer"
+        }
+      },
+      "title": "Telemetry",
+      "type": "object"
+    },
+    "Text": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "Text",
+      "type": "object"
+    },
+    "Timing": {
+      "additionalProperties": false,
+      "properties": {
+        "ax_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ax Ms"
+        },
+        "bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bytes"
+        },
+        "captured_at_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Captured At Ms"
+        },
+        "compose_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Compose Ms"
+        },
+        "frame_age_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Frame Age Ms"
+        }
+      },
+      "title": "Timing",
+      "type": "object"
+    },
+    "Transcript": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "pattern": "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+          "title": "Entry Id",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "user",
+            "assistant",
+            "tool",
+            "safety"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "telemetry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Telemetry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "tool_summary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Summary"
+        }
+      },
+      "required": [
+        "entry_id",
+        "role",
+        "text"
+      ],
+      "title": "Transcript",
+      "type": "object"
+    },
+    "incoming.action.result": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Result"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "action.result"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.audio.interrupt": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Interrupt"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "audio.interrupt"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.models.download_request": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Empty"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "models.download_request"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.models.status_request": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Empty"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "models.status_request"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.perception.frame_meta": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/FrameMeta"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "perception.frame_meta"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.ping": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Empty"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "ping"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.reactive.ended": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/ReactiveEnded"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "reactive.ended"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.reactive.event": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/ReactiveEvent"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "reactive.event"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.session.config_update": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Settings"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.config_update"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.session.pause": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Reason"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.pause"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.session.resume": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Reason"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.resume"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.session.start": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Start"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.start"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.session.stop": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Reason"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.stop"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.user.confirmation_response": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Response"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "user.confirmation_response"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.user.override": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Override"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "user.override"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "incoming.user.text_input": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Text"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "user.text_input"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.action.cancel_batch": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Cancel"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "action.cancel_batch"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.action.execute": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Execute"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "action.execute"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.audio.level": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Level"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "audio.level"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.audio.stop_playback": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Stop"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "audio.stop_playback"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.audio.stt_transcript": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/STT"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "audio.stt_transcript"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.models.status": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Models"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "models.status"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.overlay.command": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Overlay"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "overlay.command"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.perception.request_frame": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Capture"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "perception.request_frame"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.pong": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Empty"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "pong"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.reactive.cancel": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/ReactiveCancel"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "reactive.cancel"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.reactive.start": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/ReactiveStart"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "reactive.start"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.safety.prompt": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Prompt"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "safety.prompt"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.state.changed": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Change"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "state.changed"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.transcript.append": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Transcript"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "transcript.append"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    },
+    "outgoing.transcript.delta": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid4",
+          "title": "Id",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/Transcript"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "integer"
+        },
+        "type": {
+          "const": "transcript.delta"
+        }
+      },
+      "required": [
+        "id",
+        "payload",
+        "ts",
+        "type"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "urn:opendive:ipc-schema:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/IncomingMessage"
+    },
+    {
+      "$ref": "#/$defs/OutgoingMessage"
+    }
+  ],
+  "description": "Generated from opendive_daemon.protocol by daemon/tests/test_ipc_schema.py. Cross-field validators (for example ReactiveClick signature checks and secure-field redaction) are enforced by the daemon but cannot be expressed here.",
+  "title": "OpenDive local IPC v1 with negotiated v1.1 extensions",
+  "x-protocol": {
+    "binary": {
+      "channels": {
+        "mic_pcm": 1,
+        "screen_frame": 3,
+        "tts_pcm": 2
+      },
+      "header_bytes": 4,
+      "header_format": ">BBH"
+    },
+    "capabilities": [
+      "post_action_push",
+      "roi_capture",
+      "frame_timing",
+      "reactive_reflex"
+    ],
+    "incoming_types": [
+      "action.result",
+      "audio.interrupt",
+      "models.download_request",
+      "models.status_request",
+      "perception.frame_meta",
+      "ping",
+      "reactive.ended",
+      "reactive.event",
+      "session.config_update",
+      "session.pause",
+      "session.resume",
+      "session.start",
+      "session.stop",
+      "user.confirmation_response",
+      "user.override",
+      "user.text_input"
+    ],
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "outgoing_types": [
+      "action.cancel_batch",
+      "action.execute",
+      "audio.level",
+      "audio.stop_playback",
+      "audio.stt_transcript",
+      "models.status",
+      "overlay.command",
+      "perception.request_frame",
+      "pong",
+      "reactive.cancel",
+      "reactive.start",
+      "safety.prompt",
+      "state.changed",
+      "transcript.append",
+      "transcript.delta"
+    ],
+    "version": 1
+  }
+}

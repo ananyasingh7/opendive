@@ -65,6 +65,7 @@ class Settings(Schema):
     ptt_enabled: bool = False
     ptt_active: bool = False
     mic_muted: bool = False
+    tts_enabled: bool = True
     local_text_log: bool = True
     display: Display | None = None
 
@@ -266,12 +267,17 @@ Incoming = {
         speed=Speed,
         display=Display,
         ptt_enabled=bool,
+        tts_enabled=(bool, True),
         capabilities=(list[str], []),
     ),
     "session.stop": Reason,
     "session.pause": Reason,
     "session.resume": Reason,
     "session.config_update": Settings,
+    "audio.interrupt": schema(
+        "Interrupt",
+        reason=Literal["user_click", "user_hotkey", "tts_muted", "user_barge_in"],
+    ),
     "user.text_input": schema("Text", text=Name),
     "user.override": schema(
         "Override",
@@ -358,7 +364,10 @@ Outgoing = {
         quality=int,
     ),
     "audio.level": schema("Level", rms=Level, speech_prob=Level, is_speaking=bool),
-    "audio.stop_playback": schema("Stop", reason=Literal["barge_in", "session_stop"]),
+    "audio.stop_playback": schema(
+        "Stop",
+        reason=Literal["barge_in", "session_stop", "tts_muted", "user_interrupt"],
+    ),
     "audio.stt_transcript": schema("STT", text=str, final=bool, latency_ms=int),
     "transcript.append": Transcript,
     "transcript.delta": Transcript,

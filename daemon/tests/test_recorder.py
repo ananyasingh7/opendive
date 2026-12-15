@@ -129,7 +129,9 @@ async def test_recorded_voice_action_observation_and_files(isolated_recorder):
     [vad] = rows(data, "vad.end")
     assert vad["peak_rms"] == vad["rms"] == 0.5 and vad["duration_ms"] == 192
     assert stt["text"] == heard and stt["path"] == vad["path"]
-    assert tts["text"] == spoken and tts["audio_ms"] == 100 and tts["queued_ms"] >= 0
+    assert tts["text"] == spoken.split(",")[0] + "."
+    assert any(e["payload"].get("text") == spoken for e in rows(data, "ipc.out"))
+    assert tts["audio_ms"] == 100 and tts["queued_ms"] >= 0
     for item, rate, nframes, first_samples in [
         (stt, 16000, 3072, (16384,) * 4),
         (tts, 24000, 2400, (-32768, 0, 16384, 32767)),
@@ -426,7 +428,7 @@ async def test_cancellation_and_policy_diagnostics(isolated_recorder):
         assert "Invalid" in await s.tool(
             "key_press", '{"keys":["right+right"],"reason":"navigate"}'
         )
-        await s.utterance("Open Safari")
+        await s.utterance("Open Safari and check the window")
         await s.ws.wait("perception.request_frame")
         await supply(s)
         await s.ws.wait("action.execute")

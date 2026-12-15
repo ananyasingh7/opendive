@@ -25,6 +25,9 @@ final class ActionExecutor: @unchecked Sendable {
         var batchId: String?
         var abortRequested = false
         var completed = 0
+        /// App the pointer actions of this batch are meant for (occlusion guard): the observed frontmost app, replaced by
+        /// the app a `focus_app` in this batch raised.
+        var expectedBundleId: String?
     }
 
     private let log = Logger(subsystem: "com.opendive.app", category: "executor")
@@ -35,6 +38,9 @@ final class ActionExecutor: @unchecked Sendable {
     private let source: CGEventSource?
     /// A major UI transition (new window/sheet) during a stop_on_ui_change batch.
     private let majorChangeFraction = 0.35
+    /// Frontmost app of the most recent frame sent to the model (bundle id).
+    private let observedFrontmost = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     init() {
         source = CGEventSource(stateID: .combinedSessionState)
@@ -47,6 +53,11 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     var currentBatchId: String? { state.withLock { $0.batchId } }
+
+    /// FramePipeline: the frame about to reach the model shows this app frontmost.
+    func noteObservedFrontmost(bundleId: String?) {
+        observedFrontmost.withLock { $0 = bundleId }
+    }
     var lastInputNs: UInt64 { lastInput.withLock { $0 } }
 
     /// Called from the event-tap thread on takeover/kill, or on `action.cancel_batch`. Returns the aborted batch and
@@ -98,7 +109,8 @@ final class ActionExecutor: @unchecked Sendable {
         case .tooMany(let n): return result(.error, actionId: firstId, completed: 0, error: "Batch has \(n) actions (max 8)")
         }
 
-        state.withLock { $0 = RunState(batchId: payload.batchId, abortRequested: false, completed: 0) }
+        let observed = observedFrontmost.withLock { $0 }
+        state.withLock { $0 = RunState(batchId: payload.batchId, abortRequested: false, completed: 0, expectedBundleId: observed) }
         defer { state.withLock { $0 = RunState() } }
 
         let pacing = ExecutionPacing.forSpeed(payload.speed ?? .normal)
@@ -165,6 +177,8 @@ final class ActionExecutor: @unchecked Sendable {
         case keys(KeyMapError)
         /// A system authentication dialog / login window is frontmost: no synthetic input, ever.
         case protectedUI(String)
+        /// R3: another app's window now covers the target. Message never names that app (it goes to the model).
+        case occluded
 
         var description: String {
             switch self {
@@ -176,6 +190,7 @@ final class ActionExecutor: @unchecked Sendable {
             case .target(let e): return "target: \(e)"
             case .keys(let e): return "keys: \(e)"
             case .protectedUI(let bundle): return "a system authentication dialog is frontmost (\(bundle)); input refused"
+            case .occluded: return OcclusionGuard.refusal
             }
         }
     }
@@ -184,6 +199,8 @@ final class ActionExecutor: @unchecked Sendable {
         let a = action.args
         switch action.tool {
         case .mouseClick:
+            // Window list read in parallel with resolve + glide + hover; checked right before mouse-down if ready.
+            let windows = WindowStackPrefetch.start()
             var target = try resolve(a.x, a.y, a.elementId, mapper: mapper, hooks: hooks)
             logPointer(action, target: target, mapper: mapper, hooks: hooks)
             try glide(to: target, duration: pacing.cursorAnimation, hooks: hooks)
@@ -196,8 +213,11 @@ final class ActionExecutor: @unchecked Sendable {
                     hooks.cursorMoved(target)
                 }
             }
+            let finalTarget = target
             try click(at: target, button: a.button ?? "left", clicks: min(max(a.clicks ?? 1, 1), 3), modifiers: a.modifiers ?? [],
-                      pacing: pacing, hooks: hooks)
+                      pacing: pacing, hooks: hooks) { [self] in
+                try guardOcclusion(at: finalTarget, viaElement: a.elementId != nil, windows: windows, action: action)
+            }
 
         case .mouseMove:
             let target = try resolve(a.x, a.y, a.elementId, mapper: mapper, hooks: hooks)
@@ -208,9 +228,11 @@ final class ActionExecutor: @unchecked Sendable {
             guard let fx = a.fromX, let fy = a.fromY, let tx = a.toX, let ty = a.toY else {
                 throw ExecutorError.missingArgument("from_x/from_y/to_x/to_y")
             }
+            let windows = WindowStackPrefetch.start()
             let from = mapper.globalPoint(nx: fx, ny: fy)
             let to = mapper.globalPoint(nx: tx, ny: ty)
             try glide(to: from, duration: pacing.cursorAnimation, hooks: hooks)
+            try guardOcclusion(at: from, viaElement: false, windows: windows, action: action)
             try drag(from: from, to: to, duration: TimeInterval(min(max(a.durationMs ?? 300, 50), 5000)) / 1000, hooks: hooks)
 
         case .scroll:
@@ -314,6 +336,39 @@ final class ActionExecutor: @unchecked Sendable {
         return "desktop"
     }
 
+    // MARK: Occlusion guard (R3)
+
+    /// Refuses the pointer action if another app's window now covers the observed app at `point`. Never waits: if the
+    /// prefetched window list is not ready by mouse-down the check is skipped, so click latency is unchanged.
+    private func guardOcclusion(at point: CGPoint, viaElement: Bool, windows: WindowStackPrefetch, action: ActionSpec) throws {
+        let expected = state.withLock { $0.expectedBundleId }
+        let verdict = OcclusionGuard.check(point: point, expectedBundleId: expected, viaElement: viaElement, stack: windows.ready,
+                                           nowNs: MachClock.nowNs(), ownPID: ownPID)
+        switch verdict {
+        case .clear, .skipped(.noExpectedApp), .skipped(.expectedAppNotOnScreen):
+            return
+        case .skipped(let reason):
+            Flight.rec("action", "occlusion.skipped", ["reason": .string(reason.rawValue), "tool": .string(action.tool.rawValue)])
+        case .overlayIgnored(let overlay):
+            Flight.rec("action", "occlusion.overlay_ignored", ["overlay": .string(overlay.ownerName), "layer": .of(overlay.layer),
+                                                               "global": Flight.point(point)])
+        case .occluded(let occluder):
+            // Local diagnostics may name the occluder; the error sent to the daemon / model does not.
+            log.error("""
+                \(action.tool.rawValue, privacy: .public) refused: point (\(Int(point.x)),\(Int(point.y))) covered by \
+                \(occluder.ownerName, privacy: .public) above \(expected ?? "?", privacy: .public)
+                """)
+            Flight.rec("action", "occluded", [
+                "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId), "global": Flight.point(point),
+                "expected_bundle": .of(expected), "via_element": .bool(viaElement),
+                "occluder": .string(occluder.ownerName), "occluder_bundle": .of(occluder.bundleId),
+                "occluder_layer": .of(occluder.layer), "occluder_bounds": Flight.rect(occluder.bounds),
+                "stack_age_ms": .of(Double(MachClock.nowNs() &- (windows.ready?.capturedAtNs ?? 0)) / 1_000_000),
+            ])
+            throw ExecutorError.occluded
+        }
+    }
+
     // MARK: Pointer primitives
 
     private func currentCursor() -> CGPoint {
@@ -351,7 +406,7 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     private func click(at point: CGPoint, button: String, clicks: Int, modifiers: [String], pacing: ExecutionPacing,
-                       hooks: ExecutorHooks) throws {
+                       hooks: ExecutorHooks, beforeDown: () throws -> Void = {}) throws {
         let flags = Self.cgFlags(modifiers.compactMap(KeyMap.modifier(named:)).reduce(into: KeyModifiers()) { $0.insert($1) })
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
             switch button.lowercased() {
@@ -360,10 +415,11 @@ final class ActionExecutor: @unchecked Sendable {
             default: return (.leftMouseDown, .leftMouseUp, .left)
             }
         }()
-        hooks.clicked(point, button, clicks)
         // Hover settle, a short button hold and multi-click spacing well inside the double-click interval. Zero-gap
         // down/up pairs were occasionally dropped or not seen as a double-click; the holds come from ExecutionPacing.
         if pacing.clickHover > 0 { Thread.sleep(forTimeInterval: pacing.clickHover) }
+        try beforeDown()
+        hooks.clicked(point, button, clicks)
         for n in 1...clicks {
             try checkAbort()
             try post(mouseType: down, at: point, button: cgButton, clickState: n, flags: flags)
@@ -589,6 +645,7 @@ final class ActionExecutor: @unchecked Sendable {
             try checkAbort()
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if let bundleId, front?.bundleIdentifier?.lowercased() == bundleId {
+                state.withLock { $0.expectedBundleId = bundleId }
                 log.notice("focus_app \"\(name, privacy: .public)\": frontmost")
                 Flight.rec("action", "focus_app.frontmost", ["name": .string(name),
                                                              "elapsed_ms": .of(Int(Date().timeIntervalSince(focusStarted) * 1000))])
@@ -666,4 +723,21 @@ final class ActionExecutor: @unchecked Sendable {
     static func cgFlags(_ modifiers: KeyModifiers) -> CGEventFlags {
         CGEventFlags(rawValue: modifiers.rawValue)
     }
+}
+
+/// Reads the window stack on a background thread the moment a pointer action starts. `ready` never blocks.
+final class WindowStackPrefetch: @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "com.opendive.executor.windowstack", qos: .userInteractive)
+    private let result = OSAllocatedUnfairLock<WindowStackSnapshot?>(initialState: nil)
+
+    static func start() -> WindowStackPrefetch {
+        let prefetch = WindowStackPrefetch()
+        queue.async {
+            let stack = WindowInventory.stack() // outside the lock: `ready` must never wait on the window server
+            prefetch.result.withLock { $0 = stack }
+        }
+        return prefetch
+    }
+
+    var ready: WindowStackSnapshot? { result.withLock { $0 } }
 }

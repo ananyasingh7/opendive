@@ -8,11 +8,12 @@ import struct
 import sys
 from array import array
 from collections import deque
+from contextlib import aclosing
 from difflib import SequenceMatcher
 from time import monotonic
 
 from .protocol import TTS, State, pack
-from .worker import ERRORS
+from .worker import ERRORS, clauses
 
 LOG = logging.getLogger(__name__)
 MATCH_WINDOW = 3.0
@@ -86,16 +87,23 @@ class Worker:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        if self.kind == "tts":
+            # Keep the first mic packet off the NumPy cold-import path even
+            # with local recording disabled.
+            await asyncio.to_thread(__import__, "numpy")
         self.ready = await self.read() == b"ready"
 
     async def stream(self, data):
         """Drain all TTS frames even when playback is cancelled mid-sentence."""
         queue = asyncio.Queue()
 
+        discard = False
+
         async def receive():
             try:
                 while chunk := await self.read():
-                    queue.put_nowait(chunk)
+                    if not discard:
+                        queue.put_nowait(chunk)
             except WORKER_FAILURES as exc:
                 queue.put_nowait(exc)
             finally:
@@ -106,10 +114,26 @@ class Worker:
                 await asyncio.shield(self.pending)
             self.proc.stdin.write(struct.pack("!I", len(data)) + data)
             self.pending = asyncio.create_task(receive())
-            while (chunk := await queue.get()) is not None:
-                if isinstance(chunk, Exception):
-                    raise chunk
-                yield chunk
+            try:
+                while (chunk := await queue.get()) is not None:
+                    if isinstance(chunk, Exception):
+                        raise chunk
+                    yield chunk
+            finally:
+                # Keep draining the framed pipe, without retaining cancelled PCM.
+                discard = True
+                while not queue.empty():
+                    queue.get_nowait()
+
+    async def synthesize(self, preset, text):
+        # One request per clause. Cancellation never queues the remaining
+        # clauses behind the MLX kernel currently in flight.
+        for part in clauses(text):
+            async with aclosing(
+                self.stream(json.dumps([preset, part]).encode())
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
 
     async def infer(self, data):
         if self.kind == "tts":
@@ -182,8 +206,12 @@ class Endpoint:
 
 
 def merge_command(prefix, text):
-    if not prefix or re.match(
-        r"^(?:no|stop|cancel|instead|actually|never mind)\b", text, re.IGNORECASE
+    if (
+        not prefix
+        or words(prefix) == words(text)
+        or re.match(
+            r"^(?:no|stop|cancel|instead|actually|never mind)\b", text, re.IGNORECASE
+        )
     ):
         return text
     return prefix.rstrip(" .,!?") + " " + text
@@ -195,6 +223,7 @@ class Voice:
         self.recorder = session.recorder
         self.models = {k: factory(k) for k in ("vad", "stt", "tts")}
         self.loading = None
+        self.tts_deferred = False
         self.download = False
         self.loaded = {kind: asyncio.Event() for kind in self.models}
         self.errors = {}
@@ -205,6 +234,10 @@ class Voice:
         self.listener = self.speaker = self.recognition = None
         self.recognizing_audio = b""
         self.generation = 0
+        self.capture_epoch = 0
+        self.last_published = None
+        self.tts_epoch = 0
+        self.reference = deque(maxlen=600)  # At most 60 s of queued playback.
         self.preview = None
         self.phrases = asyncio.Queue()
         self.tail = ""
@@ -226,6 +259,8 @@ class Voice:
             if self.loading
             else "Download required or model unavailable"
         )
+        if self.tts_deferred and not self.loading:
+            detail = "Voice playback muted"
         if self.errors:
             detail = " ".join(self.errors.values())
         await self.session.send(
@@ -236,7 +271,12 @@ class Voice:
             detail=detail,
         )
 
+    def resume_tts(self):
+        if self.session.cfg.tts_enabled and self.tts_deferred and not self.loading:
+            self.warm()
+
     async def session_started(self):
+        self.resume_tts()
         # Errors from offline warm-up may predate the transcript drawer.
         self.spoken.clear()
         self.suppressed = 0
@@ -245,6 +285,8 @@ class Voice:
             await self.notify(kind)
 
     async def notify(self, kind):
+        if kind == "tts" and not self.session.cfg.tts_enabled:
+            return
         if kind in self.warned or self.session.state == State.IDLE:
             return
         self.warned.add(kind)
@@ -284,6 +326,10 @@ class Voice:
     async def load_one(self, kind, model, download):
         if model.ready:
             return
+        if kind == "tts":
+            self.tts_deferred = not download and not self.session.cfg.tts_enabled
+            if self.tts_deferred:
+                return
         try:
             async with asyncio.timeout(600 if download else 60):
                 await model.start(download, self.session.cfg.voice)
@@ -316,6 +362,7 @@ class Voice:
             self.download = False
             for event in self.loaded.values():
                 event.set()
+        self.resume_tts()
         await self.status()
 
     async def available(self, kind):
@@ -338,13 +385,56 @@ class Voice:
             "audio.stt_transcript", text=text, final=False, latency_ms=0
         )
 
+    def playback_echo(self, pcm, now):
+        """Match 32 ms mic packets to recent output despite acoustic delay."""
+        import numpy as np
+
+        mic = np.frombuffer(pcm, "<i2").astype(np.float32)
+        mic -= mic.mean()
+        norm = float(mic @ mic)
+        if norm < 512 * 12**2:  # DC or digital silence
+            return True
+        # Compare only nearby 100 ms packets, independent of total queue size.
+        while self.reference and self.reference[0][0] < now - 0.65:
+            self.reference.popleft()
+        nearby = []
+        for start, packet in self.reference:
+            if start > now + 0.1:
+                break
+            nearby.append(packet)
+        if not nearby:
+            return False
+        # 24 kHz float output -> 16 kHz. Linear interpolation at 1.5 samples.
+        raw = np.frombuffer(b"".join(nearby), "<f4")
+        # Roll off high frequencies before decimation. This keeps unvoiced
+        # consonants aligned with a filtered 16 kHz microphone signal.
+        raw = np.convolve(raw, np.array([0.25, 0.5, 0.25], dtype=np.float32), "same")
+        samples = raw[: len(raw) // 3 * 3].reshape(-1, 3)
+        ref = np.empty(len(samples) * 2, np.float32)
+        ref[::2] = samples[:, 0]
+        ref[1::2] = (samples[:, 1] + samples[:, 2]) * 0.5
+        if len(ref) < len(mic):
+            return False
+        corr = np.correlate(ref, mic)
+        # Normalize every lag. A later loud vowel otherwise masks the
+        # matching quiet consonant even for a perfect digital loopback.
+        energy = np.empty(len(ref) + 1, dtype=np.float64)
+        energy[0] = 0
+        np.cumsum(ref * ref, dtype=np.float64, out=energy[1:])
+        windows = energy[len(mic) :] - energy[: -len(mic)]
+        return bool(np.any(corr * corr > 0.5**2 * norm * np.maximum(windows, 1e-10)))
+
     def mic(self, pcm, end):
         cfg = self.session.cfg
         if cfg.mic_muted or (cfg.ptt_enabled and not cfg.ptt_active):
             return
-        # Keep the entire onset after playback. Delayed acoustic echo goes
-        # through the transcript matcher instead of dropping a fixed tail.
-        if not cfg.ptt_enabled and monotonic() < self.playback_until:
+        now = monotonic()
+        if (
+            not cfg.ptt_enabled
+            and now < self.playback_until
+            and not self.endpoint.audio
+            and self.playback_echo(pcm, now)
+        ):
             if not self.suppressed:
                 self.recorder.event("echo.suppressed", source="mic", reason="playback")
                 LOG.info("echo.suppressed source=mic reason=playback")
@@ -460,6 +550,7 @@ class Voice:
                     self.speculate(snapshot, self.generation)
                 )
             if trigger or (ptt and starting and pcm):
+                self.capture_epoch += 1
                 onset = (
                     monotonic() - (0.352 if active else 0.192)
                     if trigger
@@ -483,6 +574,10 @@ class Voice:
                 LOG.info("vad.start ptt=%s state=%s", ptt, self.session.state)
                 if trigger:
                     if self.spoken and monotonic() < self.playback_until + MATCH_WINDOW:
+                        # Stop audio at VAD onset. Only a distinct final may
+                        # interrupt desktop work during the echo window.
+                        if self.speaker or monotonic() < self.playback_until:
+                            await self.session.stop_playback("barge_in")
                         # A delayed echo must not cancel a running action before
                         # Whisper can distinguish it from a real follow-up.
                         self.recorder.event("barge.deferred", reason="recent_playback")
@@ -515,6 +610,7 @@ class Voice:
                         prefix=prefix,
                         clip=clip,
                         preview=preview,
+                        segment=self.capture_epoch,
                     )
                 )
                 self.recognition.add_done_callback(self.clear_audio)
@@ -526,9 +622,30 @@ class Voice:
         if task is self.recognition:
             self.recognizing_audio = b""
 
+    def stale_segment(self, epoch, segment):
+        # A reset or new onset invalidates even a decoder that ignored
+        # cancellation. One endpoint may claim publication only once.
+        if epoch == self.capture_epoch and (
+            segment is None or segment != self.last_published
+        ):
+            return False
+        self.recorder.event("input.duplicate", source="whisper")
+        return True
+
     async def transcribe(
-        self, audio, *, ptt=False, onset=None, prefix="", clip=None, preview=None
+        self,
+        audio,
+        *,
+        ptt=False,
+        onset=None,
+        prefix="",
+        clip=None,
+        preview=None,
+        segment=None,
     ):
+        epoch = self.capture_epoch if segment is None else segment
+        if self.stale_segment(epoch, segment):
+            return
         if clip is None:
             clip = self.recorder.clip(
                 audio, "user", ptt=ptt, duration_ms=len(audio) // 32
@@ -568,6 +685,8 @@ class Voice:
                     reason="fragment" if fragment else "resumed",
                 )
                 await asyncio.sleep(hold)
+        if self.stale_segment(epoch, segment):
+            return
         latency = int((monotonic() - start) * 1000)
         self.recorder.event(
             "whisper.final", text=text, latency_ms=latency, path=clip, ptt=ptt
@@ -601,6 +720,10 @@ class Voice:
             await self.interim(message)
             await self.session.entry("safety", message)
             return
+        if segment is not None:
+            self.last_published = segment
+        if self.recognition is asyncio.current_task():
+            self.recognizing_audio = b""
         if prefix and not self.session.progress.dispatched:
             merged = merge_command(prefix, text)
             self.recorder.event(
@@ -622,8 +745,11 @@ class Voice:
         await self.session.entry("user", text)
         await self.session.utterance(text, reported=True, hands_free=not ptt)
 
+    def can_play(self, epoch):
+        return epoch == self.tts_epoch and self.session.cfg.tts_enabled
+
     def say(self, text, flush=False):
-        if not self.models["tts"].ready:
+        if not self.session.cfg.tts_enabled or not self.models["tts"].ready:
             return
         self.tail += text
         while match := re.search(r"[.!?。！？]+(?:\s+|$)|\n|(?<=.{160})\s", self.tail):
@@ -633,19 +759,25 @@ class Voice:
             self.phrases.put_nowait(self.tail.strip())
             self.tail = ""
         if not self.speaker or self.speaker.done():
-            self.speaker = asyncio.create_task(self.play())
+            self.speaker = asyncio.create_task(self.play(self.tts_epoch))
 
     async def chunks(self, model, text):
-        payload = json.dumps([self.session.cfg.voice, text]).encode()
-        if hasattr(model, "stream"):
-            async for data in model.stream(payload):
-                yield data
+        preset = self.session.cfg.voice
+        if hasattr(model, "synthesize"):
+            stream = model.synthesize(preset, text)
         else:
-            yield await model.infer(payload)
+            payload = json.dumps([preset, text]).encode()
+            if not hasattr(model, "stream"):
+                yield await model.infer(payload)
+                return
+            stream = model.stream(payload)
+        async with aclosing(stream):
+            async for data in stream:
+                yield data
 
-    async def play(self):
+    async def play(self, epoch):
         model = self.models["tts"]
-        while True:
+        while self.can_play(epoch):
             text = await self.phrases.get()
             if not text:
                 continue
@@ -656,38 +788,43 @@ class Voice:
             first_ms = None
             skipped = False
             try:
-                async for chunk in self.chunks(model, text):
-                    if not chunk:
-                        continue
-                    audio.extend(chunk)
-                    if (
-                        skipped
-                        or self.endpoint.audio
-                        or (self.recognition and not self.recognition.done())
-                    ):
-                        skipped = True
-                        continue
-                    if first_ms is None:
-                        self.reset()
-                        first_ms = round((monotonic() - start) * 1000, 3)
-                        self.spoken.append((0, words(text)))
-                    self.playback_until = (
-                        max(monotonic(), self.playback_until) + len(chunk) / 96000
-                    )
-                    self.spoken[-1] = (self.playback_until, words(text))
-                    for i in range(0, len(chunk), 9600):
-                        await self.session.binary_out(
-                            pack(
-                                TTS,
-                                int(i + 9600 >= len(chunk)),
-                                self.seq,
-                                chunk[i : i + 9600],
+                async with aclosing(self.chunks(model, text)) as stream:
+                    async for chunk in stream:
+                        if not self.can_play(epoch):
+                            return
+                        if not chunk:
+                            continue
+                        audio.extend(chunk)
+                        if (
+                            skipped
+                            or self.endpoint.audio
+                            or (self.recognition and not self.recognition.done())
+                        ):
+                            skipped = True
+                            continue
+                        if first_ms is None:
+                            first_ms = round((monotonic() - start) * 1000, 3)
+                            self.spoken.append((0, words(text)))
+                        for i in range(0, len(chunk), 9600):
+                            if not self.can_play(epoch):
+                                return
+                            packet = chunk[i : i + 9600]
+                            start_at = max(monotonic(), self.playback_until)
+                            self.reference.append((start_at, packet))
+                            self.playback_until = start_at + len(packet) / 96000
+                            self.spoken[-1] = (self.playback_until, words(text))
+                            await self.session.binary_out(
+                                pack(
+                                    TTS, int(i + 9600 >= len(chunk)), self.seq, packet
+                                ),
+                                epoch,
                             )
-                        )
-                        self.seq = (self.seq + 1) % 65536
-                        await asyncio.sleep(0)
+                            self.seq = (self.seq + 1) % 65536
+                            await asyncio.sleep(0)
             except WORKER_FAILURES as exc:
-                return await self.failure("tts", "synthesis", exc)
+                if self.can_play(epoch):
+                    await self.failure("tts", "synthesis", exc)
+                return
             synthesis_ms = int((monotonic() - start) * 1000)
             if not audio:
                 self.recorder.event("tts.empty", text=text, latency_ms=synthesis_ms)
@@ -721,12 +858,19 @@ class Voice:
             )
 
     def silence(self):
+        self.tts_epoch += 1
+        self.reference.clear()
         self.recorder.event(
             "tts.stop",
             queued_ms=max(0, self.playback_until - monotonic()) * 1000,
             dropped_chunks=self.suppressed,
         )
         self.playback_until = min(self.playback_until, monotonic())
+        # Cancelled playback must not suppress a real command for its former
+        # full duration. Retain only the short delayed-echo matching window.
+        self.spoken = deque(
+            ((min(t, self.playback_until), text) for t, text in self.spoken), maxlen=8
+        )
         if self.speaker:
             self.speaker.cancel()
         self.speaker = None
@@ -740,6 +884,7 @@ class Voice:
             self.reset_vad = True
 
     def reset(self):
+        self.capture_epoch += 1
         self.invalidate_preview()
         self.levels.clear()
         self.reset_vad = True

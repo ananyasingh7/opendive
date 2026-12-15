@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var model = AppModel(settings: settings)
     private let permissions = PermissionCenter()
     private var menuBar: MenuBarController?
-    private var pill: PillPanelController?
+    private var orb: OrbPanelController?
     private var hotkey: GlobalHotkey?
     private var onboardingWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = buildMainMenu()
 
         model.launch()
-        pill = PillPanelController(model: model)
+        orb = OrbPanelController(model: model, settings: settings, openSettings: { [weak self] in self?.showSettings() })
         menuBar = MenuBarController(model: model,
                                     openSettings: { [weak self] in self?.showSettings() },
                                     openOnboarding: { [weak self] in self?.showOnboarding() })
@@ -82,7 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             let view = SettingsView(model: model, settings: settings,
                                     onHotkeyChange: { [weak self] spec in self?.hotkey?.register(spec) },
-                                    onDone: { [weak self] in self?.settingsWindow?.close() })
+                                    onDone: { [weak self] in self?.settingsWindow?.close() },
+                                    onResetOrb: { [weak self] in self?.resetOrbPosition() })
             settingsWindow = makeWindow(title: "OpenDive settings", content: view)
         }
         present(settingsWindow)
@@ -143,13 +144,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(sessionItem)
         let session = NSMenu(title: "Session")
         session.addItem(withTitle: "Start / end session", action: #selector(toggleSession), keyEquivalent: "").target = self
+        session.addItem(withTitle: "Orb controls", action: #selector(openOrbControls), keyEquivalent: "k").target = self
         session.addItem(withTitle: "Toggle transcript", action: #selector(toggleDrawer), keyEquivalent: "t").target = self
+        session.addItem(withTitle: "Stop speaking", action: #selector(stopSpeaking), keyEquivalent: ".").target = self
         sessionItem.submenu = session
         return main
     }
 
     @objc private func toggleSession() { model.toggleSession() }
-    @objc private func toggleDrawer() { model.drawerOpen.toggle() }
+    @objc private func toggleDrawer() {
+        model.drawerOpen.toggle()
+        if model.drawerOpen { model.controlsOpen = true }
+    }
+    @objc private func openOrbControls() { orb?.focusInput() }
+    @objc private func stopSpeaking() { model.interruptSpeech(reason: .userHotkey) }
+    func resetOrbPosition() { orb?.resetPosition() }
 }
 
 /// Runtime Dock icon: the OpenDive mark on a light rounded square (mockup .dock-app.opendive).

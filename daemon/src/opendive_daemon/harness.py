@@ -10,10 +10,12 @@ from datetime import datetime
 
 import httpx
 
+from . import skills
+from .batch import Scanner, unique_object
 from .diagnostics import preview
 from .protocol import Telemetry
 from .recorder import FrameURL
-from .tools import catalog
+from .tools import Batch, catalog
 
 try:
     import orjson
@@ -59,6 +61,13 @@ Messages: verify active thread before typing. Cmd+F search or Cmd+N select recip
 Visible one-shot: mouse_click, NEVER reactive_click. Only use reactive_click alone for repeated or future targets. Copy supplied ROI exactly, else [0,0,1000,1000] for anywhere. stop_on.count=max_actions<=300, timeout_ms<=60000.
 Exclude timing and counts from labels. 'Retry once as soon as it appears' means ax_label="Retry", stop_on={"count":1}.
 Signatures: color_blob rgb, diff_centroid diff_threshold, template_match template_roi, text_match text, ax_appear ax_label. Never automate repeated submits."""
+
+
+# Preserve the cached first-turn planning prompt. Once there is evidence to
+# report, append the final speech policy without changing the static prefix.
+REPLY_POLICY = (
+    "One sentence, ≤15 words unless asked for detail. No recaps or narration."
+)
 
 
 @dataclass(frozen=True)
@@ -304,15 +313,20 @@ class Context:
         self.matches = {}
         self.grounding = {}
         self.centers = {}
+        self.followup = False
+        self.skill = None
 
     async def add(self, instruction, frame, delta="", hint=""):
+        bundle = frame[0].frontmost_app.bundle_id if frame else None
+        self.skill = await asyncio.to_thread(skills.block, bundle) if bundle else None
+        self.followup = not instruction
         if instruction:
             self.goal = instruction
         text = instruction or "Observe the result and continue."
         image = None
         if delta and not instruction:
             text += (
-                " Verify the last desktop action against this fresh frame. Check tool results and recover if necessary."
+                " Verify against this fresh frame. Recover on failure."
                 if frame
                 else " No fresh post-action frame is available. Do not claim success or call task_complete."
             )
@@ -393,6 +407,8 @@ class Context:
             ),
         }
         system = GUIDE_SYSTEM if cfg.mode == "guide" else SYSTEM
+        if self.followup:
+            system += "\n" + REPLY_POLICY
         messages = [{"role": "system", "content": system}]
         if self.summary:
             messages.append(
@@ -412,6 +428,8 @@ class Context:
                 + "</session_state>",
             }
         )
+        if self.skill:
+            latest["content"].append({"type": "text", "text": self.skill})
         return messages
 
 
@@ -523,6 +541,9 @@ class Router:
         }
         start = time.monotonic()
         calls = {}
+        streaming = None
+        scanner = None
+        deferred = []
         usage = {}
         generation = None
 
@@ -657,9 +678,54 @@ class Router:
                             trace.setdefault("tool_start_ms", elapsed())
                         for chunk in d.get("tool_calls") or []:
                             call = calls.setdefault(chunk.get("index", 0), Call())
-                            if call.merge(chunk):
+                            if call is streaming and chunk.get("id", call.id) not in (
+                                None,
+                                "",
+                                call.id,
+                            ):
+                                raise ValueError("Changed streaming batch ID")
+                            complete = call.merge(chunk)
+                            if call.sent and not complete:
+                                continue  # empty trailing delta
+                            if call is streaming and call.name != "batch_actions":
+                                raise ValueError("Changed streaming tool name")
+                            if call.name == "batch_actions" and call.id:
+                                if complete:
+                                    args = json.loads(
+                                        call.arguments, object_pairs_hook=unique_object
+                                    )
+                                    if call is streaming and scanner.count:
+                                        # Includes trailing metadata, which may arrive
+                                        # after the last complete element.
+                                        Batch.model_validate(args)
+                                        scanner.stop = args.get(
+                                            "stop_on_ui_change", True
+                                        )
+                                elif streaming is None:
+                                    streaming, scanner = call, Scanner()
+                                if call is streaming:
+                                    if complete and not scanner.count:
+                                        # No usable early prefix: retain native atomic
+                                        # validation and a single IPC round trip.
+                                        streaming = None
+                                    else:
+                                        for part in scanner.scan(
+                                            call.id, call.arguments
+                                        ):
+                                            trace.setdefault(
+                                                "first_batch_item_ms", elapsed()
+                                            )
+                                            yield "batch_item", part
+                            if complete:
                                 trace.setdefault("tool_ms", elapsed())
+                                if streaming is not None and call is not streaming:
+                                    deferred.append(call)
+                                    continue
+                                streaming = None
                                 yield "tool", call
+                                for other in deferred:
+                                    yield "tool", other
+                                deferred.clear()
             if any(not c.sent for c in calls.values()):
                 raise ValueError("incomplete tool")
             if usage.get("cost") is None and generation:

@@ -109,7 +109,7 @@ async def test_completion_must_wait_for_observation(calls):
     router, requests = scripted(response(*calls), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         batch = await nth(s, "action.execute", 1)
@@ -212,7 +212,7 @@ async def test_successful_activation_with_wrong_frontmost_app_can_recover():
     router, requests = scripted(response(FOCUS, EARLY), response(CLICK), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         await ack(s, await nth(s, "action.execute", 1))
@@ -239,7 +239,7 @@ async def test_swift_stopped_on_ui_change_is_a_terminal_batch_result():
     router, requests = scripted(response(SPOTLIGHT, CLICK), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         batch = await nth(s, "action.execute", 1)
@@ -262,7 +262,7 @@ async def test_stale_frame_cannot_authorize_completion(monkeypatch):
     router, requests = scripted(response(FOCUS, EARLY), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         old = await capture(s, 1)
         await ack(s, await nth(s, "action.execute", 1))
@@ -288,7 +288,7 @@ async def test_broken_trailing_sse_does_not_lose_completed_action():
     router, requests = scripted(bad, response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         await ack(s, await nth(s, "action.execute", 1))
@@ -302,7 +302,13 @@ async def test_broken_trailing_sse_does_not_lose_completed_action():
 
 def test_three_voice_requests_through_one_websocket():
     router, requests = scripted(*[response(FOCUS, EARLY), response(DONE)] * 3)
-    commands = iter([b"Open Calendar", b"Open Calendar again", b"Show Calendar now"])
+    commands = iter(
+        [
+            b"Open Calendar and check the window",
+            b"Open Calendar again",
+            b"Show Calendar now",
+        ]
+    )
 
     async def recognize(pcm):
         assert len(pcm) == 6144
@@ -390,7 +396,7 @@ async def test_follow_calendar_to_another_display_mid_turn(switch_at):
     router, requests = scripted(response(FOCUS), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         batch = await nth(s, "action.execute", 1)

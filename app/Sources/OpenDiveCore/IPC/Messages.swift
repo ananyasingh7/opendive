@@ -38,19 +38,24 @@ public struct SessionStartPayload: Codable, Equatable, Sendable {
     public var speed: SpeedMode
     public var display: DisplayDescriptor
     public var pttEnabled: Bool
+    /// v1.1 (§6.1): spoken (TTS) responses on/off. Daemon default is `true` when omitted.
+    public var ttsEnabled: Bool?
     /// v1.1 (§6.1): extensions this app supports; the daemon only sends what is advertised here.
     public var capabilities: [String]?
 
     enum CodingKeys: String, CodingKey {
         case mode, speed, display, capabilities
         case pttEnabled = "ptt_enabled"
+        case ttsEnabled = "tts_enabled"
     }
 
-    public init(mode: SessionMode, speed: SpeedMode, display: DisplayDescriptor, pttEnabled: Bool, capabilities: [String]? = nil) {
+    public init(mode: SessionMode, speed: SpeedMode, display: DisplayDescriptor, pttEnabled: Bool,
+                ttsEnabled: Bool? = nil, capabilities: [String]? = nil) {
         self.mode = mode
         self.speed = speed
         self.display = display
         self.pttEnabled = pttEnabled
+        self.ttsEnabled = ttsEnabled
         self.capabilities = capabilities
     }
 }
@@ -73,6 +78,8 @@ public struct SessionConfigUpdatePayload: Codable, Equatable, Sendable {
     public var pttEnabled: Bool?
     public var pttActive: Bool?
     public var micMuted: Bool?
+    /// v1.1: spoken (TTS) responses on/off.
+    public var ttsEnabled: Bool?
     public var localTextLog: Bool?
     public var display: DisplayDescriptor?
 
@@ -85,6 +92,7 @@ public struct SessionConfigUpdatePayload: Codable, Equatable, Sendable {
         case pttEnabled = "ptt_enabled"
         case pttActive = "ptt_active"
         case micMuted = "mic_muted"
+        case ttsEnabled = "tts_enabled"
         case localTextLog = "local_text_log"
     }
 
@@ -92,7 +100,7 @@ public struct SessionConfigUpdatePayload: Codable, Equatable, Sendable {
         mode: SessionMode? = nil, speed: SpeedMode? = nil, model: String? = nil,
         openrouterApiKey: String? = nil, zdrOnly: Bool? = nil, sortLatency: Bool? = nil,
         spendCapUsd: Double? = nil, voice: String? = nil, pttEnabled: Bool? = nil,
-        pttActive: Bool? = nil, micMuted: Bool? = nil, localTextLog: Bool? = nil,
+        pttActive: Bool? = nil, micMuted: Bool? = nil, ttsEnabled: Bool? = nil, localTextLog: Bool? = nil,
         display: DisplayDescriptor? = nil
     ) {
         self.mode = mode
@@ -106,9 +114,23 @@ public struct SessionConfigUpdatePayload: Codable, Equatable, Sendable {
         self.pttEnabled = pttEnabled
         self.pttActive = pttActive
         self.micMuted = micMuted
+        self.ttsEnabled = ttsEnabled
         self.localTextLog = localTextLog
         self.display = display
     }
+}
+
+/// v1.1 `audio.interrupt` (§6.1): the user silenced speech locally; the daemon cancels synthesis and drops queued audio.
+public enum AudioInterruptReason: String, Codable, Sendable, CaseIterable {
+    case userClick = "user_click"
+    case userHotkey = "user_hotkey"
+    case ttsMuted = "tts_muted"
+    case userBargeIn = "user_barge_in"
+}
+
+public struct AudioInterruptPayload: Codable, Equatable, Sendable {
+    public var reason: AudioInterruptReason
+    public init(reason: AudioInterruptReason) { self.reason = reason }
 }
 
 public struct UserTextInputPayload: Codable, Equatable, Sendable {

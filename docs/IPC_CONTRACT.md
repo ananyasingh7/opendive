@@ -2,6 +2,7 @@
 
 > **Owner:** Orchestrator (`handoffs/orchestrator.md`)
 > **Consumers:** `daemon/` (Codex) and `app/` (Claude Code)
+> **Machine-Readable Schema:** [`docs/ipc-schema.v1.json`](ipc-schema.v1.json) (drift-tested by `daemon/tests/test_ipc_schema.py`)
 > **Rule:** Neither `daemon/` nor `app/` may break or unilaterally change this contract. If a change is needed, document the proposal in your `handoffs/*.md` file for the Orchestrator to reconcile across both sides.
 
 ---
@@ -104,6 +105,7 @@ AWAITING_CONFIRMATION
   "speed": "normal",
   "display": { "id": 1, "name": "Studio Display", "width": 2560, "height": 1440, "scale": 2.0 },
   "ptt_enabled": false,
+  "tts_enabled": true,
   "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
 }
 ```
@@ -129,6 +131,7 @@ Any subset of mutable settings:
   "ptt_enabled": false,
   "ptt_active": false,
   "mic_muted": false,
+  "tts_enabled": true,
   "local_text_log": false,
   "display": { "id": 1, "name": "Studio Display", "width": 2560, "height": 1440, "scale": 2.0 }
 }
@@ -138,6 +141,13 @@ Any subset of mutable settings:
 ```json
 { "text": "Open Safari and check docs" }
 ```
+
+#### `audio.interrupt`
+Sent immediately by App when the user clicks the orb to silence speech, presses the interrupt hotkey, toggles TTS off, or triggers local barge-in:
+```json
+{ "reason": "user_click | user_hotkey | tts_muted | user_barge_in" }
+```
+Daemon cancels any in-flight TTS synthesis/streaming immediately and drops queued audio chunks.
 
 #### `user.override`
 Sent immediately (<5 ms) when Swift `CGEventTap` detects physical takeover or double-Esc:
@@ -239,9 +249,9 @@ Throttled to ~20–30 Hz for floating pill waveform:
 ```
 
 #### `audio.stop_playback`
-Immediate barge-in TTS flush (<25 ms):
+Immediate barge-in / interrupt TTS flush (<25 ms):
 ```json
-{ "reason": "barge_in | session_stop" }
+{ "reason": "barge_in | session_stop | tts_muted | user_interrupt" }
 ```
 
 #### `audio.stt_transcript`

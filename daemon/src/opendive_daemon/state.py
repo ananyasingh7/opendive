@@ -1,6 +1,7 @@
 """Per-connection controller. The socket reader never waits for a model or desktop action."""
 
 import asyncio
+import json
 import logging
 import re
 from collections import deque
@@ -11,13 +12,16 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
+from . import instant
+from .batch import Dispatch
 from .diagnostics import preview
-from .harness import PROFILES, Context, Router, calendar_grid
+from .harness import PROFILES, Call, Context, Router, calendar_grid
 from .progress import MAX_ACTIONS, Progress, action_cost
 from .protocol import (
     CAPABILITIES,
     MIC,
     SCREEN,
+    Envelope,
     ReactiveClick,
     State,
     Telemetry,
@@ -34,6 +38,7 @@ from .tools import (
     Keys,
     annotation,
     public_speech,
+    spoken_reply,
     viewport,
 )
 from .voice import Voice
@@ -125,10 +130,14 @@ class Session:
         self.push = None
         self.fresh = asyncio.Event()
         self.awaiting_frame = False
+        self.last_scroll = None
+        self.seen_inputs = deque(maxlen=64)
+        self.input_epoch = 0
         self.seen_frames = deque(maxlen=64)
         self.observed = None
         self.session_id = uid()
         self.unknown_cost = False
+        self.usage_received = False
         self.closed = False
         self.action_count = 0
         self.action_issue = False
@@ -161,10 +170,20 @@ class Session:
                     self.recorder.submit("ipc.out", raw)
                 await self.ws.send_text(raw)
 
-    async def binary_out(self, raw):
+    async def binary_out(self, raw, epoch):
         async with self.lock:
-            if not self.closed:
+            if not self.closed and self.voice.can_play(epoch):
                 await self.ws.send_bytes(raw)
+
+    async def stop_playback(self, reason):
+        self.voice.silence()
+        await self.send("audio.stop_playback", reason=reason)
+
+    async def reply(self, text):
+        epoch = self.voice.tts_epoch
+        await self.entry("assistant", text)
+        if self.voice.can_play(epoch):
+            self.voice.say(spoken_reply(text, self.context.goal), True)
 
     async def change(self, state, reason):
         if self.state == state:
@@ -195,6 +214,9 @@ class Session:
         await self.send("overlay.command", op="clear", ids=ids or [])
 
     async def interrupt(self, destination, reason):
+        if reason != "new_input":
+            self.input_epoch += 1
+        self.voice.silence()
         task, self.task = self.task, None
         if task and not task.done():
             self.recorder.event(
@@ -221,7 +243,6 @@ class Session:
                 if reason in ("barge_in", "new_input")
                 else "daemon_cancel",
             )
-        self.voice.silence()
         batch = self.batch
         self.clear_turn()
         stop = destination == State.IDLE
@@ -340,10 +361,16 @@ class Session:
             if self.state != State.IDLE:
                 self.voice.reset()
                 await self.interrupt(State.IDLE, "restart")
+            self.last_scroll = None
+            self.seen_inputs.clear()
             self.capabilities = frozenset(CAPABILITIES).intersection(p.capabilities)
             self.router.capabilities = self.capabilities
             self.cfg = self.cfg.model_copy(
-                update={k: v for k, v in p if k != "capabilities"}
+                update={
+                    k: v
+                    for k, v in p
+                    if k != "capabilities" and k in p.model_fields_set
+                }
             )
             self.router.totals = Telemetry()
             if self.cfg.openrouter_api_key:
@@ -360,7 +387,13 @@ class Session:
             self.cfg = old.model_copy(
                 update={k: getattr(p, k) for k in p.model_fields_set}
             )
+            if old.tts_enabled and not self.cfg.tts_enabled:
+                await self.stop_playback("tts_muted")
+            elif self.cfg.tts_enabled and not old.tts_enabled:
+                self.voice.resume_tts()
             display_changed = self.cfg.display != old.display
+            if display_changed or old.mode != self.cfg.mode:
+                self.last_scroll = None
             follow = (
                 display_changed
                 and self.cfg.display is not None
@@ -401,6 +434,11 @@ class Session:
                 if old.ptt_active and not self.cfg.ptt_active:
                     self.voice.enqueue((b"", True, True))
             return
+        if event == "audio.interrupt":
+            reason = {"tts_muted": "tts_muted", "user_barge_in": "barge_in"}.get(
+                p.reason, "user_interrupt"
+            )
+            return await self.stop_playback(reason)
         if event in ("reactive.event", "reactive.ended"):
             run = self.reflex
             matched = bool(
@@ -461,6 +499,12 @@ class Session:
                 # v1 clients may still send a response from an old HUD.
                 return
             case "user.text_input":
+                if raw:
+                    key = Envelope.model_validate_json(raw).id
+                    if key in self.seen_inputs:
+                        self.recorder.event("input.duplicate", source="ipc")
+                        return
+                    self.seen_inputs.append(key)
                 self.voice.reset()
                 await self.utterance(p.text)
 
@@ -519,14 +563,19 @@ class Session:
     async def utterance(self, text, *, reported=False, hands_free=False):
         if self.state == State.IDLE or not text.strip():
             return
+        self.input_epoch += 1
+        epoch = self.input_epoch
         command = " ".join(text.casefold().strip(" .!,").replace(",", " ").split())
         if self.task and not self.task.done():
             await self.interrupt(State.LISTENING, "new_input")
         else:
-            self.voice.silence()
-            await self.send("audio.stop_playback", reason="barge_in")
+            await self.stop_playback("barge_in")
+        if epoch != self.input_epoch:
+            return
         if not reported:
             await self.entry("user", text)
+        if epoch != self.input_epoch or self.state == State.IDLE:
+            return
         if self.capped():
             return await self.pause_cap()
         if match := re.fullmatch(
@@ -535,7 +584,12 @@ class Session:
             self.cfg.speed = match[1]
             await self.entry("assistant", f"Using {match[1]} mode.")
             return
-        if not self.cfg.openrouter_api_key:
+        local = (
+            instant.parse(text, self.last_scroll)
+            if self.cfg.mode == "act" and self.state != State.GUIDING
+            else None
+        )
+        if not local and not self.cfg.openrouter_api_key:
             await self.entry("safety", "Set an OpenRouter API key to continue.")
             return
         self.turn_id = uid()
@@ -543,10 +597,14 @@ class Session:
         await self.change(State.THINKING, "user_input")
         await self.entry("tool", "Working…", tool_summary="Working…")
         # A voice command can race an override while the state event is sent.
-        if self.state == State.THINKING and self.task is None:
+        if (
+            epoch == self.input_epoch
+            and self.state == State.THINKING
+            and self.task is None
+        ):
             self.voice_command = (monotonic(), text) if hands_free else None
             self.progress = Progress()
-            self.task = asyncio.create_task(self.run(text))
+            self.task = asyncio.create_task(self.run(text, local))
 
     def capped(self):
         cap = self.cfg.spend_cap_usd
@@ -563,7 +621,7 @@ class Session:
             else "Spend cap reached. Raise the limit to continue.",
         )
 
-    async def execute(self, steps, stop):
+    async def execute(self, steps, stop, *, capture=True):
         if blocked := desktop_block(self.cfg.mode, self.state):
             return blocked
         if self.action_count + len(steps) > PROFILES[self.cfg.speed].limit:
@@ -578,6 +636,12 @@ class Session:
             )
             return f"Batch exceeds the turn limit. Only {remaining} actions remain, including repeats."
         meta = self.frame[0] if self.frame else None
+        app = meta.frontmost_app.name if meta else ""
+        if error := self.progress.navigation(steps, app):
+            self.recorder.event("action.blocked", reason="duplicate_url")
+            self.action_issue = True
+            await self.entry("tool", error, tool_summary="Duplicate navigation skipped")
+            return error
         actions = []
         for tool, args in steps:
             if tool == "key_press" and (error := args.window_error(self.context.goal)):
@@ -625,7 +689,7 @@ class Session:
         future = asyncio.get_running_loop().create_future()
         self.push = (
             Observation(key, PROFILES[self.cfg.speed])
-            if "post_action_push" in self.capabilities
+            if capture and "post_action_push" in self.capabilities
             else None
         )
         self.batch = (key, {a["action_id"] for a in actions}, set(), future)
@@ -667,7 +731,7 @@ class Session:
             raise Halt("action_timeout") from None
         finally:
             self.batch = None
-        self.progress.acknowledge(steps, result)
+        self.progress.acknowledge(steps, result, app)
         if result.status != "ok" or result.error:
             name = next(
                 a["tool"] for a in actions if a["action_id"] == result.action_id.lower()
@@ -913,11 +977,9 @@ class Session:
             if name == "task_complete" and not args.keep_annotations:
                 await self.clear()
             if getattr(args, "priority", None) == "urgent":
-                self.voice.silence()
-                await self.send("audio.stop_playback", reason="barge_in")
+                await self.stop_playback("barge_in")
             LOG.info("speech.public turn=%s text=%r", self.turn_id, self.safe(text))
-            await self.entry("assistant", text)
-            self.voice.say(text, True)
+            await self.reply(text)
         return "ok"
 
     async def request_frame(self, reason, **extra):
@@ -1068,6 +1130,7 @@ class Session:
     async def events(self, messages):
         """Keep reading SSE while waiting for action results, with bounded backpressure."""
         pending = asyncio.Queue(maxsize=128)
+        self.usage_received = False
 
         async def read():
             options = (
@@ -1080,6 +1143,7 @@ class Session:
             ) as stream:
                 async for kind, value in stream:
                     if kind == "usage":
+                        self.usage_received = True
                         await self.entry("assistant", "", telemetry=value)
                     elif kind == "unknown_cost":
                         self.unknown_cost = True
@@ -1099,7 +1163,7 @@ class Session:
                             )
                         await pending.put((kind, value))
                         # A completed tool can run before the next network read.
-                        if kind == "tool":
+                        if kind in ("tool", "batch_item"):
                             await asyncio.sleep(0)
 
         async def produce():
@@ -1118,7 +1182,28 @@ class Session:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
-    async def run(self, text):
+    async def run_instant(self, text, command):
+        self.context.goal = text
+        self.recorder.event(
+            "instant.hit", tool=command.tool, args=command.args.wire_args()
+        )
+        result = await self.execute([(command.tool, command.args)], True, capture=False)
+        if not self.action_count:
+            return "instant_blocked"
+        outcome = json.loads(result)
+        if (
+            outcome["status"] != "ok"
+            or outcome.get("error")
+            or not outcome["completed_count"]
+        ):
+            await self.reply("That command failed.")
+            return "instant_failed"
+        if command.tool == "scroll":
+            self.last_scroll = (monotonic(), command)
+        await self.reply(command.ack)
+        return "instant_complete"
+
+    async def run(self, text, local=None):
         started = monotonic()
         turn_id = self.turn_id
         progress = self.progress
@@ -1137,7 +1222,11 @@ class Session:
             self.cfg.speed,
         )
         try:
-            reason = await self.run_turn(text)
+            reason = (
+                await self.run_instant(text, local)
+                if local
+                else await self.run_turn(text)
+            )
         except asyncio.CancelledError as exc:
             reason = f"cancelled {exc.args[0] if exc.args else 'interrupted'}"
             raise
@@ -1212,8 +1301,7 @@ class Session:
             if self.progress.dispatched >= MAX_ACTIONS:
                 self.recorder.event("action.limit", dispatched=self.progress.dispatched)
                 summary = self.progress.summary(frame)
-                await self.entry("assistant", summary)
-                self.voice.say(summary, True)
+                await self.reply(summary)
                 return "action_limit"
             self.observed = frame[0] if frame else None
             missing = reason == "post_action" and frame is None
@@ -1233,6 +1321,14 @@ class Session:
                 )
             if delta:
                 hint += " " + self.progress.delta(previous, frame)
+            if frame and frame[0].roi and previous:
+                # A crop usually omits both title and AX. Keep the parent window
+                # identity as data, never reuse full-frame element coordinates.
+                hint += f" Crop of {previous[0].frontmost_app.window_title[:100]!r}."
+            if self.progress.submitted:
+                hint += " URL already submitted. For a show request finish once visible. Don't renavigate."
+            if self.inspections >= 3:
+                hint += " Zoom exhausted. Use visible evidence or report the blocker."
             remaining = MAX_ACTIONS - self.progress.dispatched
             if remaining <= 5:
                 hint += f" Only {remaining} desktop actions remain. Verify progress and avoid retries."
@@ -1293,16 +1389,46 @@ class Session:
             reason = "observe"
             delta = ""
 
+    async def batch_item(self, part, display, missing):
+        if self.capped():
+            raise Halt("spend_cap")
+        if display != self.cfg.display or missing or self.crop or self.action_issue:
+            return "Batch stopped. Replan from fresh evidence."
+        # Use the normal batch validator and dispatch path for each item,
+        # including crop mapping, budget, live mode and shortcut checks.
+        raw = json.dumps({"actions": [part.action], "stop_on_ui_change": part.stop})
+        return await self.tool("batch_actions", raw)
+
     async def model_response(self, messages, missing):
         """Dispatch actions as they stream. Completion needs the entire response."""
         display = self.cfg.display
         history = self.context.turns[-1].history
         calls = []
         results = []
+        streamed = None
         try:
             async with aclosing(self.events(messages)) as events:
                 async for kind, value in events:
-                    if kind == "tool":
+                    if kind == "batch_item":
+                        if any(c.id == value.id for c in calls):
+                            continue
+                        if streamed is None:
+                            streamed = Dispatch(value.id)
+                        if streamed.id != value.id:
+                            raise ValueError("Interleaved batches")
+                        streamed.actions.append(value.action)
+                        self.recorder.event(
+                            "batch.item",
+                            call_id=value.id,
+                            index=len(streamed.actions) - 1,
+                            action=value.action,
+                        )
+                        result = await self.batch_item(value, display, missing)
+                        streamed.record(result)
+                        if streamed.error:
+                            # Closing the producer drops even already queued suffixes.
+                            break
+                    elif kind == "tool":
                         if any(c.id == value.id for c in calls):
                             LOG.warning(
                                 "tool.duplicate turn=%s id=%r",
@@ -1312,8 +1438,15 @@ class Session:
                             continue
                         if self.capped():
                             raise Halt("spend_cap")
+                        if streamed and (
+                            value.name != "batch_actions" or value.id != streamed.id
+                        ):
+                            raise ValueError("Wrong streaming batch")
                         calls.append(value)
-                        if display != self.cfg.display:
+                        if streamed is not None:
+                            result = streamed.summary()
+                            streamed = None
+                        elif display != self.cfg.display:
                             result = "Display changed. Replan on the new screen."
                         elif self.crop:
                             result = "Deferred until crop inspection."
@@ -1344,16 +1477,43 @@ class Session:
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             # A malformed trailing delta or dropped SSE connection must not
             # erase a completed action or cause it to be blindly replayed.
-            if not self.action_count or len(results) != len(calls):
+            if not streamed and (not self.action_count or len(results) != len(calls)):
                 raise
             LOG.warning(
                 "stream.interrupted_after_action turn=%s type=%s",
                 self.turn_id,
                 type(exc).__name__,
             )
-            if self.cfg.spend_cap_usd is not None:
+            if self.cfg.spend_cap_usd is not None and not self.usage_received:
                 self.unknown_cost = True
 
+        if streamed is not None:
+            # A truncated/refused call still needs a valid assistant/tool pair.
+            # Include only the attempted prefix and never replay the tail.
+            streamed.error = (
+                streamed.error or "Batch stream interrupted. Verify completed actions."
+            )
+            if self.cfg.spend_cap_usd is not None and not self.usage_received:
+                self.unknown_cost = True
+            self.action_issue = True
+            self.recorder.event(
+                "batch.stopped", call_id=streamed.id, error=streamed.error
+            )
+            calls.append(
+                Call(
+                    streamed.id,
+                    "batch_actions",
+                    json.dumps({"actions": streamed.actions}),
+                    True,
+                )
+            )
+            results.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": streamed.id,
+                    "content": streamed.summary(),
+                }
+            )
         desktop = any(c.name in DESKTOP for c in calls)
         finished = None
         if (

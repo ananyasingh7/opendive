@@ -50,6 +50,19 @@ final class AudioEngine: @unchecked Sendable {
     private var echoGateLogged = false
     /// When the echo gate last closed (flight recorder: how long the mic was held for TTS).
     private var echoGateClosedAt: Date?
+    /// Voice barge-in over the echo gate (no AEC): adaptive bleed threshold + sustain.
+    private var bargeIn = BargeInDetector()
+    private var bargeInEnabled = true
+    /// Last ~0.5 s of real mic audio while gated: forwarded on barge-in so the utterance start is not lost.
+    private var preRoll = PreRollRing(capacity: Int(PCMCodec.micSampleRate * 0.5))
+    /// Spoken responses on/off: when off, TTS frames are dropped here too (defence against in-flight / legacy daemons).
+    private var ttsEnabled = true
+    /// Drops TTS chunks of a reply the user interrupted that were already in flight.
+    private var interruptLatch = TTSInterruptLatch()
+    /// Envelope of scheduled TTS chunks (start, end, rms) for the orb's voice animation. Fixed ring, no allocation.
+    private var ttsEnvelope = [(start: TimeInterval, end: TimeInterval, rms: Float)](repeating: (0, 0, 0), count: 64)
+    private var ttsEnvelopeIndex = 0
+    private var ttsEnvelopeEnd: TimeInterval = 0
 
     /// Called on the audio thread with each 1024-byte (512-sample) chunk, plus flags (end-of-utterance on PTT release).
     var onMicChunk: ((Data, BinaryFrameFlags) -> Void)?
@@ -59,6 +72,8 @@ final class AudioEngine: @unchecked Sendable {
     var onLocalLevel: ((Float) -> Void)?
     /// Engine lifecycle changes (lifecycle queue — hop to main for UI).
     var onStatus: ((AudioStatus) -> Void)?
+    /// The user talked over OpenDive's speech (audio thread, after playback was already flushed locally).
+    var onBargeIn: (() -> Void)?
 
     /// VoiceProcessingIO sometimes starts "successfully" but delivers only zeros.
     private static let vpSilenceWatchdog: TimeInterval = 2.5
@@ -187,6 +202,8 @@ final class AudioEngine: @unchecked Sendable {
             echoGate.flushed(at: Date())
             echoGate.aecActive = aec
             echoGate.outputLatency = outputLatency
+            bargeIn.reset() // new route → new bleed level
+            preRoll.clear()
             chunker.reset()
             return muted
         }
@@ -351,12 +368,24 @@ final class AudioEngine: @unchecked Sendable {
         // One copy, wire bytes → the player's buffer (no intermediate [Float]); the buffer itself must be fresh because
         // the player owns it until .dataPlayedBack.
         let sampleCount = body.count / 4
-        guard sampleCount > 0, let player = lock.withLock({ running ? self.player : nil }),
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard sampleCount > 0, let player = lock.withLock({ () -> AVAudioPlayerNode? in
+                  // Muted voice, or the tail of a reply the user just cut off: never (re)start speaking.
+                  guard running, ttsEnabled, interruptLatch.admit(now: uptime) else { return nil }
+                  return self.player
+              }),
               let buffer = AVAudioPCMBuffer(pcmFormat: ttsFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
               let channel = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(PCMCodec.copyFloat32LE(body, into: channel, capacity: sampleCount))
         let duration = Double(buffer.frameLength) / ttsFormat.sampleRate
-        let epoch = lock.withLock { echoGate.scheduled(duration: duration, at: Date()) }
+        let chunkRMS = PCMCodec.rms(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        let epoch = lock.withLock { () -> Int in
+            let start = max(uptime, ttsEnvelopeEnd)
+            ttsEnvelopeEnd = start + duration
+            ttsEnvelope[ttsEnvelopeIndex] = (start, ttsEnvelopeEnd, chunkRMS)
+            ttsEnvelopeIndex = (ttsEnvelopeIndex + 1) % ttsEnvelope.count
+            return echoGate.scheduled(duration: duration, at: Date())
+        }
         // .dataPlayedBack fires when the samples were actually rendered (or discarded by stop()), so the echo gate
         // tracks audible output rather than IPC arrival.
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -369,27 +398,79 @@ final class AudioEngine: @unchecked Sendable {
     /// OpenDive's own TTS is currently audible (drives the "Speaking…" status).
     var isPlayingTTS: Bool { lock.withLock { echoGate.isPlaying(at: Date()) } }
 
-    /// Barge-in flush: `stop()` discards every scheduled buffer immediately (well under 25 ms).
-    func stopPlayback() {
+    /// Approximate loudness (linear RMS) of the TTS audible right now, for the orb's voice-driven waves.
+    var ttsLevel: Float {
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            guard echoGate.isPlaying(at: Date()) else { return 0 }
+            for entry in ttsEnvelope where entry.start <= now && now < entry.end { return entry.rms }
+            return 0
+        }
+    }
+
+    /// Daemon-initiated flush (`audio.stop_playback`): `stop()` discards every scheduled buffer immediately (well under 25 ms).
+    func stopPlayback(reason: String? = nil) {
         guard let player = lock.withLock({ self.player }) else { return }
         player.stop()
-        lock.withLock { echoGate.flushed(at: Date()) }
-        Flight.rec("audio", "tts.flushed", [:])
+        lock.withLock {
+            echoGate.flushed(at: Date())
+            ttsEnvelopeEnd = 0
+        }
+        Flight.rec("audio", "tts.flushed", reason.map { ["reason": .string($0)] } ?? [:])
         if isRunning { player.play() }
+    }
+
+    /// User-initiated interrupt (orb click, Esc, TTS toggled off, voice barge-in): flush locally, open the mic without
+    /// the echo tail, and drop chunks of this reply that are still in flight. Returns the local flush time in ms.
+    @discardableResult
+    func interruptPlayback(reason: AudioInterruptReason) -> Double {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let player = lock.withLock { () -> AVAudioPlayerNode? in
+            interruptLatch.interrupt(now: ProcessInfo.processInfo.systemUptime)
+            return self.player
+        }
+        player?.stop()
+        lock.withLock {
+            echoGate.interrupted()
+            ttsEnvelopeEnd = 0
+        }
+        if isRunning { player?.play() }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        Flight.rec("audio", "tts.interrupted", ["reason": .string(reason.rawValue), "flush_ms": .of((elapsedMs * 1000).rounded() / 1000)])
+        return elapsedMs
+    }
+
+    /// Spoken responses on/off. Turning it off silences any current speech at once.
+    func setTTSEnabled(_ enabled: Bool) {
+        lock.withLock { ttsEnabled = enabled }
+        if !enabled { interruptPlayback(reason: .ttsMuted) }
+    }
+
+    /// Voice barge-in while the echo gate holds the mic (no AEC). Click / Esc interrupts work regardless.
+    func setVoiceBargeIn(enabled: Bool) {
+        lock.withLock { bargeInEnabled = enabled }
     }
 
     // MARK: Capture
 
     private func process(_ buffer: AVAudioPCMBuffer, resampler: MicResampler, generation token: Int) {
         // Samples live in the resampler's reused storage; only the outgoing 1024-byte chunks are allocated.
-        let converted = resampler.withConverted(buffer) { samples -> (Float, (Bool, [Data], Bool, Bool, Bool?))? in
+        let converted = resampler.withConverted(buffer) { samples -> (Float, GateOutcome)? in
             guard !samples.isEmpty else { return nil }
             let rms = PCMCodec.rms(samples)
             return (rms, gateAndChunk(samples, rms: rms, generation: token))
         }
         guard let (rms, outcome) = converted ?? nil else { return }
-        let (current, chunks, firstChunk, echoGated, echoEdge) = outcome
-        guard current else { return }
+        let chunks = outcome.chunks, firstChunk = outcome.firstChunk, echoGated = outcome.echoGated, echoEdge = outcome.echoEdge
+        guard outcome.current else { return }
+        if outcome.bargedIn {
+            // Flush first (the user should hear silence immediately), then tell the coordinator → audio.interrupt.
+            let flushMs = interruptPlayback(reason: .userBargeIn)
+            log.notice("voice barge-in: user speech over TTS (rms=\(rms, privacy: .public), flush \(flushMs, privacy: .public) ms)")
+            Flight.rec("audio", "barge_in", ["rms": .of(rms), "threshold": .of(outcome.bargeThreshold), "bleed": .of(outcome.bleed),
+                                             "pre_roll_ms": .of(outcome.preRollMs)])
+            onBargeIn?()
+        }
         if let echoEdge {
             log.notice("mic echo gate \(echoEdge ? "closed (TTS audible, no AEC)" : "released", privacy: .public)")
             let now = Date()
@@ -410,26 +491,66 @@ final class AudioEngine: @unchecked Sendable {
         for chunk in chunks { onMicChunk?(chunk, []) }
     }
 
-    /// Audio thread, under `lock`: mute / PTT / echo gating and 512-sample chunking.
-    private func gateAndChunk(_ samples: UnsafeBufferPointer<Float>, rms: Float, generation token: Int) -> (Bool, [Data], Bool, Bool, Bool?) {
+    private struct GateOutcome {
+        var current = false
+        var chunks: [Data] = []
+        var firstChunk = false
+        var echoGated = false
+        var echoEdge: Bool?
+        var bargedIn = false
+        var bargeThreshold: Float = 0
+        var bleed: Float = 0
+        var preRollMs = 0
+    }
+
+    /// Audio thread, under `lock`: mute / PTT / echo gating, voice barge-in and 512-sample chunking.
+    private func gateAndChunk(_ samples: UnsafeBufferPointer<Float>, rms: Float, generation token: Int) -> GateOutcome {
         lock.withLock {
-            guard token == generation else { return (false, [], false, false, nil) }
+            var out = GateOutcome()
+            guard token == generation else { return out }
+            out.current = true
             buffersSeen += 1
             if !PCMCodec.isDigitalSilence(rms: rms) { audibleSeen = true }
             let gated = muted || (pttEnabled && !pttActive)
             guard !gated else {
                 chunker.reset()
-                return (true, [], false, false, nil)
+                preRoll.clear()
+                return out
             }
             // Holding push-to-talk is an explicit "I am talking": never echo-gate it.
-            let echo = echoGate.isGating(at: Date()) && !pttActive
+            var echo = echoGate.isGating(at: Date()) && !pttActive
+            if echo {
+                preRoll.write(samples)
+                if bargeInEnabled, bargeIn.observeGated(rms: rms, now: ProcessInfo.processInfo.systemUptime) {
+                    // The user is talking over the assistant: open the mic now and forward what they already said.
+                    out.bargedIn = true
+                    out.bargeThreshold = bargeIn.threshold
+                    out.bleed = bargeIn.bleedLevel
+                    out.preRollMs = preRoll.count * 1000 / Int(PCMCodec.micSampleRate)
+                    echo = false
+                }
+            }
             let edge: Bool? = echo != echoGateLogged ? echo : nil
             echoGateLogged = echo
+            if edge == false { bargeIn.gateOpened() }
             // Zeros (not a gap) keep the 16 kHz cadence, so the daemon's endpointing still sees the utterance end.
-            let chunks = echo ? chunker.appendSilence(count: samples.count) : chunker.append(samples)
-            let first = chunksSent == 0 && !chunks.isEmpty
+            let chunks: [Data]
+            if out.bargedIn {
+                // Pre-roll already contains this block.
+                chunks = preRoll.withOrderedRuns { a, b in chunker.append(a) + chunker.append(b) }
+                preRoll.clear()
+            } else if echo {
+                chunks = chunker.appendSilence(count: samples.count)
+            } else {
+                preRoll.clear()
+                chunks = chunker.append(samples)
+            }
+            out.firstChunk = chunksSent == 0 && !chunks.isEmpty
             chunksSent += chunks.count
-            return (true, chunks, first, echo, edge)
+            out.chunks = chunks
+            out.echoGated = echo
+            out.echoEdge = edge
+            return out
         }
     }
 }

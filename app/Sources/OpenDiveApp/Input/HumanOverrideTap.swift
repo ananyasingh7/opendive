@@ -23,6 +23,8 @@ final class HumanOverrideTap: @unchecked Sendable {
     var onEmergencyKill: (() -> Void)?
     /// Called on the tap thread when the Fn key is pressed/released (push-to-talk).
     var onPushToTalk: ((Bool) -> Void)?
+    /// Every physical (non-synthetic, non-repeat) Esc press, on the tap thread. Used to silence speech instantly.
+    var onEscape: (() -> Void)?
 
     private(set) var isInstalled = false
 
@@ -130,6 +132,10 @@ final class HumanOverrideTap: @unchecked Sendable {
             kind = .keyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                             isAutorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         default: kind = .other
+        }
+        if case .keyDown(let keyCode, let isAutorepeat) = kind, keyCode == 53, !isAutorepeat,
+           !SyntheticEventTag.isSynthetic(userData: userData) {
+            onEscape?()
         }
         let location = event.location
         let (decision, ownUI, armed) = lock.withLock { () -> (TakeoverDecision, Bool, Bool) in

@@ -113,6 +113,9 @@ async def test_quiet_onset_and_repeat():
     s = await session()
     s.voice.warm(True)
     await s.voice.loading
+    from .test_observation import ack
+
+    await emit(s, "session.config_update", tts_enabled=False)
     vad = s.voice.models["vad"]
     stt = s.voice.models["stt"]
     stt.infer = AsyncMock(return_value=b"Open the calendar app.")
@@ -138,6 +141,9 @@ async def test_quiet_onset_and_repeat():
     ] == ["Open the calendar app."]
     idx = s.ws.events.index(("audio.stt_transcript", messages[-1]))
     assert s.ws.events[idx + 1][1]["role"] == "user"
+    task = s.task
+    await ack(s, await s.ws.wait("action.execute"))
+    await task
     s.ws.events.clear()
     for i in range(6):
         await s.binary(1, int(i == 5), 22 + i, bytes(1024))

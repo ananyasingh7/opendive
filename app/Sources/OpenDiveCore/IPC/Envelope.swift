@@ -16,6 +16,7 @@ public enum MessageType {
     public static let sessionConfigUpdate = "session.config_update"
     public static let userTextInput = "user.text_input"
     public static let userOverride = "user.override"
+    public static let audioInterrupt = "audio.interrupt"
     public static let userConfirmationResponse = "user.confirmation_response"
     public static let perceptionFrameMeta = "perception.frame_meta"
     public static let actionResult = "action.result"

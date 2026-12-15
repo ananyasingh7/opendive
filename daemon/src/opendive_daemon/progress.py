@@ -1,5 +1,6 @@
 """Per-utterance desktop budget and feedback from consecutive observations."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from math import dist
@@ -35,15 +36,49 @@ class Progress:
     repeats: int = 0
     focus_lost: str = ""
 
+    # Successful navigations survive wait, zoom, refocus and AX/window changes.
+    # Never deduplicate arbitrary typing, clicks, failed actions or later turns.
+    submitted: set[tuple[str, str]] = field(default_factory=set)
+    typed_url: tuple[str, str] | None = None
+
+    def navigation(self, steps, app, *, commit=False):
+        submitted = self.submitted.copy()
+        pending = self.typed_url
+        for tool, args in steps:
+            if tool == "wait":
+                continue
+            if tool == "type_text" and re.fullmatch(
+                r"https?://[^\s]+", args.text.strip(), re.IGNORECASE
+            ):
+                pending = (app, args.text.strip())
+                if not args.submit:
+                    continue
+            elif not (
+                pending
+                and pending[0] == app
+                and tool == "key_press"
+                and args.keys in (["return"], ["enter"])
+            ):
+                pending = None
+                continue
+            if pending in submitted:
+                return "URL already submitted this turn. Check the current page, finish if visible, or report the blocker. Do not resubmit."
+            submitted.add(pending)
+            pending = None
+        if commit:
+            self.typed_url = pending
+            self.submitted = submitted
+
     def dispatch(self, steps):
         self.dispatched += action_cost(steps)
 
-    def acknowledge(self, steps, result):
+    def acknowledge(self, steps, result, app=""):
         count = (
             len(steps)
             if result.status == "ok" and not result.error
             else max(0, result.completed_count)
         )
+        self.navigation(steps[:count], app, commit=True)
         for tool, args in steps[:count]:
             self.completed[tool] += getattr(args, "repeat", 1)
         self.pending.extend(steps[:count])

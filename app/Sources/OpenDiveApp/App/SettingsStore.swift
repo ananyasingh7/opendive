@@ -20,6 +20,12 @@ final class SettingsStore: ObservableObject {
     @Published var voice: String { didSet { defaults.set(voice, forKey: Keys.voice); Self.recordChange(Keys.voice, voice) } }
     @Published var aecEnabled: Bool { didSet { defaults.set(aecEnabled, forKey: Keys.aec); Self.recordChange(Keys.aec, aecEnabled) } }
     @Published var pttEnabled: Bool { didSet { defaults.set(pttEnabled, forKey: Keys.ptt); Self.recordChange(Keys.ptt, pttEnabled) } }
+    /// Spoken (TTS) responses. Default on; v1.1 `tts_enabled`.
+    @Published var ttsEnabled: Bool { didSet { defaults.set(ttsEnabled, forKey: Keys.tts); Self.recordChange(Keys.tts, ttsEnabled) } }
+    /// Talking over OpenDive interrupts its speech even without echo cancellation (adaptive local barge-in).
+    @Published var voiceBargeIn: Bool { didSet { defaults.set(voiceBargeIn, forKey: Keys.voiceBargeIn); Self.recordChange(Keys.voiceBargeIn, voiceBargeIn) } }
+    /// Keep the orb on screen between sessions (standby). Off: it appears only while a session runs.
+    @Published var showOrbWhenIdle: Bool { didSet { defaults.set(showOrbWhenIdle, forKey: Keys.showOrbIdle); Self.recordChange(Keys.showOrbIdle, showOrbWhenIdle) } }
     /// "Full local debug logging": the app flight recorder (this process) and the daemon's (`local_text_log`).
     /// Default ON; stored under a fresh key so existing installs (old `localTextLog` default off) turn it on.
     @Published var localTextLog: Bool {
@@ -52,6 +58,9 @@ final class SettingsStore: ObservableObject {
         voice = defaults.string(forKey: Keys.voice) ?? "af_heart"
         aecEnabled = defaults.object(forKey: Keys.aec) as? Bool ?? true
         pttEnabled = defaults.object(forKey: Keys.ptt) as? Bool ?? false
+        ttsEnabled = defaults.object(forKey: Keys.tts) as? Bool ?? true
+        voiceBargeIn = defaults.object(forKey: Keys.voiceBargeIn) as? Bool ?? true
+        showOrbWhenIdle = defaults.object(forKey: Keys.showOrbIdle) as? Bool ?? true
         let fullLogging = defaults.object(forKey: Keys.fullLocalLogging) as? Bool ?? true
         localTextLog = fullLogging
         FlightRecorder.app.isEnabled = fullLogging
@@ -76,7 +85,7 @@ final class SettingsStore: ObservableObject {
     func configPayload(apiKey: String? = nil) -> SessionConfigUpdatePayload {
         SessionConfigUpdatePayload(
             model: model, openrouterApiKey: apiKey, zdrOnly: zdrOnly, sortLatency: sortLatency,
-            spendCapUsd: spendCapUsd, voice: voice, pttEnabled: pttEnabled, localTextLog: localTextLog)
+            spendCapUsd: spendCapUsd, voice: voice, pttEnabled: pttEnabled, ttsEnabled: ttsEnabled, localTextLog: localTextLog)
     }
 
     private enum Keys {
@@ -87,6 +96,9 @@ final class SettingsStore: ObservableObject {
         static let voice = "voice"
         static let aec = "aecEnabled"
         static let ptt = "pttEnabled"
+        static let tts = "ttsEnabled"
+        static let voiceBargeIn = "voiceBargeIn"
+        static let showOrbIdle = "showOrbWhenIdle"
         static let fullLocalLogging = "fullLocalLogging.v1"
         static let maskSecure = "maskSecureFields"
         static let blocklist = "privacyBlocklist"

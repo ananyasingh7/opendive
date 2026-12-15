@@ -1,5 +1,5 @@
 // ABOUTME: Central coordinator: owns daemon supervision, IPC routing, perception, executor, takeover tap, audio and overlay.
-// ABOUTME: Published UI state for the pill, drawer, menu bar, onboarding and settings. Kill/takeover paths never wait on the daemon.
+// ABOUTME: Published UI state for the orb, its controls, menu bar, onboarding and settings. Kill/takeover paths never wait on the daemon.
 
 import AppKit
 import Combine
@@ -44,6 +44,22 @@ final class AppModel: ObservableObject {
     @Published private(set) var assistantSpeaking = false
     /// Label of the action being executed ("Opening Calendar…"), nil when not acting.
     @Published private(set) var currentActivity: String?
+    /// The orb's compact control popover is open.
+    @Published var controlsOpen = false
+    /// A reactive reflex run is active (orb shows the acting palette even between daemon states).
+    @Published private(set) var reflexActive = false
+    /// Bumped on every executed action / reactive hit: the orb emits a crisp pulse.
+    @Published private(set) var orbPulse = 0
+
+    /// OpenDive's voice is audible right now (published flag or the audio engine's live view, whichever is fresher).
+    var isSpeakingNow: Bool { assistantSpeaking || audio.isPlayingTTS }
+
+    var orbMood: OrbMood { OrbMood.resolve(state: sessionState, speaking: assistantSpeaking, reflexActive: reflexActive) }
+
+    /// 0…1 audio energy that drives the orb: OpenDive's own voice while speaking, otherwise the mic.
+    func orbAudioLevel() -> Float {
+        assistantSpeaking ? PCMCodec.meterLevel(rms: audio.ttsLevel) : level
+    }
 
     /// THINKING/ACTING: the pill spins so the user always knows OpenDive is working on their command.
     var isWorking: Bool { sessionState == .thinking || sessionState == .acting }
@@ -66,7 +82,7 @@ final class AppModel: ObservableObject {
     private let tap = HumanOverrideTap()
     private lazy var reactive = ReactiveTargetEngine(capture: capture, executor: executor, ax: ax)
     /// A reflex run arms mouse takeover regardless of the daemon's state (§6.3: HumanOverrideTap always armed).
-    private var reactiveArmed = false
+    private var reactiveArmed = false { didSet { if reflexActive != reactiveArmed { reflexActive = reactiveArmed } } }
     private let audio = AudioEngine()
     private lazy var overlay = OverlayController(model: overlayModel)
     private let takeoverChip = TakeoverChipController()
@@ -108,6 +124,8 @@ final class AppModel: ObservableObject {
         wireCapture()
         wireReactive()
         wireHUD()
+        audio.setTTSEnabled(settings.ttsEnabled)
+        audio.setVoiceBargeIn(enabled: settings.voiceBargeIn)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.refreshDisplays() }
             .store(in: &cancellables)
@@ -186,7 +204,8 @@ final class AppModel: ObservableObject {
         pendingStart = false
         client.send(MessageType.sessionConfigUpdate, settings.configPayload(apiKey: KeychainStore.loadAPIKey()))
         client.send(MessageType.sessionStart, SessionStartPayload(mode: mode, speed: speed, display: display.descriptor,
-                                                                  pttEnabled: settings.pttEnabled, capabilities: Capability.all))
+                                                                  pttEnabled: settings.pttEnabled, ttsEnabled: settings.ttsEnabled,
+                                                                  capabilities: Capability.all))
     }
 
     func stopSession(reason: String, notifyDaemon: Bool = true) {
@@ -260,6 +279,52 @@ final class AppModel: ObservableObject {
                                                                       lastCompletedIndex: aborted.lastCompletedIndex))
         }
         stopSession(reason: "stop_button")
+    }
+
+    // MARK: Voice responses
+
+    /// Silence OpenDive's speech right now: local flush (<5 ms) + echo gate opened, then `audio.interrupt` to the daemon.
+    func interruptSpeech(reason: AudioInterruptReason) {
+        let flushMs = audio.interruptPlayback(reason: reason)
+        client.send(MessageType.audioInterrupt, AudioInterruptPayload(reason: reason))
+        log.notice("speech interrupted: reason=\(reason.rawValue, privacy: .public) flush=\(flushMs, privacy: .public) ms")
+        if assistantSpeaking { assistantSpeaking = false }
+        captionTracker.assistantSpeaking = false
+        refreshCaption()
+    }
+
+    /// Voice responses on/off (Settings, menu bar, orb controls). Off silences any current speech immediately.
+    func setTTSEnabled(_ enabled: Bool) {
+        guard enabled != settings.ttsEnabled else { return }
+        settings.ttsEnabled = enabled
+        audio.setTTSEnabled(enabled) // off → local flush before anything else
+        client.send(MessageType.sessionConfigUpdate, SessionConfigUpdatePayload(ttsEnabled: enabled))
+        if !enabled { interruptSpeech(reason: .ttsMuted) }
+        flash(enabled ? "Voice responses on" : "Voice responses off — replies appear as text")
+    }
+
+    func setVoiceBargeIn(_ enabled: Bool) {
+        settings.voiceBargeIn = enabled
+        audio.setVoiceBargeIn(enabled: enabled)
+    }
+
+    /// A plain click on the orb: stop talking if speaking, otherwise show / hide the controls.
+    func orbClicked() {
+        let speaking = isSpeakingNow
+        Flight.rec("orb", "click", ["speaking": .bool(speaking), "state": .string(sessionState.rawValue)])
+        switch OrbClickPolicy.intent(speaking: speaking) {
+        case .interruptSpeech: interruptSpeech(reason: .userClick)
+        case .toggleControls: controlsOpen.toggle()
+        }
+    }
+
+    /// Popover "Interrupt": stop speech, and stop whatever OpenDive is doing without ending the session.
+    func interruptEverything() {
+        if isSpeakingNow { interruptSpeech(reason: .userClick) }
+        if isWorking || sessionState == .countdownBuffer || sessionState == .awaitingConfirmation {
+            reactive.abort(.userOverride)
+            togglePause()
+        }
     }
 
     func setMode(_ newMode: SessionMode) {
@@ -620,7 +685,10 @@ final class AppModel: ObservableObject {
             uiChangeSince: { start in capture.changedFraction(since: start) },
             actionStarted: { [weak self] action in
                 let label = WorkingStatus.label(for: action)
-                Task { @MainActor in self?.showActivity(label) }
+                Task { @MainActor in
+                    self?.orbPulse &+= 1
+                    self?.showActivity(label)
+                }
             }
         )
         let executor = self.executor
@@ -670,6 +738,11 @@ final class AppModel: ObservableObject {
                                                                            lastCompletedIndex: aborted?.lastCompletedIndex))
             Task { @MainActor in self.stopSession(reason: "esc_esc") }
         }
+        // A single physical Esc while OpenDive is talking silences it (Esc × 2 still ends the session).
+        tap.onEscape = { [weak self] in
+            guard let self, self.audio.isPlayingTTS else { return }
+            Task { @MainActor in self.interruptSpeech(reason: .userHotkey) }
+        }
         tap.onPushToTalk = { [weak self] down in
             guard let self else { return }
             Task { @MainActor in
@@ -717,6 +790,16 @@ final class AppModel: ObservableObject {
         }
         audio.onStatus = { [weak self] status in
             Task { @MainActor in self?.applyAudioStatus(status) }
+        }
+        // Audio thread: playback is already flushed locally; tell the daemon to stop synthesising this reply.
+        audio.onBargeIn = { [weak self] in
+            client.send(MessageType.audioInterrupt, AudioInterruptPayload(reason: .userBargeIn))
+            Task { @MainActor in
+                guard let self else { return }
+                self.assistantSpeaking = false
+                self.captionTracker.assistantSpeaking = false
+                self.refreshCaption()
+            }
         }
     }
 
@@ -935,7 +1018,9 @@ final class AppModel: ObservableObject {
                                imageMapper: imageMapper, coverageTarget: coverageTarget, edge: edge, quality: q, blocklist: blocklist,
                                maskSecure: maskSecure, legacySettle: legacySettle, lastInputNs: lastInputNs, restartedNs: restartedNs,
                                frameRequestId: frameRequestId)
-            await FramePipeline.produce(job, capture: capture, ax: ax, client: client) { size in
+            let executor = self.executor
+            await FramePipeline.produce(job, capture: capture, ax: ax, client: client,
+                                        onFrontmost: { executor.noteObservedFrontmost(bundleId: $0?.bundleId) }) { size in
                 await MainActor.run { [weak self] in
                     guard let self, self.selectedDisplayID == display.id else { return }
                     self.frameGeometry = (display.id, mapper, size)
@@ -950,7 +1035,10 @@ final class AppModel: ObservableObject {
     private func wireReactive() {
         let tap = self.tap, client = self.client
         reactive.onSyntheticCursor = { point in tap.noteSyntheticCursor(at: point) }
-        reactive.onEvent = { event in client.send(MessageType.reactiveEvent, event) }
+        reactive.onEvent = { [weak self] event in
+            client.send(MessageType.reactiveEvent, event)
+            Task { @MainActor in self?.orbPulse &+= 1 }
+        }
         reactive.onEnded = { [weak self] ended in
             client.send(MessageType.reactiveEnded, ended)
             Task { @MainActor in

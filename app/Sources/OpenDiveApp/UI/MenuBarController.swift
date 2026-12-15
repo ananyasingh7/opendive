@@ -30,6 +30,7 @@ struct MenuPopoverView: View {
                 close()
                 model.toggleSession()
             }
+            VoiceMenuRows(model: model, settings: model.settings)
             MenuRow(title: "Switch Act / Guide mode",
                     trailing: AnyView(Text(model.mode == .act ? "Act" : "Guide").font(.system(size: 11)).foregroundStyle(Theme.textMuted))) {
                 model.setMode(model.mode == .act ? .guide : .act)
@@ -63,6 +64,25 @@ struct MenuPopoverView: View {
 
     private var separator: some View {
         Rectangle().fill(Theme.hairline).frame(height: 1).padding(.horizontal, 6).padding(.vertical, 4)
+    }
+}
+
+/// Voice responses toggle (+ "Stop speaking" while OpenDive talks). Observes settings directly so it refreshes.
+private struct VoiceMenuRows: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var settings: SettingsStore
+
+    var body: some View {
+        MenuRow(title: "Voice responses",
+                trailing: AnyView(Text(settings.ttsEnabled ? "On" : "Off").font(.system(size: 11))
+                    .foregroundStyle(settings.ttsEnabled ? Theme.textSecondary : Theme.dangerText))) {
+            model.setTTSEnabled(!settings.ttsEnabled)
+        }
+        if model.assistantSpeaking {
+            MenuRow(title: "Stop speaking", trailing: AnyView(Keycap(text: "Esc"))) {
+                model.interruptSpeech(reason: .userClick)
+            }
+        }
     }
 }
 

@@ -103,7 +103,7 @@ async def test_bad_batch_never_partially_dispatched_and_model_recovers():
     router, requests = scripted(response(batch), response(FOCUS), response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         assert (await nth(s, "perception.request_frame", 2))["reason"] == "observe"
@@ -144,7 +144,7 @@ async def test_turn_budget_counts_batches_and_resets():
         )
         assert s.state == State.LISTENING
         s.ws.events.clear()
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1)
         await ack(s, await s.ws.wait("action.execute"))

@@ -95,7 +95,7 @@ class Session:
     def safe(self, s):
         return s
 
-    async def binary_out(self, data):
+    async def binary_out(self, data, epoch):
         if self.ttfa is None:
             self.ttfa = ms(self.start)
 
@@ -199,11 +199,87 @@ async def run(path, speed):
         await v.close()
 
 
+async def interrupt_benchmark():
+    """Use real local synthesis with an in-memory IPC sink. No device I/O."""
+    from opendive_daemon.protocol import unpack
+    from tests.support import emit, session
+
+    s = await session(local_text_log=False)
+    voice = s.voice
+    tts = voice.models["tts"] = Worker("tts")
+    results = {}
+    try:
+        await tts.start(False, s.cfg.voice)
+        pid = tts.proc.pid
+        expected = await synthesize(tts, "Ready.")
+        for stage in ("synthesizing", "playing"):
+            s.ws.audio.clear()
+            pending = tts.pending
+            voice.say(CLAUSE + " This should never play.", True)
+            old = voice.speaker
+            async with asyncio.timeout(10):
+                while tts.pending is pending or (stage == "playing" and not s.ws.audio):
+                    await asyncio.sleep(0)
+                start = perf_counter()
+                await emit(s, "audio.interrupt", reason="user_click")
+                stop_ms = ms(start)
+                sent = len(s.ws.audio)
+                await asyncio.gather(old, return_exceptions=True)
+                await tts.pending
+                assert len(s.ws.audio) == sent and not voice.reference
+                voice.say("Ready.", True)
+                while len(s.ws.audio) == sent or not unpack(s.ws.audio[-1])[1]:
+                    await asyncio.sleep(0.001)
+                resumed = sum(len(unpack(p)[3]) for p in s.ws.audio[sent:])
+                assert resumed == len(expected) and pid == tts.proc.pid
+                results[stage] = {
+                    "stop_ms": stop_ms,
+                    "packets_before_stop": sent,
+                    "resumed_bytes": resumed,
+                }
+                voice.silence()
+
+        # Delayed, attenuated digital echo. Filter independently of the
+        # production matcher. Equal-length noise is the negative control.
+        ref = await synthesize(tts, CLAUSE)
+        samples = resample_poly(np.frombuffer(ref, "<f4"), 2, 3)
+        echo = (samples * 5000).astype("<i2").tobytes()
+        noise = (
+            np.random.default_rng(1234)
+            .integers(-2000, 2000, len(samples), dtype="<i2")
+            .tobytes()
+        )
+        for label, pcm in (("echo", echo), ("noise", noise)):
+            voice.reference.clear()
+            for i in range(0, len(ref), 9600):
+                voice.reference.append((i / 96000, ref[i : i + 9600]))
+            times = []
+            hits = 0
+            for i in range(0, len(pcm) - 1023, 1024):
+                start = perf_counter()
+                hits += voice.playback_echo(pcm[i : i + 1024], i / 32000 + 0.123)
+                times.append(ms(start))
+            results[label] = {
+                "matches": hits,
+                "packets": len(times),
+                "median_ms": median(times),
+            }
+        return results
+    finally:
+        await s.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--clips", type=Path, help="Reuse synthetic 16 kHz test clips across runs"
     )
     parser.add_argument("--speed", choices=["normal", "fastest"], default="normal")
+    parser.add_argument(
+        "--interrupt",
+        action="store_true",
+        help="Check live local TTS cancellation and synthetic echo",
+    )
     args = parser.parse_args()
-    print(json.dumps(asyncio.run(run(args.clips, args.speed)), indent=2))
+    bench = interrupt_benchmark() if args.interrupt else run(args.clips, args.speed)
+    print(json.dumps(asyncio.run(bench), indent=2))

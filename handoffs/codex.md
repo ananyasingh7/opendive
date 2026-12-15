@@ -7,6 +7,8 @@
 ---
 
 ## Mission Checklist
+- [x] v0.0.2 Wave 2 R1 instant commands, R2 per-app notes and R6 incremental action dispatch
+- [x] v0.0.2 P0 duplicate navigation, input races, brief replies, mute, interruption and hands-free barge-in
 - [x] Phase 4 Finder rename, synthetic reactive and Guide planning trials, static-click controls and headless verification
 - [x] Phase 3 mode-specific slim tool schemas, paired eight-paradigm benchmark, voice warmup, speculative decoding and streaming Kokoro
 - [x] Phase 2 transport, negotiated IPC v1.1, grouped AX, ROI zoom, reactive loop delegation and before/after measurements
@@ -32,9 +34,11 @@
 ---
 
 ## Status Updates (Append Here As You Work)
+- **Wave 2 complete.** See [Wave 2 verification](#wave-2-verification). Headless only. No paid calls.
+- **v0.0.2 P0 daemon complete.** See [P0 findings and verification](#v002-p0-findings-and-verification). Swift playback and hardware mic testing remain outside this headless run.
 - **Phase 4 daemon complete.** See [Phase 4 Final Scoreboard](#phase-4-final-scoreboard). Headless planning only. Claude owns the live arena.
 - **Status:** `IMPLEMENTED_AND_TESTED`
-- **Last Verified Command:** `uv run --project daemon pytest` passed all 235 tests in 15.24 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 41 files.
+- **Last verified** in daemon/ with `uv run pytest` (404 passed in 15.39 s, Python 3.12.14), `uv run ruff check .` and `uv run ruff format --check .` (51 files).
 
 ## Contract Proposals / Blockers for Orchestrator
 
@@ -611,3 +615,48 @@ Headless DeepSeek planning on generated images and AX data only. No screen captu
 - OpenRouter reported **$0.018393656 for 135 responses**. One additional request failed with a TLS alert before headers and returned no billing information. A new connection completed the suite. Live checks stopped with headroom under the $0.02 cap.
 - From daemon/ ran `uv run --offline --with pillow python -m benchmarks.reactive_plan --live` with `--cross --seed 625 --reps 2` and `--seed 870 --reps 2`. Reran with `--only diff_centroid react allow send draft scroll recovery --reps 2 --seed 281`, then `--only recovery --reps 2 --seed 519`. Earlier pilots used seeds 1703, 214 and 705. Local files are benchmarks/phase4_*.jsonl. Use `uv run --offline python -m benchmarks.reactive_plan --report benchmarks/phase4_verify.jsonl` for the single planning run.
 - With UV_OFFLINE=1 and PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache', `uv run --project daemon pytest` passed 235 tests in 15.24 s. From daemon/ `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` passed for 41 files. No contract change.
+
+## v0.0.2 P0 findings and verification
+
+### What happened in the flight recorder
+
+- Read `latest-daemon/daemon.jsonl` first. It resolved to session `20261215_145503_d5625aeb-7774-4ab5-a55d-cf9ff87e2bf2`. The stock-market request produced **one Whisper final, one user entry, one turn** (`5406a3a9`). Two different model calls asked to submit the identical Google Finance indexes URL. The daemon dispatched both at monotonic 702524537 and 702533422 ms, **8,885 ms apart**. Both returned OK. The browser showed the URL in AX after the first submit and the Google Finance stock-market title after the wait. Two intervening crops had blank titles and no AX. The model refocused Chrome, pressed Cmd+L and submitted again. Earlier actions were still in history. The unchanged-UI detector reset across changing observations and there was no durable submission check. Three further zoom requests past the cap ended the turn with `repeated_rejection` after 17.232 s. No TTS ran in that turn.
+- The speech came from **two later final summaries**. ADP queued 13,575 + 4,775 ms and Freeform queued 5,700 + 5,650 ms. Each second sentence was an unsolicited explanation. Four distinct sentence jobs ran once each. The half-duplex playback gate discarded **572 + 353 mic packets** before VAD, so speech could not interrupt playback. The log cannot establish what the discarded packets contained.
+
+### Changes
+
+- Per-turn progress now checks HTTP(S) URL submissions by exact trimmed text and app before dispatch, including batches and typing followed by Return. Successful prefixes are remembered across UI changes. The model receives a recoverable error on a repeat. A failed submission with zero completed steps can retry. Another command gets a fresh ledger. Deliberately visiting the identical URL twice in the same app in one command is also blocked. Zoom feedback retains the parent window title without reusing stale AX IDs. Follow-ups flag exhausted zoom and ask the model to finish a show request once visible.
+- Replayed text envelope IDs, superseded input starts, stale decodes and duplicate publication of one VAD segment are suppressed. Segment identity avoids time-based deduplication of legitimate repeated commands and preserves quick continuations.
+- The first planning request stays byte-identical. Follow-up system instructions limit speech to one sentence and 15 words unless asked for detail. The local rule also applies on the first response and to action-limit notices. It keeps the public reply in the drawer, shortens numeric lists and asides for speech, and directs the user to the transcript when a long sentence cannot be shortened cleanly. Detail intent detection is English-oriented. Replaying the logged summaries through local Kokoro yielded **4.45 s** for ADP and **3.60 s** for Freeform.
+- `tts_enabled` defaults to true. An omitted start field preserves any configuration sent ahead of start. Disabling playback leaves the mic, transcript and desktop turn active, skips reply synthesis and stops playback immediately. A silent model warmup already started before configuration may finish. `audio.interrupt` maps click/hotkey to `user_interrupt`, mute to `tts_muted`, and speech to `barge_in`. Only the setting persists mute. A generation check protects both synthesis and the locked socket write. Stop clears the queue, tail, reference audio and playback deadline. The current native kernel may finish privately. Its pipe drains to the response boundary and further clauses are never queued.
+- Mic packets during playback now use normalized waveform matching against the recent 24 kHz output resampled to 16 kHz. Independent speech stops audio at VAD onset. Recent transcript matching still filters delayed echo before interrupting desktop work. Onset, pre-roll and endpoint rules are unchanged. Swift must forward mic samples during playback or send an explicit interrupt. No device capture, playback through speakers, screen access or live desktop input was used.
+
+### Verification
+
+From daemon/ with `UV_OFFLINE=1`, ran `uv run pytest` (**255 passed in 15.01 s**, including 20 P0 regressions), `uv run ruff check .` and `uv run ruff format --check .` (42 clean files). The recorder test checks both the full drawer text and the actual shorter audio. `git diff --check -- daemon handoffs/codex.md` passed from the root.
+
+- `uv run python -m benchmarks.voice --interrupt` used real offline Kokoro and an in-memory IPC sink. Stop handling took **0.128 ms** during inference and **0.082 ms** after the first packet. Zero late packets arrived. The same worker produced all 129,600 bytes of the next reply both times. Synthetic attenuated 123 ms delayed loopback matched **179/179** packets, independent noise **0/179**, median matching cost 0.354/0.374 ms per 32 ms packet. These timings exclude device buffering, VAD onset and Swift. Physical AirPods overlap remains unverified.
+- `uv run --offline --with pillow python -` regenerated both synthetic suites via `benchmarks.reactive_plan.suite/plans`. Before/after serialized request SHA-256 prefixes matched (`d8b71ca5d9c7` cross-app, `2447d631f27c` planning). Offline rescoring the same Phase 4 composite logs retained **36/36 and 20/20**. Historical first-turn medians remain 2,950 and 2,942.5 input tokens, 35,690.5 and 31,994.5 bytes. Follow-up hints add context only where applicable. No paid calls or new cloud latency claims.
+- The same offline Python entry point ran `benchmarks.local.loopback` with `synthetic_calendar`, push enabled, recording off, five ten-action runs per profile against 169b50a and this build. Median of run medians for ACK to capture was **0.383 → 0.362 ms Normal** and **0.361 → 0.385 ms Fastest**. Mock planning to ACK was **0.656 → 0.637 ms** and **0.583 → 0.646 ms**.
+
+Ran `uv run python -m benchmarks.voice --clips benchmarks/phase3_clips.json --speed normal` and the same command with `--speed fastest`. Six synthetic phrases per run included the 850 ms pause. Original baseline and last P0 replay in ms follow.
+
+| Metric | Normal before → after | Fastest before → after |
+|---|---:|---:|
+| Median post-endpoint STT | 0.057 → 0.047 | 136.327 → 133.484 |
+| Median first audio | 74.465 → 68.096 | 79.289 → 64.323 |
+| Two-clause first audio | 62.001 → 50.728 | 58.136 → 49.445 |
+| Median first VAD packet | 0.497 → 0.414 | 0.433 → 0.417 |
+| Date-equivalent phrases | 6/6 → 6/6 | 6/6 → 6/6 |
+| Strict ordinals | 6/6 → 6/6 | 5/6 → 5/6 |
+
+Timing varied markedly. Two baseline and three P0 runs per speed included a reverse-order pair using 169b50a modules in a temporary daemon/benchmarks folder. Normal post-endpoint medians ranged 0.057–0.071 ms before and 0.047–724.008 ms after. Fastest ranged 136.327–718.182 ms before and 133.484–324.896 ms after. Slow runs showed longer raw MLX inference. All ten runs preserved date accuracy. The final run met the earlier latency range, but these samples cannot establish a universal speedup or rule out tail latency. Raw local reports are ignored under `daemon/benchmarks/p0_*.json`.
+
+## Wave 2 verification
+
+- **R1** matches final voice and text input in Act before any frame or model request. Local commands work without an API key, respect the existing spend cap, mode and shortcut guards, log `instant.hit`, and acknowledge only a successful native result. Scroll uses signed 100-unit steps, default 5, range 1–20. Repeat uses the last successful directional scroll within 15 seconds and resets on session, mode or display changes. Launch accepts one app token or a recognized multiword app name. Ambiguous or compound tasks fall through. The launch acknowledgement reports dispatch without asserting visual verification.
+- **R2** reads one optional `~/.config/opendive/skills/<bundle_id>.md` off the event loop. `OPENDIVE_SKILLS_DIR` selects an absolute alternative. The bounded cache checks inode, mtime and ctime. Files must be regular, with no leaf symlinks. Notes are sanitized, escaped and bounded to 1,200 characters. An explicit untrusted-data block follows the pinned session state on the current user message only. Matching notes are sent to the configured model and may appear in the local recorder. No notes ship by default.
+- **R6** emits complete objects from fragmented action arrays into the bounded SSE queue. Each step passes normal Pydantic validation, mode, speed, budget, AX and shortcut checks. The dispatcher awaits a matching ACK per native batch ID and returns one model tool result with ordered receipts. Override cancels the active batch. Refusal closes the stream and discards the suffix. Earlier successful input cannot be rolled back. The final dispatched step owns the correlated verification frame. A trailing `stop_on_ui_change` cannot affect steps already sent, so they use the conservative default true unless specified before the array. Complete calls with no early element retain native atomic validation and a single IPC batch.
+- **Tests** added 91 instant checks including 63 negatives, four skill checks and 24 streaming checks. Legacy cloud-loop fixtures now explicitly request window verification, and the quiet-onset voice fixture acknowledges its instant launch before repeating. From daemon/ with `UV_OFFLINE=1`, `uv run pytest` passed **404 tests in 15.39 s**, `uv run ruff check .` passed and `uv run ruff format --check .` reported 51 formatted files. The total includes concurrent schema and replay tests. No changes to the reserved files, docs or app.
+- **Offline benchmarks** used `uv run --offline --with pillow python -` with a temporary empty skills directory, the synthetic `reactive_plan.suite()` / `plans()` tasks and the Phase 4 composite response logs. Instant false positives **0/36 cross-app, 0/20 planning**. Serialized SHA-256 prefixes matched P0 (`d8b71ca5d9c7`, `2447d631f27c`), zero first-turn byte changes. Reapplying `reactive_plan.score` and `cross_app.correct` retained **36/36 and 20/20**. These are saved first-turn decisions, not fresh cloud or GUI trials.
+- **Local timing** via `uv run --offline python -` measured 300 commands after five warmups, alternating launch, chord, scroll, tab and zoom. From final text entering `Session.utterance` to `action.execute` in the in-memory sink, median **0.105 ms**, p95 **0.130 ms** with recording off. Excludes STT, sockets and Swift execution. The streaming test holds the second SSE fragment until after the first native dispatch, so completion cannot depend on EOF.

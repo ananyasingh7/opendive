@@ -19,6 +19,7 @@ struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
     var onHotkeyChange: (HotkeySpec) -> Void
     var onDone: () -> Void
+    var onResetOrb: () -> Void = {}
 
     @State private var pane: Pane = .model
 
@@ -68,7 +69,7 @@ struct SettingsView: View {
                         case .model: ModelPane(model: model, settings: settings)
                         case .voice: VoicePane(model: model, settings: settings)
                         case .privacy: PrivacyPane(model: model, settings: settings)
-                        case .shortcuts: ShortcutsPane(model: model, settings: settings, onHotkeyChange: onHotkeyChange)
+                        case .shortcuts: ShortcutsPane(model: model, settings: settings, onHotkeyChange: onHotkeyChange, onResetOrb: onResetOrb)
                         }
                     }
                     .padding(.horizontal, 24)
@@ -191,6 +192,12 @@ private struct VoicePane: View {
     @ObservedObject var settings: SettingsStore
 
     var body: some View {
+        SettingRow(label: "Voice responses", help: "Speak replies aloud. Off: replies appear as text only · also in the orb and menu bar") {
+            GraphiteToggle(isOn: Binding(get: { settings.ttsEnabled }, set: { model.setTTSEnabled($0) }))
+        }
+        SettingRow(label: "Interrupt by talking", help: "Speak over OpenDive to cut it off, even on AirPods without echo cancellation. Click the orb or press Esc any time") {
+            GraphiteToggle(isOn: Binding(get: { settings.voiceBargeIn }, set: { model.setVoiceBargeIn($0) }))
+        }
         SettingRow(label: "Kokoro-82M voice preset", help: "100% local MLX synthesis · 24 kHz streaming") {
             Picker("", selection: Binding(get: { settings.voice }, set: {
                 settings.voice = $0
@@ -320,6 +327,7 @@ private struct ShortcutsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var settings: SettingsStore
     var onHotkeyChange: (HotkeySpec) -> Void
+    var onResetOrb: () -> Void
     @State private var recording = false
     @State private var monitor: Any?
 
@@ -340,6 +348,15 @@ private struct ShortcutsPane: View {
         }
         SettingRow(label: "Emergency kill shortcut", help: "Global CGEventTap double-press within 400 ms") {
             HStack(spacing: 4) { Keycap(text: "Esc"); Keycap(text: "Esc") }
+        }
+        SettingRow(label: "Silence speech", help: "A single Esc (or a click on the orb) stops OpenDive talking instantly") {
+            Keycap(text: "Esc")
+        }
+        SettingRow(label: "Show orb between sessions", help: "Standby orb stays on screen; drag it anywhere — it never moves on its own") {
+            HStack(spacing: 8) {
+                Button("Reset position", action: onResetOrb).buttonStyle(.graphite(.ghost))
+                GraphiteToggle(isOn: Binding(get: { settings.showOrbWhenIdle }, set: { settings.showOrbWhenIdle = $0 }))
+            }
         }
         SettingRow(label: "Active display capture", help: "Target monitor for ScreenCaptureKit") {
             Picker("", selection: Binding(get: { model.selectedDisplayID ?? 0 }, set: { model.selectDisplay($0) })) {

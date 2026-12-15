@@ -192,6 +192,28 @@ enum FrameComposer {
 
 /// Snapshot of on-screen windows (Quartz global bounds) used for sensitive-app blackout.
 enum WindowInventory {
+    /// Front-to-back stack with pid / layer / alpha for the pre-click occlusion guard (R3). Includes OpenDive's own
+    /// windows (the guard ignores them by pid). Same single CGWindowList walk as `onScreenWindows`.
+    static func stack() -> WindowStackSnapshot {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let capturedAt = MachClock.nowNs()
+        var bundleByPID: [pid_t: String] = [:]
+        let windows: [StackWindow] = list.compactMap { info in
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard layer < 1000 else { return nil }
+            if bundleByPID[pid] == nil {
+                bundleByPID[pid] = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            }
+            return StackWindow(pid: pid, bundleId: bundleByPID[pid].flatMap { $0.isEmpty ? nil : $0 },
+                               ownerName: info[kCGWindowOwnerName as String] as? String ?? "?", bounds: bounds, layer: layer,
+                               alpha: info[kCGWindowAlpha as String] as? Double ?? 1)
+        }
+        return WindowStackSnapshot(windows: windows, capturedAtNs: capturedAt)
+    }
+
     static func onScreenWindows() -> [WindowSnapshot] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []

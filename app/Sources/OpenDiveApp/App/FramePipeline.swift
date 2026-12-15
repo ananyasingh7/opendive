@@ -53,6 +53,7 @@ enum FramePipeline {
     /// Builds and sends one frame. `onGeometry` runs (for non-ROI frames) right before the bytes leave, so any action
     /// referring to this frame is mapped with its geometry.
     static func produce(_ job: FrameJob, capture: ScreenCaptureEngine, ax: AXSnapshotter, client: DaemonClient,
+                        onFrontmost: @Sendable (FrontmostAppInfo?) -> Void = { _ in },
                         onGeometry: @Sendable (CGSize) async -> Void) async {
         let request = job.request, trigger = job.request.trigger, display = job.display, viewport = job.viewport
         let captureRegion = job.captureRegion, imageMapper = job.imageMapper, coverageTarget = job.coverageTarget
@@ -138,6 +139,8 @@ enum FramePipeline {
         // Record the geometry before the frame leaves, so any action referring to it is mapped with it. ROI crops
         // never replace it: their coordinates are mapped back to the viewport by the daemon.
         if request.roi == nil { await onGeometry(encoded.pixelSize) }
+        // The app the model is about to see: what the pre-click occlusion guard protects.
+        onFrontmost(snapshot.frontmost)
         client.sendScreenFrame(imageBytes: encoded.data, meta: meta)
         Flight.rec("capture", "frame.sent", [
             "request": .string(frameRequestId), "frame_id": .string(meta.frameId), "trigger": .string(trigger.rawValue),

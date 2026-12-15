@@ -140,7 +140,7 @@ async def test_one_voice_source_despite_parallel_calls_and_untrusted_sse(caplog)
     try:
         s.voice.warm(True)
         await s.voice.loading
-        await s.utterance("Open Calendar")
+        await s.utterance("Open Calendar and check the window")
         task = s.task
         await capture(s, 1, "Calendar")
         await task

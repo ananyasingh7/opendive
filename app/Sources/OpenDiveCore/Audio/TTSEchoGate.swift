@@ -58,6 +58,15 @@ public struct TTSEchoGate: Sendable {
         if wasPlaying { drainedAt = now }
     }
 
+    /// The user deliberately cut speech off (orb click, Esc, TTS toggled off, voice barge-in): flush and open the mic
+    /// at once, without the decay tail, so the first syllable of what they say next is not replaced by silence.
+    public mutating func interrupted() {
+        epoch += 1
+        pendingBuffers = 0
+        expectedEnd = nil
+        drainedAt = nil
+    }
+
     /// True while TTS is (or was within `tail`) audible, ignoring AEC: drives the "Speaking…" UI status.
     public func isPlaying(at now: Date) -> Bool {
         guard pendingBuffers > 0 else { return false }
