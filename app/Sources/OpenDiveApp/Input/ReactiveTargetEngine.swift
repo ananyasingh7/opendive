@@ -52,10 +52,16 @@ final class ReactiveTargetEngine: @unchecked Sendable {
     private var frontPid: pid_t?
     private var roiGlobal: CGRect = .zero
     private var diffReference: LumaGrid?
+    /// diff_centroid: the reference that detected the target we last clicked. A later change that only returns the
+    /// screen to it (the clicked target fading out) is absorbed into the baseline instead of being clicked.
+    private var diffPreAction: LumaGrid?
     private var template: TemplateMatcher?
     /// Reused across template_match frames (engine queue only): no per-frame grid / candidate allocations.
     private let detectorScratch = DetectorScratch()
     private var lastTextScanNs: UInt64 = 0
+    /// text_match: newest frame Vision actually read. A frame that arrived inside the 15 Hz throttle is scanned from
+    /// tick() once the throttle allows; SCStream sends nothing more for a static screen (live arena: ~1 s reactions).
+    private var textScannedSeq: UInt64 = 0
     private var lastRedactionCheckNs: UInt64 = 0
     private var lastAXPollNs: UInt64 = 0
     private var firstSeenNs: UInt64?
@@ -112,6 +118,12 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         roiGlobal = ctx.limits.roi.globalRect(in: ctx.viewport)
         diffReference = nil
+        diffPreAction = nil
+        // Only frames delivered after start are examined (as before): the dropped-frame catch-up in tick() must not
+        // act on what was already on screen (template_match would click its own basis).
+        lastFrameSeq = capture.latestFrame?.seq ?? 0
+        textScannedSeq = lastFrameSeq
+        lastTextScanNs = 0
         template = nil
         firstSeenNs = nil
         Flight.rec("reactive", "start", payload: ctx.start, extra: ["viewport": Flight.rect(ctx.viewport), "roi_global": Flight.rect(roiGlobal)])
@@ -177,6 +189,16 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         // ax_appear: AXObserver notifications trigger an immediate check; this 50 ms poll is the fallback for apps
         // that post no notifications.
         if ctx.start.mode == .axAppear, now &- lastAXPollNs > 50_000_000 { axCheck(now: now) }
+        if let latest = capture.latestFrame {
+            if latest.seq > lastFrameSeq {
+                // offer() is latest-frame-wins and drops frames that arrive while a detection runs; if the screen then
+                // goes static, nothing newer comes and the target would wait for an unrelated repaint (live
+                // text_match: ~1 s reactions behind a 12 ms Vision scan). Examine the newest frame here.
+                process(latest)
+            } else if ctx.start.mode == .textMatch, latest.seq > textScannedSeq, now &- lastTextScanNs >= Self.textScanIntervalNs {
+                process(latest) // processed inside the 15 Hz throttle but never read by Vision: read it now
+            }
+        }
         // Static screen after our action: SCStream sends nothing new, so re-examine the last frame once the stale
         // window has passed (a target that is still there is real).
         if ctx.start.mode != .axAppear, let recheck = stale.recheckAtNs, now >= recheck,
@@ -256,6 +278,9 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         }
     }()
 
+    /// Vision text scans run at most at 15 Hz.
+    static let textScanIntervalNs: UInt64 = 66_000_000
+
     private func process(_ frame: CapturedFrame, evidenceNs: UInt64? = nil) {
         guard let ctx = context, run != nil, !abortRequested else { return }
         lastFrameSeq = max(lastFrameSeq, frame.seq)
@@ -308,7 +333,10 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         self.run = run
         firstSeenNs = nil
         stability.reset()
-        if ctx.start.mode == .diffCentroid { diffReference = nil } // re-baseline after our own change
+        if ctx.start.mode == .diffCentroid { // re-baseline after our own change; keep what we clicked against
+            diffPreAction = diffReference
+            diffReference = nil
+        }
         if let reason = run.stopReason(nowNs: MachClock.nowNs()) {
             finish(reason)
             return
@@ -402,18 +430,37 @@ final class ReactiveTargetEngine: @unchecked Sendable {
                 }
                 return nil
             }
-            found = withView(frame) {
-                DiffCentroidDetector.detect($0, reference: reference, threshold: signature.diffThreshold ?? 28,
-                                            minArea: minArea, maxArea: maxArea)?.point
+            let threshold = signature.diffThreshold ?? 28
+            let preAction = diffPreAction
+            let (point, reverted): (CGPoint?, Bool) = withView(frame) { view in
+                guard let hit = DiffCentroidDetector.detect(view, reference: reference, threshold: threshold,
+                                                            minArea: minArea, maxArea: maxArea) else { return (nil, false) }
+                if let preAction, DiffCentroidDetector.reverts(view, to: preAction, within: hit.bounds, threshold: threshold) {
+                    return (nil, true)
+                }
+                return (hit.point, false)
+            } ?? (nil, false)
+            if reverted {
+                // The clicked target went away: new baseline, nothing to click.
+                diffReference = withView(frame) { LumaGrid($0, roi: roi, stride: 3) }
+                Flight.rec("reactive", "diff.reverted", ["frame_seq": .of(Int(frame.seq))])
+                return nil
             }
+            found = point
         case .templateMatch:
             guard let template else { return nil }
             found = withView(frame) { template.detect($0, roi: roi, maxMeanDiff: signature.tolerance ?? 24, scratch: detectorScratch)?.point }
         case .textMatch:
             let now = MachClock.nowNs()
-            guard now &- lastTextScanNs >= 66_000_000, let text = signature.text else { return nil } // ≤15 Hz Vision
+            guard now &- lastTextScanNs >= Self.textScanIntervalNs, let text = signature.text else { return nil } // ≤15 Hz Vision
             lastTextScanNs = now
+            textScannedSeq = max(textScannedSeq, frame.seq)
             found = recognize(text: text, in: frame, roi: roi)
+            let scanMs = Double(MachClock.nowNs() &- now) / 1e6
+            if scanMs > 150 { // Vision stall (live arena saw a rare ~1 s reaction); keep the evidence
+                Flight.rec("reactive", "text.scan_slow", ["ms": .of(scanMs), "found": .bool(found != nil),
+                                                         "roi": .array([.of(Double(roi.width)), .of(Double(roi.height))])])
+            }
         case .axAppear:
             return nil // polled in tick()
         }

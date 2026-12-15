@@ -77,10 +77,10 @@ def tool_runs(variant):
         )
 
 
-async def run(jobs, limit, score=None):
+async def run(jobs, limit, score=None, *, ledger=LEDGER):
     spent = (
-        sum(json.loads(line)["cost"] for line in LEDGER.read_text().splitlines())
-        if LEDGER.exists()
+        sum(json.loads(line)["cost"] for line in ledger.read_text().splitlines())
+        if ledger.exists()
         else 0
     )
     key = (
@@ -104,11 +104,12 @@ async def run(jobs, limit, score=None):
         for label, body in jobs:
             if spent >= min(0.047, limit):
                 break
+            cfg.mode = label.get("mode", "act")
             row = await trial(router, cfg, body)
             if row["cost"] is None:
                 raise RuntimeError("Missing usage")
             spent += row["cost"]
-            with LEDGER.open("a") as f:
+            with ledger.open("a") as f:
                 print(json.dumps(dict(**label, cost=row["cost"])), file=f)
             result = label | row
             if score:

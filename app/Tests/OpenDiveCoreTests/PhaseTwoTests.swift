@@ -124,6 +124,8 @@ final class IPCv11Tests: XCTestCase {
         XCTAssertEqual(MessageType.reactiveEnded, "reactive.ended")
         XCTAssertFalse(ReactiveEndReason.userOverride.wantsVerificationFrame)
         XCTAssertFalse(ReactiveEndReason.escEsc.wantsVerificationFrame)
+        XCTAssertFalse(ReactiveEndReason.sessionStop.wantsVerificationFrame)
+        XCTAssertEqual(ReactiveEndReason.sessionStop.rawValue, "session_stop")
         XCTAssertTrue(ReactiveEndReason.countReached.wantsVerificationFrame)
     }
 }
@@ -336,6 +338,22 @@ final class ReactivePolicyTests: XCTestCase {
         XCTAssertTrue(f.isStale(evidenceNs: 2_050 * ms, detection: CGPoint(x: 900, y: 900)), "key actions: whole window")
     }
 
+    /// Live arena (Final verification): at 120 fps a 6-frame window is 50 ms, so a target still fading out 60 ms after
+    /// the click was clicked again. The window covers the app's reaction time, which is wall-clock, not frame count.
+    func testStaleWindowHasWallClockFloorAtHighFrameRates() {
+        let ms: UInt64 = 1_000_000
+        XCTAssertEqual(StaleFrameFilter(frameInterval: 1.0 / 120).windowNs, StaleFrameFilter.minimumWindowNs)
+        XCTAssertEqual(StaleFrameFilter(frameInterval: 1.0 / 60).windowNs, StaleFrameFilter.minimumWindowNs, "60 fps: 6 frames ≈ the floor (unchanged)")
+        XCTAssertEqual(StaleFrameFilter(frameInterval: 1.0 / 30).windowNs, 6 * UInt64(1e9 / 30), "slow streams keep 6 frames")
+        var f = StaleFrameFilter(frameInterval: 1.0 / 120)
+        f.noteAction(atNs: 1_000 * ms, point: CGPoint(x: 100, y: 100))
+        XCTAssertTrue(f.isStale(evidenceNs: 1_080 * ms, detection: CGPoint(x: 101, y: 100)), "target lingering 80 ms is not re-clicked")
+        XCTAssertFalse(f.isStale(evidenceNs: 1_080 * ms, detection: CGPoint(x: 300, y: 100)), "a new target elsewhere still fires")
+        XCTAssertFalse(f.isStale(evidenceNs: 1_101 * ms, detection: CGPoint(x: 100, y: 100)), "persistent target re-armed after the floor")
+        XCTAssertFalse(f.reflectsLastAction(frameDisplayNs: 1_008 * ms), "freshness still one frame interval")
+        XCTAssertTrue(f.reflectsLastAction(frameDisplayNs: 1_009 * ms))
+    }
+
     func testStabilityGate() {
         var g = StabilityGate(required: 2, radius: 8)
         XCTAssertFalse(g.observe(CGPoint(x: 10, y: 10)))
@@ -424,6 +442,73 @@ final class ReactiveDetectorTests: XCTestCase {
         before.bytes.withUnsafeBytes {
             let view = BGRAView(base: $0.baseAddress!, width: before.w, height: before.h, bytesPerRow: before.bpr)
             XCTAssertNil(DiffCentroidDetector.detect(view, reference: reference, threshold: 28, minArea: 1, maxArea: 100_000))
+        }
+    }
+
+    /// Live arena (Final verification): a target plus a smaller simultaneous change elsewhere put the global centroid in
+    /// empty space between them (miss 73 px from a 50 px target). The largest connected change wins.
+    func testDiffCentroidPicksLargestChangeNotTheMidpoint() {
+        let roi = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let before = canvas([])
+        let reference = before.bytes.withUnsafeBytes {
+            LumaGrid(BGRAView(base: $0.baseAddress!, width: before.w, height: before.h, bytesPerRow: before.bpr), roi: roi, stride: 3)
+        }
+        func hit(_ squares: [(CGRect, (UInt8, UInt8, UInt8))]) -> Detection? {
+            let c = canvas(squares)
+            return c.bytes.withUnsafeBytes {
+                DiffCentroidDetector.detect(BGRAView(base: $0.baseAddress!, width: c.w, height: c.h, bytesPerRow: c.bpr),
+                                            reference: reference, threshold: 28, minArea: 50, maxArea: 100_000)
+            }
+        }
+        // Target 40×40 at (200,120) + a 15×15 change (clock / spinner) at (20,20).
+        let two = hit([(CGRect(x: 200, y: 120, width: 40, height: 40), (250, 250, 250)), (CGRect(x: 20, y: 20, width: 15, height: 15), (250, 250, 250))])
+        XCTAssertEqual(two?.point.x ?? 0, 219, accuracy: 3)
+        XCTAssertEqual(two?.point.y ?? 0, 139, accuracy: 3)
+        XCTAssertLessThanOrEqual(two?.bounds.width ?? 999, 45, "bounds are the chosen cluster's")
+        // A hollow ring is one connected change: centre of the ring, not a fragment.
+        let ring = hit([(CGRect(x: 100, y: 60, width: 60, height: 60), (250, 250, 250)), (CGRect(x: 106, y: 66, width: 48, height: 48), (100, 100, 100))])
+        XCTAssertEqual(ring?.point.x ?? 0, 129, accuracy: 3)
+        XCTAssertEqual(ring?.point.y ?? 0, 89, accuracy: 3)
+        // Area limits apply to the chosen change: the 15×15 alone is under minArea 400.
+        let small = canvas([(CGRect(x: 20, y: 20, width: 15, height: 15), (250, 250, 250))])
+        small.bytes.withUnsafeBytes {
+            XCTAssertNil(DiffCentroidDetector.detect(BGRAView(base: $0.baseAddress!, width: small.w, height: small.h, bytesPerRow: small.bpr),
+                                                     reference: reference, threshold: 28, minArea: 400, maxArea: 100_000))
+        }
+    }
+
+    /// Live arena (Final verification): after clicking a target, diff_centroid re-baselines on a frame that still shows
+    /// it; its disappearance then read as a new change and the engine clicked the empty spot. A change that only
+    /// returns the region to the pre-click reference is a reversion; a new target at the same spot is not.
+    func testDiffReversionToPreActionReference() {
+        let roi = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let target = CGRect(x: 200, y: 120, width: 30, height: 30)
+        func grid(_ c: (bytes: [UInt8], w: Int, h: Int, bpr: Int)) -> LumaGrid {
+            c.bytes.withUnsafeBytes { LumaGrid(BGRAView(base: $0.baseAddress!, width: c.w, height: c.h, bytesPerRow: c.bpr), roi: roi, stride: 3) }
+        }
+        let clean = canvas([])
+        let shown = canvas([(target, (250, 250, 250))])
+        let preAction = grid(clean)       // reference that detected the target we clicked
+        let postAction = grid(shown)      // re-baseline: the target was still on screen
+        // Target vanishes: a change vs the post-action baseline, but the region is back to the pre-action reference.
+        clean.bytes.withUnsafeBytes {
+            let view = BGRAView(base: $0.baseAddress!, width: clean.w, height: clean.h, bytesPerRow: clean.bpr)
+            let change = DiffCentroidDetector.detect(view, reference: postAction, threshold: 28, minArea: 50, maxArea: 100_000)
+            XCTAssertNotNil(change, "disappearance is a diff vs the post-action baseline")
+            XCTAssertTrue(DiffCentroidDetector.reverts(view, to: preAction, within: change!.bounds, threshold: 28))
+        }
+        // A different target at the same spot (mole from the same hole): differs from both references → real.
+        let mole = canvas([(target, (10, 10, 10))])
+        mole.bytes.withUnsafeBytes {
+            let view = BGRAView(base: $0.baseAddress!, width: mole.w, height: mole.h, bytesPerRow: mole.bpr)
+            let change = DiffCentroidDetector.detect(view, reference: grid(clean), threshold: 28, minArea: 50, maxArea: 100_000)
+            XCTAssertNotNil(change)
+            XCTAssertFalse(DiffCentroidDetector.reverts(view, to: preAction, within: change!.bounds, threshold: 28))
+        }
+        // Degenerate bounds (outside the grid) never count as a reversion.
+        shown.bytes.withUnsafeBytes {
+            let view = BGRAView(base: $0.baseAddress!, width: shown.w, height: shown.h, bytesPerRow: shown.bpr)
+            XCTAssertFalse(DiffCentroidDetector.reverts(view, to: preAction, within: CGRect(x: 900, y: 900, width: 5, height: 5), threshold: 28))
         }
     }
 

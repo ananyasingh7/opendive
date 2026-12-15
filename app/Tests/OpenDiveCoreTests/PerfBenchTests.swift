@@ -10,6 +10,8 @@ final class PerfStatsTests: XCTestCase {
         XCTAssertEqual(stats.count, 100)
         XCTAssertEqual(stats.p50, 50)
         XCTAssertEqual(stats.p95, 95)
+        XCTAssertEqual(stats.p99, 99)
+        if case .object(let fields) = stats.json { XCTAssertEqual(fields["p99"], .number(99)) } else { XCTFail("stats json is an object") }
         XCTAssertEqual(stats.mean, 50.5, accuracy: 1e-9)
         XCTAssertEqual(stats.min, 1)
         XCTAssertEqual(stats.max, 100)
@@ -19,6 +21,7 @@ final class PerfStatsTests: XCTestCase {
         XCTAssertEqual(PerfStats([9, 1, 5]).p50, 5)
         XCTAssertEqual(PerfStats([9, 1, 5]).p95, 9)
         XCTAssertEqual(PerfStats([4]).p95, 4)
+        XCTAssertEqual(PerfStats([9, 1, 5]).p99, 9)
         XCTAssertEqual(PerfStats([]).count, 0)
         XCTAssertEqual(PerfStats([]).p95, 0)
     }

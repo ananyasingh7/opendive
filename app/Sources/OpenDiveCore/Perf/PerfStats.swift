@@ -8,6 +8,8 @@ public struct PerfStats: Equatable, Sendable {
     public let mean: Double
     public let p50: Double
     public let p95: Double
+    /// Nearest-rank p99 (with n=100 it is the second-largest sample; with smaller n it equals max).
+    public let p99: Double
     public let min: Double
     public let max: Double
 
@@ -15,12 +17,13 @@ public struct PerfStats: Equatable, Sendable {
         let sorted = samples.sorted()
         count = sorted.count
         guard !sorted.isEmpty else {
-            mean = 0; p50 = 0; p95 = 0; min = 0; max = 0
+            mean = 0; p50 = 0; p95 = 0; p99 = 0; min = 0; max = 0
             return
         }
         mean = sorted.reduce(0, +) / Double(sorted.count)
         p50 = Self.percentile(sorted, 0.50)
         p95 = Self.percentile(sorted, 0.95)
+        p99 = Self.percentile(sorted, 0.99)
         min = sorted.first ?? 0
         max = sorted.last ?? 0
     }
@@ -33,7 +36,7 @@ public struct PerfStats: Equatable, Sendable {
     }
 
     public var json: JSONValue {
-        ["n": .of(count), "mean": .of(mean), "p50": .of(p50), "p95": .of(p95), "min": .of(min), "max": .of(max)]
+        ["n": .of(count), "mean": .of(mean), "p50": .of(p50), "p95": .of(p95), "p99": .of(p99), "min": .of(min), "max": .of(max)]
     }
 }
 

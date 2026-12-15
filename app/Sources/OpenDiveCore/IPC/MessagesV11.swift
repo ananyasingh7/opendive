@@ -269,14 +269,15 @@ public enum ReactiveEndReason: String, Codable, Sendable {
     case timeout
     case userOverride = "user_override"
     case escEsc = "esc_esc"
+    case sessionStop = "session_stop"
     case windowChanged = "window_changed"
     case redacted
     case blockedGuideMode = "blocked_guide_mode"
     case cancelled
     case error
 
-    /// §6.3: a verification frame (`trigger: "reactive_end"`) follows unless the user took over or stopped.
-    public var wantsVerificationFrame: Bool { self != .userOverride && self != .escEsc }
+    /// §6.3: a verification frame (`trigger: "reactive_end"`) follows unless the user took over or the session stopped.
+    public var wantsVerificationFrame: Bool { self != .userOverride && self != .escEsc && self != .sessionStop }
 }
 
 public struct ReactiveEndedPayload: Codable, Equatable, Sendable {

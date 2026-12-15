@@ -5,7 +5,8 @@ import Foundation
 import os
 
 /// Recycles raw buffers by exact byte count. Bounded: at most `maxPerSize` buffers per size and `maxRetainedBytes`
-/// in total; anything beyond that is freed normally. Buffers come back with stale contents: callers must overwrite
+/// in total. When a returned buffer does not fit, buffers of the least-recently-used *other* sizes are freed to make
+/// room (live bench: stale 1440/1024 buffers filled the cap and a new 896 size missed 200/200). Buffers come back with stale contents: callers must overwrite
 /// every byte they expose (VImageComposer.scale writes the whole destination).
 public final class BufferPool: @unchecked Sendable {
     public static let shared = BufferPool()
@@ -16,6 +17,14 @@ public final class BufferPool: @unchecked Sendable {
         var retainedBytes = 0
         var hits = 0
         var misses = 0
+        /// Per size: logical time of its last take/give (LRU eviction order).
+        var lastUse: [Int: UInt64] = [:]
+        var clock: UInt64 = 0
+
+        mutating func touch(_ size: Int) {
+            clock &+= 1
+            lastUse[size] = clock
+        }
     }
 
     public let maxPerSize: Int
@@ -31,6 +40,7 @@ public final class BufferPool: @unchecked Sendable {
 
     public func take(byteCount: Int) -> UnsafeMutableRawPointer {
         let reused: UnsafeMutableRawPointer? = state.withLockUnchecked { s in
+            s.touch(byteCount)
             guard let pointer = s.freeLists[byteCount]?.popLast() else { s.misses += 1; return nil }
             s.retainedBytes -= byteCount
             s.hits += 1
@@ -40,12 +50,24 @@ public final class BufferPool: @unchecked Sendable {
     }
 
     public func give(_ pointer: UnsafeMutableRawPointer, byteCount: Int) {
+        var evicted: [UnsafeMutableRawPointer] = []
         let kept = state.withLockUnchecked { s -> Bool in
-            guard s.freeLists[byteCount, default: []].count < maxPerSize, s.retainedBytes + byteCount <= maxRetainedBytes else { return false }
+            s.touch(byteCount)
+            guard s.freeLists[byteCount, default: []].count < maxPerSize, byteCount <= maxRetainedBytes else { return false }
+            // Make room by dropping the least-recently-used other sizes (never the size being returned).
+            while s.retainedBytes + byteCount > maxRetainedBytes {
+                guard let victim = s.freeLists.keys.filter({ $0 != byteCount && !(s.freeLists[$0]?.isEmpty ?? true) })
+                    .min(by: { s.lastUse[$0, default: 0] < s.lastUse[$1, default: 0] }),
+                      let freed = s.freeLists[victim]?.popLast() else { return false }
+                if s.freeLists[victim]?.isEmpty == true { s.freeLists[victim] = nil }
+                s.retainedBytes -= victim
+                evicted.append(freed)
+            }
             s.freeLists[byteCount, default: []].append(pointer)
             s.retainedBytes += byteCount
             return true
         }
+        evicted.forEach { $0.deallocate() } // outside the lock
         if !kept { pointer.deallocate() }
     }
 
@@ -57,7 +79,7 @@ public final class BufferPool: @unchecked Sendable {
     /// Frees everything retained (e.g. on memory pressure or session end).
     public func drain() {
         let lists = state.withLockUnchecked { s -> [Int: [UnsafeMutableRawPointer]] in
-            defer { s.freeLists = [:]; s.retainedBytes = 0 }
+            defer { s.freeLists = [:]; s.retainedBytes = 0; s.lastUse = [:] }
             return s.freeLists
         }
         for list in lists.values { list.forEach { $0.deallocate() } }

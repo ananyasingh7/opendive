@@ -92,10 +92,92 @@ public enum DiffCentroidDetector {
                 }
             }
         }
-        let area = count * s * s
-        guard count > 0, area >= minArea, area <= maxArea else { return nil }
-        return Detection(point: CGPoint(x: Double(sumX) / Double(count), y: Double(sumY) / Double(count)),
-                         bounds: CGRect(x: minX, y: minY, width: maxX - minX + s, height: maxY - minY + s), areaPx: area, score: 0)
+        guard count > 0 else { return nil }
+        // Dense change (one solid region, the common case): the global centroid is the region's centre.
+        let boxCells = ((maxX - minX) / s + 1) * ((maxY - minY) / s + 1)
+        if count * 2 >= boxCells {
+            let area = count * s * s
+            guard area >= minArea, area <= maxArea else { return nil }
+            return Detection(point: CGPoint(x: Double(sumX) / Double(count), y: Double(sumY) / Double(count)),
+                             bounds: CGRect(x: minX, y: minY, width: maxX - minX + s, height: maxY - minY + s), areaPx: area, score: 0)
+        }
+        // Sparse: several separate changes (or one hollow one). Their midpoint can be empty space (live arena: a
+        // 73 px miss on a 50 px target), so take the largest connected change.
+        return largestCluster(view, reference: reference, threshold: threshold, minArea: minArea, maxArea: maxArea,
+                              box: (c0: (minX - Int(reference.roi.minX)) / s, r0: (minY - Int(reference.roi.minY)) / s,
+                                    c1: (maxX - Int(reference.roi.minX)) / s, r1: (maxY - Int(reference.roi.minY)) / s))
+    }
+
+    /// Connected components (8-neighbourhood, bridging 1-sample gaps) over the changed grid samples inside `box`.
+    private static func largestCluster(_ view: BGRAView, reference: LumaGrid, threshold: Int, minArea: Int, maxArea: Int,
+                                       box: (c0: Int, r0: Int, c1: Int, r1: Int)) -> Detection? {
+        let s = reference.stride, cols = box.c1 - box.c0 + 1, rows = box.r1 - box.r0 + 1
+        // 0 = unchanged, 1 = changed & unvisited, 2 = visited.
+        var mask = [UInt8](repeating: 0, count: cols * rows)
+        for r in 0..<rows {
+            let gr = box.r0 + r, y = Int(reference.roi.minY) + gr * s
+            for c in 0..<cols {
+                let gc = box.c0 + c, x = Int(reference.roi.minX) + gc * s
+                if abs(view.luma(x, y) - Int(reference.samples[gr * reference.columns + gc])) > threshold { mask[r * cols + c] = 1 }
+            }
+        }
+        var best: (count: Int, sumX: Int, sumY: Int, minC: Int, minR: Int, maxC: Int, maxR: Int)?
+        var stack: [Int] = []
+        for start in 0..<mask.count where mask[start] == 1 {
+            mask[start] = 2
+            stack.append(start)
+            var n = 0, sx = 0, sy = 0, minC = Int.max, minR = Int.max, maxC = Int.min, maxR = Int.min
+            while let i = stack.popLast() {
+                let r = i / cols, c = i % cols
+                n += 1; sx += c; sy += r
+                minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
+                for dr in -2...2 {
+                    let nr = r + dr
+                    guard nr >= 0, nr < rows else { continue }
+                    for dc in -2...2 {
+                        let nc = c + dc
+                        guard nc >= 0, nc < cols, mask[nr * cols + nc] == 1 else { continue }
+                        mask[nr * cols + nc] = 2
+                        stack.append(nr * cols + nc)
+                    }
+                }
+            }
+            if n > (best?.count ?? 0) { best = (n, sx, sy, minC, minR, maxC, maxR) }
+        }
+        guard let b = best else { return nil }
+        let area = b.count * s * s
+        guard area >= minArea, area <= maxArea else { return nil }
+        let originX = Double(reference.roi.minX) + Double(box.c0 * s), originY = Double(reference.roi.minY) + Double(box.r0 * s)
+        return Detection(point: CGPoint(x: originX + Double(b.sumX * s) / Double(b.count), y: originY + Double(b.sumY * s) / Double(b.count)),
+                         bounds: CGRect(x: originX + Double(b.minC * s), y: originY + Double(b.minR * s),
+                                        width: Double((b.maxC - b.minC + 1) * s), height: Double((b.maxR - b.minR + 1) * s)),
+                         areaPx: area, score: 0)
+    }
+
+    /// True when, inside `bounds`, the frame matches `reference` again (≤10 % of grid samples differ): the change is the
+    /// screen returning to how it looked before our click (e.g. the clicked target fading out), not a new target.
+    public static func reverts(_ view: BGRAView, to reference: LumaGrid, within bounds: CGRect, threshold: Int) -> Bool {
+        let s = reference.stride
+        guard s > 0, reference.columns > 0, reference.rows > 0 else { return false }
+        let area = bounds.intersection(reference.roi)
+        guard !area.isNull, !area.isEmpty else { return false }
+        let c0 = max(0, Int(((area.minX - reference.roi.minX) / CGFloat(s)).rounded(.up)))
+        let r0 = max(0, Int(((area.minY - reference.roi.minY) / CGFloat(s)).rounded(.up)))
+        let c1 = min(reference.columns - 1, Int((area.maxX - reference.roi.minX) / CGFloat(s)))
+        let r1 = min(reference.rows - 1, Int((area.maxY - reference.roi.minY) / CGFloat(s)))
+        guard c0 <= c1, r0 <= r1 else { return false }
+        var total = 0, differing = 0
+        for r in r0...r1 {
+            let y = Int(reference.roi.minY) + r * s
+            guard y < view.height else { break }
+            for c in c0...c1 {
+                let x = Int(reference.roi.minX) + c * s
+                guard x < view.width else { break }
+                total += 1
+                if abs(view.luma(x, y) - Int(reference.samples[r * reference.columns + c])) > threshold { differing += 1 }
+            }
+        }
+        return total > 0 && differing * 10 <= total
     }
 }
 

@@ -93,9 +93,14 @@ public struct StaleFrameFilter: Sendable {
     public private(set) var lastActionNs: UInt64?
     public private(set) var lastActionPoint: CGPoint?
 
+    /// Wall-clock floor for the same-spot window: it covers the target app's reaction to our click, which does not get
+    /// faster with the capture rate. 100 ms = the tuned 6 frames at 60 fps; at 120 fps 6 frames (50 ms) re-clicked a
+    /// target still fading out 60 ms after the click (live arena, final verification).
+    public static let minimumWindowNs: UInt64 = 100_000_000
+
     public init(frameInterval: TimeInterval = 1.0 / 60, windowIntervals: UInt64 = 6, samePointRadius: CGFloat = 6) {
         frameIntervalNs = UInt64(frameInterval * 1e9)
-        windowNs = frameIntervalNs * windowIntervals
+        windowNs = max(frameIntervalNs * windowIntervals, Self.minimumWindowNs)
         self.samePointRadius = samePointRadius
     }
 

@@ -139,9 +139,19 @@ enum LiveSelfTest {
             for (nx, ny) in [(500.0, 500.0), (100.0, 900.0)] {
                 let result = await run([spec(.mouseMove, ActionArgs(x: nx, y: ny))], mapper: d.mapper)
                 let expected = d.mapper.globalPoint(nx: nx, ny: ny)
-                let actual = CGEvent(source: nil)?.location ?? .zero
-                let ok = result.status == .ok && abs(actual.x - expected.x) <= 1.5 && abs(actual.y - expected.y) <= 1.5
-                check(ok, "mouse_move display \(d.id) (\(Int(nx)),\(Int(ny))) expected=(\(Int(expected.x)),\(Int(expected.y))) actual=(\(Int(actual.x)),\(Int(actual.y)))")
+                func landed(_ p: CGPoint) -> Bool { abs(p.x - expected.x) <= 1.5 && abs(p.y - expected.y) <= 1.5 }
+                // WindowServer applies a posted move asynchronously: under load the first read can still return the
+                // previous position (live: every "actual" equalled the prior step's target). Poll up to 250 ms.
+                var actual = CGEvent(source: nil)?.location ?? .zero
+                var waitedMs = 0
+                while !landed(actual), waitedMs < 250 {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                    waitedMs += 5
+                    actual = CGEvent(source: nil)?.location ?? .zero
+                }
+                let ok = result.status == .ok && landed(actual)
+                check(ok, "mouse_move display \(d.id) (\(Int(nx)),\(Int(ny))) expected=(\(Int(expected.x)),\(Int(expected.y))) actual=(\(Int(actual.x)),\(Int(actual.y)))" +
+                      (waitedMs > 0 ? " settled after \(waitedMs) ms" : ""))
             }
         }
         CGWarpMouseCursorPosition(savedCursor)
@@ -182,7 +192,9 @@ enum LiveSelfTest {
 
         let snapshot = ax.snapshot(display: mapper, blocklist: SensitiveAppBlocklist())
         let systemWide = AXUIElementCreateSystemWide()
-        var hits = 0, misses = 0
+        // miss = mapped centre lands outside the element's live frame (a mapping bug); occluded = centre is right but
+        // another app's window (e.g. a floating Siri panel) answers the hit-test, which says nothing about mapping.
+        var hits = 0, misses = 0, occluded = 0
         for element in snapshot.elements.prefix(60) {
             guard let live = ax.liveFrame(of: element.id), element.bounds.count == 4 else { continue }
             let b = element.bounds.map(Double.init)
@@ -193,16 +205,22 @@ enum LiveSelfTest {
             if AXUIElementCopyElementAtPosition(systemWide, Float(center.x), Float(center.y), &hit) == .success, let hit {
                 AXUIElementGetPid(hit, &hitPID)
             }
-            if inside, hitPID == front.pid { hits += 1 } else {
+            if inside, hitPID == front.pid { hits += 1 } else if inside, hitPID != 0 {
+                occluded += 1
+                let owner = NSRunningApplication(processIdentifier: hitPID)?.localizedName ?? "pid \(hitPID)"
+                if occluded <= 5 { note("  occluded \(element.id) \(element.role) live=\(AppModel.describe(live)) by \(owner)") }
+            } else {
                 misses += 1
                 if misses <= 5 { note("  miss \(element.id) \(element.role) live=\(AppModel.describe(live)) center=(\(Int(center.x)),\(Int(center.y))) hitPID=\(hitPID)") }
             }
         }
-        check(hits > 0 && misses <= max(2, hits / 10), "AX round trip: \(hits) elements hit-test back into Calendar at their mapped centre, \(misses) misses (of \(snapshot.elements.count))")
+        check(hits > 0 && misses <= max(2, hits / 10),
+              "AX round trip: \(hits) elements hit-test back into Calendar at their mapped centre, \(misses) misses, \(occluded) occluded by other windows (of \(snapshot.elements.count))")
 
         guard step("3b Calendar search typing") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 3b. Phase 3 typing speed into a real third-party field (Calendar search; cleared afterwards).
-        await calendarSearchTyping(pid: front.pid, snapshot: snapshot, mapper: mapper, check: check) { actions, mapper, speed in
+        await calendarSearchTyping(pid: front.pid, snapshot: snapshot, mapper: mapper, check: check, note: note,
+                                   resnapshot: { ax.snapshot(display: mapper, blocklist: SensitiveAppBlocklist()) }) { actions, mapper, speed in
             await run(actions, mapper: mapper, speed: speed)
         }
 
@@ -262,11 +280,8 @@ enum LiveSelfTest {
         func prepare(_ initial: String) async -> Bool {
             field.stringValue = initial
             recorder.value = nil
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.makeFirstResponder(field)
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            return NSApp.isActive && window.isKeyWindow
+            // Keyboard input only once OpenDive is verifiably frontmost: a fixed wait once typed a trial into Chrome.
+            return await KeyboardFocusGuard.acquire(window, responder: field)
         }
 
         // Real keystrokes: the 78-char sample is non-ASCII (never pasted below 80), the 25-char one is under the Fastest
@@ -280,6 +295,11 @@ enum LiveSelfTest {
                 var exact = 0, submitted = 0, worst = "", ms: [Int] = []
                 for _ in 0..<3 {
                     let ready = await prepare("")
+                    guard ready else {
+                        ms.append(-1)
+                        worst = "<input skipped: OpenDive not frontmost>"
+                        continue
+                    }
                     let started = Date()
                     let result = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])),
                                             spec(.typeText, ActionArgs(text: text, submit: true))], mapper, speed)
@@ -304,21 +324,27 @@ enum LiveSelfTest {
         let originalTypes = NSPasteboard.general.pasteboardItems?.first?.types.map(\.rawValue) ?? []
         for (label, text, speed) in [("fastest 45-char ASCII", String(repeating: "paste-me ", count: 5), SpeedMode.fastest),
                                      ("normal 120-char", String(repeating: "long paste text ", count: 7) + "end", SpeedMode.normal)] {
-            let ready = await prepare("")
+            guard await prepare("") else {
+                check(false, "paste \(label): input skipped, OpenDive not frontmost")
+                continue
+            }
             let started = Date()
             let result = await run([spec(.typeText, ActionArgs(text: text))], mapper, speed)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             try? await Task.sleep(nanoseconds: 500_000_000) // past the 250 ms clipboard restore
             let restored = NSPasteboard.general.string(forType: .string) == original
                 && (NSPasteboard.general.pasteboardItems?.first?.types.map(\.rawValue) ?? []) == originalTypes
-            check(ready && result.status == .ok && field.stringValue == text && restored,
+            check(result.status == .ok && field.stringValue == text && restored,
                   "paste \(label): exact=\(field.stringValue == text) in \(ms) ms, clipboard restored=\(restored)")
         }
-        let ready = await prepare("stale text")
-        let result = await run([spec(.typeText, ActionArgs(text: "Fresh", clearFirst: true))], mapper, .normal)
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        check(ready && result.status == .ok && field.stringValue == "Fresh",
-              "type_text clear_first: field=\"\(field.stringValue)\" status=\(result.status.rawValue)")
+        if await prepare("stale text") {
+            let result = await run([spec(.typeText, ActionArgs(text: "Fresh", clearFirst: true))], mapper, .normal)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            check(result.status == .ok && field.stringValue == "Fresh",
+                  "type_text clear_first: field=\"\(field.stringValue)\" status=\(result.status.rawValue)")
+        } else {
+            check(false, "type_text clear_first: input skipped, OpenDive not frontmost")
+        }
         let bad = await run([spec(.keyPress, ActionArgs(keys: ["right+right+down"]))], mapper, .normal)
         check(bad.status == .error && (bad.error ?? "").contains("Multiple non-modifier keys"),
               "key_press right+right+down rejected: status=\(bad.status.rawValue) error=\(bad.error ?? "-")")
@@ -434,8 +460,10 @@ extension LiveSelfTest {
             check(pad.doubleClicks == 5, "double-click \(speed.rawValue): \(pad.doubleClicks)/5 recognized (clickCount==2), singles=\(pad.singleClicks)")
 
             field.stringValue = ""
-            window.makeFirstResponder(field)
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard await KeyboardFocusGuard.acquire(window, responder: field) else {
+                check(false, "key_press repeat 20 \(speed.rawValue): input skipped, OpenDive not frontmost")
+                continue
+            }
             let keys = await run([spec(.keyPress, ActionArgs(keys: ["x"], repeat: 20))], mapper, speed)
             try? await Task.sleep(nanoseconds: 250_000_000)
             check(keys.status == .ok && field.stringValue == String(repeating: "x", count: 20),
@@ -476,15 +504,34 @@ extension LiveSelfTest {
     /// type_text into Calendar's search field (harmless UI state; cleared afterwards): proves Phase 3 typing speed is
     /// lossless in a real third-party AppKit text field, read back through AX.
     fileprivate static func calendarSearchTyping(
-        pid: pid_t, snapshot: AXSnapshot, mapper: CoordinateMapper, check: (Bool, String) -> Void,
+        pid: pid_t, snapshot: AXSnapshot, mapper: CoordinateMapper, check: (Bool, String) -> Void, note: (String) -> Void,
+        resnapshot: () -> AXSnapshot,
         run: (_ actions: [ActionSpec], _ mapper: CoordinateMapper, _ speed: SpeedMode) async -> ActionResultPayload
     ) async {
         func spec(_ tool: ActionTool, _ args: ActionArgs) -> ActionSpec {
             ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
         }
-        guard let search = snapshot.elements.first(where: {
-            ($0.role == "AXSearchField" || $0.role == "AXTextField") && ($0.label ?? "").lowercased().contains("search")
-        }), search.bounds.count == 4 else {
+        func center(_ element: AXElementInfo) -> ActionSpec {
+            let b = element.bounds.map(Double.init)
+            return spec(.mouseClick, ActionArgs(x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2))
+        }
+        func searchField(in snap: AXSnapshot) -> AXElementInfo? {
+            snap.elements.first(where: {
+                $0.bounds.count == 4 && ($0.role == "AXSearchField" ||
+                    ($0.role == "AXTextField" && ($0.label ?? "").lowercased().contains("search")))
+            })
+        }
+        var found = searchField(in: snapshot)
+        // Newer Calendar collapses search behind a toolbar "Search" button; expanding it is harmless UI state.
+        if found == nil, let button = snapshot.elements.first(where: {
+            $0.role == "AXButton" && ($0.label ?? "").lowercased() == "search" && $0.bounds.count == 4
+        }) {
+            _ = await run([center(button)], mapper, .normal)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            found = searchField(in: resnapshot())
+            note("Calendar search was collapsed behind \(button.id) AXButton \"Search\"; expanded → field \(found.map { "\($0.id) \($0.role)" } ?? "still missing")")
+        }
+        guard let search = found else {
             check(false, "Calendar search field not found in AX snapshot")
             return
         }
@@ -498,22 +545,32 @@ extension LiveSelfTest {
             guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &value) == .success else { return nil }
             return value as? String
         }
-        let b = search.bounds.map(Double.init)
-        let click = spec(.mouseClick, ActionArgs(x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2))
+        let click = center(search)
         for (text, speed) in [("quick brown fox 1234 xyzq", SpeedMode.normal), ("quick brown fox 1234 xyzq", .fastest),
                               ("Lunch @ 12:30? ~$15 (50% off) {ok} [x] <y> a_b+c=d|e/f; \"q\" 'r' - cafe", .fastest)] {
             _ = await run([click], mapper, .normal)
             try? await Task.sleep(nanoseconds: 300_000_000)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                check(false, "Calendar search type_text: input skipped, Calendar is no longer frontmost")
+                return
+            }
             let started = Date()
             let result = await run([spec(.typeText, ActionArgs(text: text, clearFirst: true))], mapper, speed)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             try? await Task.sleep(nanoseconds: 400_000_000)
             let value = focusedValue()
+            // On a miss, also read the search field itself (focus may have moved to results) and name the path used.
+            let path = InputPolicy.shouldPaste(text, speed: speed) ? "paste" : "typed"
+            let fieldValue = value == text ? nil : searchField(in: resnapshot())?.value
             check(result.status == .ok && value == text,
-                  "Calendar search type_text \(speed.rawValue) \(text.count) chars in \(ms) ms: exact=\(value == text)" +
-                  (value == text ? "" : " got=\"\(value ?? "nil")\""))
+                  "Calendar search type_text \(speed.rawValue) \(text.count) chars (\(path)) in \(ms) ms: exact=\(value == text)" +
+                  (value == text ? "" : " got=\"\(value ?? "nil")\" field=\"\(fieldValue ?? "nil")\" status=\(result.status.rawValue)"))
         }
-        // Clean up: clear the field and leave search.
+        // Clean up: clear the field and leave search (only into Calendar).
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            check(false, "Calendar search cleanup skipped: Calendar is no longer frontmost")
+            return
+        }
         _ = await run([spec(.keyPress, ActionArgs(keys: ["cmd", "a"])), spec(.keyPress, ActionArgs(keys: ["delete"])),
                        spec(.keyPress, ActionArgs(keys: ["escape"]))], mapper, .normal)
         try? await Task.sleep(nanoseconds: 300_000_000)

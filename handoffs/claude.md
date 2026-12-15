@@ -27,7 +27,7 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 236/236 unit tests pass (Phase 4), live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 240/240 unit tests pass (Final Live Verification, 2026-12-15), signed release bundle passes `--v11-integration` 23/23 against the real daemon, `--live-selftest` 30/30 and the full `--perf-bench` incl. all 5 reactive modes at 100 % (see the Final Live Verification Scoreboard at the end). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
@@ -325,7 +325,7 @@
   15. **SPEC §4.3 AX budget.** The app now uses 45 ms (was 25 ms), ranks inputs first, and includes popover and sheet windows. Without this, Calendar popover fields and Messages' compose field were cut off. *Proposal:* update SPEC §4.3 to "≤50 ms" (the cap stays at 120 elements). `daemon/` and the wire format are unaffected.
   16. **Performance hill-climb proposals P-A…P-E** (post-action frame piggyback, `include_ax`/ROI zoom, reactive reflex engine messages, settle de-duplication): see `## Performance Hill-Climb Baseline & Plan` → "IPC contract proposals" at the end of this file.
   17. **IPC v1.1 app-side interpretations (Phase 2, implemented):** see `## Phase 2 Hill-Climb (IPC v1.1) — Before/After` → "Contract notes" at the end of this file (displayTime semantics, quiet-window definition, ROI AX bounds, `include_ax:false` masking, reactive reason mapping, SPEC §5 pacing change).
-  18. **[Phase 4] `reactive.ended` reason on session stop.** The contract's JSON enum for `reactive.ended.reason` does **not** list `session_stop`. However, its prose ("unless `reason` is `session_stop` …"), `daemon/` (`ReactiveEnded.reason` accepts it) and the daemon's `reactive.cancel` reasons all do. The app follows the JSON enum byte-for-byte: on session stop it sends `reason: "cancelled", error: "session_stop"` and no verification frame. The daemon handles `session.stop` separately, so nothing breaks. *Proposal:* add `session_stop` to the `reactive.ended` enum in `docs/IPC_CONTRACT.md`; the app would then send it (one-line change in `AppModel.stopSession`).
+  18. **[Phase 4] `reactive.ended` reason on session stop.** The contract's JSON enum for `reactive.ended.reason` does **not** list `session_stop`. However, its prose ("unless `reason` is `session_stop` …"), `daemon/` (`ReactiveEnded.reason` accepts it) and the daemon's `reactive.cancel` reasons all do. The app follows the JSON enum byte-for-byte: on session stop it sends `reason: "cancelled", error: "session_stop"` and no verification frame. The daemon handles `session.stop` separately, so nothing breaks. *Proposal:* add `session_stop` to the `reactive.ended` enum in `docs/IPC_CONTRACT.md`; the app would then send it (one-line change in `AppModel.stopSession`). **RESOLVED (2026-12-15):** the Orchestrator added it to the contract; the app now has `ReactiveEndReason.sessionStop` and `stopSession` sends `reason: "session_stop"` (no `error`, no verification frame). `ReactiveWireDaemonTests` round-trip it through the daemon's strict `protocol.parse`.
 
 - **Notes for Next Session / Integrator:**
   - **Layout.**
@@ -921,7 +921,82 @@ The "before" hot-path numbers come from the same bench run on the Phase 3 code b
 
 ### Pending: needs the user at the Mac (SecurityAgent dismissed)
 1. `./scripts/bundle.sh release` (Terminal Local Signing).
-2. `--v11-integration`: now 24 checks, including the dry-run reactive turn.
+2. `--v11-integration`: now 23 checks (correction: the earlier "24" was a miscount; 9 of the 23 are new), including the dry-run reactive turn.
 3. `--live-selftest`: Phase 3 pacing and typing verification, now gated.
 4. `--perf-bench`: live `encode.jpeg_engine`; pool p99 on real frames; 5-mode arena.
 5. Read `output_latency_ms` and `tap_frames` from the audio flight-recorder events on AirPods to decide whether the echo tail or tap size can safely shrink.
+
+---
+
+## Final Live Verification Scoreboard (2026-12-15, signed release bundle, SecurityAgent gone)
+
+Signed with **Terminal Local Signing**; `codesign --verify --strict build/OpenDive.app` OK after every rebuild. `swift build` 0 warnings, `swift test` **240/240** (+4 vs Phase 4). Every live run used an isolated `OPENDIVE_LOG_DIR` in the scratchpad (deleted afterwards). The user was actively using the Mac during part of the runs; failures caused by that are called out below, not hidden.
+
+### Suites on the final bundle
+| Suite | Result |
+|---|---|
+| `--v11-integration` vs real unmodified `opendive-daemon` | **23/23 PASS**: all 4 capabilities in READY and `session.start`; ROI frame correlated; pushed `post_action` frame accepted (settle 70.8 ms); Turn 2 `reactive_click` dry run: `reactive.start` color_blob accepted, `reactive.ended` timeout after 1502 ms with **0 CGEvents**, `reactive_end` verification frame (91 KB, compose 7.2 ms) accepted, daemon matched the run, tool result plus image reached the next LLM round |
+| `--live-selftest` | **30/30** (repeat run 29/30; see "Intermittent" below) |
+| `--perf-bench` (full, 190 s) | complete; numbers below; **0 keyboard actions while a foreign app was frontmost** (flight-log audit) |
+
+### Pacing and actions (live, p50 / p95 / p99 ms)
+| Row | Value |
+|---|---|
+| Normal click, start→mouseDown in app | **81.7 / 88.2 / 91.7** (target ~75–85 ✓) |
+| Normal click, execute | 89.6 / 91.6 / 92.4 |
+| Fastest click, start→mouseDown | 16.1 / 16.6 / 16.6 (OS floor: raw CGEvent 16.0) |
+| Normal / Fastest key_press, start→keyDown | 15.7 / 15.9 |
+| type_text Normal 25 chars | 174 ms (7.0 ms/char), 25/25 delivered |
+| type_text Fastest 25 chars | 81 ms (3.2 ms/char), 25/25 delivered |
+| 45 chars: Normal typed / Fastest **pasted** | 318 / **131** ms (paste crossover confirmed) |
+| Self-test type_text Normal / Fastest, 25 and 78 chars ×3 | 247–253 / 129–131 ms; 620–633 / 302–304 ms; all exact |
+| Paste 45-char Fastest / 120-char Normal | 130 / 130 ms, exact, **clipboard restored** |
+| Calendar search (third-party field, read back via AX) | typed 25 Normal 232 ms, typed 25 Fastest 127 ms, **pasted 70 Fastest 170 ms**, all exact; cleared afterwards |
+| AX round trip in Calendar | 60/60 hit-test back, 0 misses |
+
+### VideoToolbox / encode (live 2560×1440 frames, n=100, p50 / p95 / p99 ms, bytes)
+| Row | Value | BufferPool (these 100 frames) |
+|---|---|---|
+| VT 1024 q65 (scale+encode) | **2.30 / 2.53 / 2.65**, 88.3 KB | **200 hits / 0 misses** |
+| ImageIO 1024 q65 | 2.89 / 3.19 / 3.28, 87.7 KB | 199 / 1 |
+| VT 896 q60 | 2.16 / 2.40 / 2.43, 71.6 KB | 200 / 0 |
+| VT 768 q65 | 2.00 / 2.17 / 2.20, 56.0 KB | 200 / 0 |
+| ROI centre-half 1024 / small button 768 | 1.08 / 0.28 ms, 56.2 / 4.5 KB | |
+| Production parallel pipeline Fastest 1024 q70 | 3.56 / 5.73 / 6.73 ms (legacy sequential 13.7) | |
+| Retained pool memory | 14.4–15.8 MB (cap 16 MB) | |
+
+### Reactive arena (all hit 100 %, p50 / p95 ms)
+| Driver / mode | Hits | Reaction | Clicks/min |
+|---|---|---|---|
+| reactive_engine color_blob single / color_cued / small 16 px | 20/20 each | 17.1 / 26.7; 17.9 / 32.2; 20.5 / 27.4 | 3293 / 3046 / 3102 bound |
+| reactive_engine color_blob rapid_sequential | 40/40 | 22.1 / 29.0 | **2413 observed** |
+| reflex_direct rapid_sequential | 40/40 | 19.2 / 29.8 | 2416 observed |
+| executor_fastest rapid_sequential | 40/40 | 32.1 / 32.9 | 1804 observed |
+| **diff_centroid** | **12/12** | 20.1 / 28.4 | 2830 bound |
+| **template_match** | **12/12** | 22.3 / 33.4 | 2610 bound |
+| **text_match (Vision)** | **12/12** | 29.2 / 91.9 | 1656 bound |
+| **ax_appear** | **12/12** | 18.0 / 45.0 | 3772 bound |
+Extra clicks per target: **0 on-target, 0 off-target** in every mode. Stability across repeats on the final engine: 144/144 over 3 arena-only runs, text_match max ≤ 95 ms.
+
+### Audio (static, this Mac)
+Input 48 kHz, 13.75 ms total; output 44.1 kHz, **137.7 ms** output latency → `TTSEchoGate.effectiveTail` = max(0.3, 0.138 + 0.15) = 0.30 s (unchanged). Mic tap and chunk are both 32 ms.
+
+### Real issues found live, and fixed (each re-tested and re-signed)
+1. **Reactive double-click on a lingering target (template_match 6/12, ax_appear 9/12).** The stale-frame window was 6 frame intervals, only 50 ms at the arena's 120 fps, so a target still visible 60 ms after the click got clicked again. Fix: `StaleFrameFilter.minimumWindowNs` = 100 ms wall-clock floor (60 fps behaviour unchanged). Test: `testStaleWindowHasWallClockFloorAtHighFrameRates`.
+2. **diff_centroid clicked where a target had just disappeared (6/12).** After a click it re-baselined on a frame that still showed the target, so the disappearance read as a new change. Fix: keep the pre-click reference; a change that only reverts to it (`DiffCentroidDetector.reverts`) is absorbed into the baseline, while a new target at the same spot still fires. Flight event `reactive/diff.reverted`. Test: `testDiffReversionToPreActionReference`.
+3. **diff_centroid missed by 73 px when two changes happened at once (11/12).** The global centroid fell in empty space. Fix: sparse changes are split into 8-connected clusters (bridging 1-sample gaps) and the largest wins; a dense single change keeps the old alloc-free path (offline full-frame 0.94 ms p50, noise-level vs 0.89). Test: `testDiffCentroidPicksLargestChangeNotTheMidpoint`.
+4. **text_match occasional ~1 s reactions (3 of 5 runs).** `offer()` is latest-frame-wins and drops frames during a ~12 ms Vision scan; on a then-static screen the target frame waited for an unrelated repaint. A frame arriving inside the 15 Hz throttle was likewise never read. Fix: `tick()` processes a newer undelivered frame, and re-scans a throttled frame once allowed. Counters are seeded at start, so only frames after start are examined (as before; otherwise template_match clicked its own basis). Slow Vision scans (> 150 ms) are flight-recorded as `reactive/text.scan_slow`; none occurred.
+5. **BufferPool missed 200/200 at a new frame size live.** Stale 1440/1024 buffers filled the 16 MB cap. Fix: LRU eviction of other sizes when a returned buffer does not fit (buffers larger than the cap are still never kept). Live: 199–200/200 hits per size. Tests: `testNewSizeEvictsLeastRecentlyUsedSizes`, updated `testBoundsPerSizeAndTotal`.
+6. **SAFETY: the self-test typed into the user's Chrome once.** In the first trial, ⌘A + "the quick brown fox jumps" + Return went to Google Chrome at 09:46:06 local, 2026-12-15, because a fixed 400 ms activation wait was not enough under cooperative activation. Fix: new `KeyboardFocusGuard` (`Sources/OpenDiveApp/App/KeyboardFocusGuard.swift`) re-requests activation every 250 ms for up to 3 s and requires the system-frontmost pid = OpenDive and our window key. Every keyboard step in `--live-selftest` and `--perf-bench` (key/typing/paste loops, re-checked per iteration) skips input otherwise; Calendar steps require Calendar frontmost. Refusals are flight-recorded (`selftest/keyboard_focus.refused`). After the fix the guard twice refused while Messages was frontmost and correctly skipped the input. **User: please check Chrome for stray input at that time. An earlier self-test run at about 08:57 local had a Normal-78 failure that also fits leaked keystrokes; its log was overwritten, so it cannot be audited.**
+
+### Test-harness fixes (no product change)
+- Calendar now hides search behind a toolbar "Search" button; the self-test expands it.
+- AX round trip separates mapping misses from elements **occluded** by another app's window (a floating Siri AI panel covered Calendar's toolbar).
+- `mouse_move` check polls up to 250 ms for WindowServer to apply the move (under load it read the previous position).
+- Modes arena: bench window must be frontmost per mode; template basis hidden 30 ms after start; per-trial `reaction_ms_by_trial`, `miss_dx_dy_w_h`, extra-click counts in the JSON.
+- `PerfStats.p99` added (JSON + notes); VT/ImageIO rows report live pool hits/misses.
+- Contract alignment: `ReactiveEndReason.sessionStop` (Proposal 18 resolved).
+
+### Intermittent, not fixed
+- **Calendar search paste (Fastest 70 chars): 1 failure in 9 runs.** All input went to Calendar while it was frontmost and the executor reported `ok`, but the field was empty and the search field had collapsed. Likely Calendar collapses an empty search field between ⌘A/Delete and the slightly later ⌘V. The typed rows start about 7 ms after Delete and never hit this. This is Calendar-specific; the paste path is otherwise verified (scratch field and 8 of 9 Calendar runs).
+- Runs taken while the user was interacting (HID idle 1–11 s) produced `user_override` / focus refusals in the arena and self-test. That is the intended behaviour of the guards.

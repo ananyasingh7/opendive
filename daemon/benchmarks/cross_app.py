@@ -62,10 +62,13 @@ def scene(app, title, rows):
     return meta, data.getvalue()
 
 
-def cases():
-    from benchmarks.fixtures import fixture
+def cases(calendar_case=None):
+    if calendar_case is None:
+        from benchmarks.fixtures import fixture
 
-    goal, calendar, _ = fixture(width=1024, q=65)
+        goal, calendar, _ = fixture(width=1024, q=65)
+    else:
+        goal, calendar = calendar_case
     event = scene(
         "Calendar",
         "New Event or Reminder",

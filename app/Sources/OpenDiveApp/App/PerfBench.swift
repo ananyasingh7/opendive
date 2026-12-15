@@ -315,6 +315,7 @@ enum PerfBench {
             for hardware in [false, true] {
                 FrameComposer.useHardwareJPEG = hardware
                 var times: [Double] = [], bytes = 0
+                let poolBefore = BufferPool.shared.stats
                 for _ in 0..<n {
                     let t0 = perfNowNs()
                     guard let prepared = FrameComposer.prepare(frame: frame, region: region, maxEdge: edgeValue) else { break }
@@ -322,7 +323,12 @@ enum PerfBench {
                     times.append(perfMs(t0, perfNowNs()))
                     bytes = data?.count ?? 0
                 }
-                board.add("encode.jpeg_engine", "\(hardware ? "videotoolbox" : "imageio")_\(edgeValue)_q\(quality) (scale+encode)", times, note: kb(bytes))
+                let pool = BufferPool.shared.stats
+                let stats = PerfStats(times)
+                // Live pooled path: p99 + BufferPool hits/misses for exactly these n frames (Phase 4 pool on real frames).
+                board.add("encode.jpeg_engine", "\(hardware ? "videotoolbox" : "imageio")_\(edgeValue)_q\(quality) (scale+encode)", times,
+                          note: String(format: "%@; p99 %.3f ms; pool hits %d misses %d retained %.1f MB", kb(bytes), stats.p99,
+                                       pool.hits - poolBefore.hits, pool.misses - poolBefore.misses, Double(pool.retainedBytes) / 1_048_576))
             }
         }
         FrameComposer.useHardwareJPEG = true
@@ -717,9 +723,11 @@ enum PerfBench {
                 if let down = await bench.waitMouseDown(timeout: 0.5) { clickArrive.append(perfMs(t0, down.ns)) }
                 bench.noteSyntheticCursor()
             }
-            bench.focusCanvas()
+            // Keys only while the bench window verifiably owns the keyboard (never into the user's frontmost app).
+            let keyboard = await bench.acquireKeyboard()
+            if !keyboard { board.notes.append("actions/\(speed.rawValue): keyboard rows skipped, bench window could not become key") }
             for _ in 0..<iterations {
-                guard !bench.userInterrupted() else { break }
+                guard keyboard, !bench.userInterrupted(), bench.ownsKeyboard else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.keyPress, ActionArgs(keys: ["a"]), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -729,7 +737,7 @@ enum PerfBench {
             var typing: [Double] = [], perChar: [Double] = [], delivered = 0
             let text = "the quick brown fox jumps"
             for _ in 0..<5 {
-                guard !bench.userInterrupted() else { break }
+                guard keyboard, !bench.userInterrupted(), bench.ownsKeyboard else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.typeText, ActionArgs(text: text), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -753,7 +761,7 @@ enum PerfBench {
             var pasteMs: [Double] = []
             let long = String(repeating: "abcde fghi", count: 5)[...].prefix(45)
             for _ in 0..<5 {
-                guard !bench.userInterrupted() else { break }
+                guard keyboard, !bench.userInterrupted(), bench.ownsKeyboard else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.typeText, ActionArgs(text: String(long)), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -1048,6 +1056,11 @@ enum PerfBench {
         var out: [JSONValue] = []
         for run in runs {
             guard !bench.userInterrupted() else { break }
+            // ax_appear searches the frontmost app and every mode clicks into the bench: it must be frontmost.
+            guard await bench.acquireKeyboard() else {
+                board.notes.append("arena.modes/\(run.name): skipped, bench window could not become frontmost")
+                continue
+            }
             ended.withLock { $0 = nil }
             bench.clearTargets()
             var signature = run.signature
@@ -1064,40 +1077,60 @@ enum PerfBench {
             guard case .success(let limits) = ReactiveLimits.validate(start, mode: .act) else { continue }
             reactive.start(ReactiveTargetEngine.Context(start: start, limits: limits, viewport: viewport, displayID: display.id,
                                                         blocklist: SensitiveAppBlocklist(), maskSecureFields: false, secureRects: []))
-            try? await Task.sleep(nanoseconds: 150_000_000) // template captured / diff baseline / AX observer armed
             if run.mode == .templateMatch {
+                // begin() captures the template from the latest frame within ~1 ms of start(); then hide the basis at
+                // once, or any repaint in the next 150 ms (other activity on this display) gets the basis clicked.
+                try? await Task.sleep(nanoseconds: 30_000_000)
                 bench.clearTargets()
-                try? await Task.sleep(nanoseconds: 150_000_000)
             }
+            try? await Task.sleep(nanoseconds: 150_000_000) // diff baseline / AX observer armed / basis gone
             var reaction: [Double] = [], hits = 0, attempts = 0
+            // Extra clicks per trial beyond the first: on the (still visible) target vs where it used to be.
+            var extraOnTarget = 0, extraOffTarget = 0, previous: CGRect?, missOffsets: [JSONValue] = []
+            func tallyExtras() {
+                guard let rect = previous else { return }
+                for down in bench.recordedMouseDowns.dropFirst() {
+                    if rect.insetBy(dx: -2, dy: -2).contains(down.global) { extraOnTarget += 1 } else { extraOffTarget += 1 }
+                }
+            }
             for _ in 0..<trials {
                 guard !bench.userInterrupted() else {
                     reactive.abort(.userOverride)
                     break
                 }
                 try? await Task.sleep(nanoseconds: UInt64.random(in: 300_000_000...600_000_000))
+                tallyExtras()
                 bench.resetEvents()
                 let target = bench.spawn(run.kind, size: run.size)
+                previous = target.rect
                 attempts += 1
                 guard let down = await bench.waitMouseDown(timeout: 1.5) else { continue }
                 bench.noteSyntheticCursor()
                 reaction.append(perfMs(target.shownNs, down.ns))
-                if target.rect.insetBy(dx: -2, dy: -2).contains(down.global) { hits += 1 }
+                if target.rect.insetBy(dx: -2, dy: -2).contains(down.global) { hits += 1 } else {
+                    // Where a miss landed relative to the target (diagnoses detector offsets vs foreign changes).
+                    missOffsets.append(.array([.of(Double(Int(down.global.x - target.rect.midX))), .of(Double(Int(down.global.y - target.rect.midY))),
+                                               .of(Double(Int(target.rect.width))), .of(Double(Int(target.rect.height)))]))
+                }
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 bench.clearTargets()
             }
             bench.clearTargets()
             for _ in 0..<60 where ended.withLock({ $0 }) == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+            tallyExtras()
             if ended.withLock({ $0 }) == nil { reactive.abort(.cancelled) }
             for _ in 0..<60 where ended.withLock({ $0 }) == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
             let summary = ended.withLock { $0 }
             let accuracy = attempts > 0 ? Double(hits) / Double(attempts) * 100 : 0
             let mean = PerfStats(reaction).mean
             board.add("arena.modes", "reactive_engine/\(run.name) reaction", reaction,
-                      note: String(format: "hit %.0f%% (%d/%d), %.0f clicks/min bound; engine %@ actions=%d stale=%d content→post p50=%.1f ms",
+                      note: String(format: "hit %.0f%% (%d/%d), %.0f clicks/min bound; engine %@ actions=%d stale=%d content→post p50=%.1f ms; extra clicks on-target=%d off-target=%d",
                                    accuracy, hits, attempts, mean > 0 ? 60_000 / mean : 0, summary?.reason.rawValue ?? "?",
-                                   summary?.actions ?? 0, summary?.staleRejected ?? 0, summary?.reactionP50Ms ?? 0))
+                                   summary?.actions ?? 0, summary?.staleRejected ?? 0, summary?.reactionP50Ms ?? 0, extraOnTarget, extraOffTarget))
             out.append(["driver": "reactive_engine", "mode": .string(run.name), "reaction": PerfStats(reaction).json, "hits": .of(hits),
+                        "extra_clicks_on_target": .of(extraOnTarget), "extra_clicks_off_target": .of(extraOffTarget),
+                        "miss_dx_dy_w_h": .array(missOffsets),
+                        "reaction_ms_by_trial": .array(reaction.map { .of(($0 * 10).rounded() / 10) }),
                         "attempts": .of(attempts), "accuracy_pct": .of(accuracy), "engine_reason": .of(summary?.reason.rawValue),
                         "engine_actions": .of(summary?.actions), "engine_stale_rejected": .of(summary?.staleRejected),
                         "engine_reaction_p50_ms": .of(summary?.reactionP50Ms)])
@@ -1282,11 +1315,11 @@ final class BenchWindow {
         return window.isVisible
     }
 
-    func focusCanvas() {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(canvas)
-    }
+    /// Focus the canvas and wait until the system agrees OpenDive is frontmost with this window key.
+    func acquireKeyboard() async -> Bool { await KeyboardFocusGuard.acquire(window, responder: canvas) }
+
+    /// Re-checked before every keyboard action: the user may have clicked another app mid-loop.
+    var ownsKeyboard: Bool { KeyboardFocusGuard.ownsKeyboard(window) }
 
     private static func cg(_ c: BGRAColor) -> CGColor {
         CGColor(srgbRed: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: 1)
@@ -1422,6 +1455,9 @@ final class BenchWindow {
         CATransaction.commit()
         CATransaction.flush()
     }
+
+    /// Every mouseDown since the last `resetEvents()` (arena: extra clicks the engine posted on one target).
+    var recordedMouseDowns: [MouseDown] { mouseDowns }
 
     func resetEvents() {
         mouseDowns.removeAll()

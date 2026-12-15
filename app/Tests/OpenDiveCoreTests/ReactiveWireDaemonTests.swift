@@ -91,7 +91,7 @@ print(json.dumps({"validated": validated, "outgoing": outgoing, "capabilities": 
                                                        payload: ReactiveEventPayload(reactiveId: rid, actions: 3, lastReactionMs: 21.43, staleRejected: 1))))
         out.append(("event_no_reaction", try EnvelopeCodec.encode(type: MessageType.reactiveEvent,
                                                                    payload: ReactiveEventPayload(reactiveId: rid, actions: 0, lastReactionMs: nil, staleRejected: 0))))
-        let reasons: [ReactiveEndReason] = [.done, .countReached, .absentTimeout, .timeout, .userOverride, .escEsc, .windowChanged,
+        let reasons: [ReactiveEndReason] = [.done, .countReached, .absentTimeout, .timeout, .userOverride, .escEsc, .sessionStop, .windowChanged,
                                             .redacted, .blockedGuideMode, .cancelled, .error]
         for reason in reasons {
             // Whole-number doubles (elapsed 1500.0 → `1500`) must still satisfy strict float fields.

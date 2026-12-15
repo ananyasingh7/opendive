@@ -35,9 +35,34 @@ final class BufferPoolTests: XCTestCase {
         XCTAssertEqual(pool.stats.retainedBytes, 6000, "only maxPerSize kept")
         let big = pool.take(byteCount: 8000)
         pool.give(big, byteCount: 8000)
-        XCTAssertEqual(pool.stats.retainedBytes, 6000, "total cap respected")
+        XCTAssertEqual(pool.stats.retainedBytes, 8000, "total cap respected: the stale 3000s made room for the size in use")
+        let huge = pool.take(byteCount: 20_000)
+        pool.give(huge, byteCount: 20_000)
+        XCTAssertEqual(pool.stats.retainedBytes, 8000, "a buffer larger than the whole cap is never kept")
         pool.drain()
         XCTAssertEqual(pool.stats.retainedBytes, 0)
+    }
+
+    /// Live bench (Final verification): retained buffers of earlier frame sizes filled the 16 MB cap, so a new size
+    /// (896 px after 1440/1024) missed 200/200 times. The least-recently-used sizes now make room.
+    func testNewSizeEvictsLeastRecentlyUsedSizes() {
+        let pool = BufferPool(maxPerSize: 2, maxRetainedBytes: 10_000)
+        let a = (0..<2).map { _ in pool.take(byteCount: 3000) } // oldest size
+        a.forEach { pool.give($0, byteCount: 3000) }
+        let b = pool.take(byteCount: 4000)
+        pool.give(b, byteCount: 4000)
+        XCTAssertEqual(pool.stats.retainedBytes, 10_000)
+        pool.give(pool.take(byteCount: 4000), byteCount: 4000) // b recently used; hit
+        let before = pool.stats
+        for _ in 0..<5 { pool.give(pool.take(byteCount: 5000), byteCount: 5000) } // new size, steady state
+        let after = pool.stats
+        XCTAssertEqual(after.misses - before.misses, 1, "only the first take of the new size allocates")
+        XCTAssertEqual(after.hits - before.hits, 4)
+        XCTAssertLessThanOrEqual(after.retainedBytes, 10_000)
+        let reused = pool.take(byteCount: 4000) // recently used size survived; the oldest (3000) was evicted
+        XCTAssertEqual(pool.stats.hits - after.hits, 1)
+        pool.give(reused, byteCount: 4000)
+        pool.drain()
     }
 
     func testAlignment() {

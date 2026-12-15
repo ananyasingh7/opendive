@@ -195,7 +195,7 @@ final class AppModel: ObservableObject {
         Flight.rec("session", "stop", ["reason": .string(reason), "from_state": .string(sessionState.rawValue),
                                        "notify_daemon": .bool(notifyDaemon)])
         executor.abortCurrentBatch()
-        reactive.abort(reason == "esc_esc" ? .escEsc : .cancelled, error: "session_stop")
+        reactive.abort(reason == "esc_esc" ? .escEsc : .sessionStop)
         audio.stopPlayback()
         if notifyDaemon { client.send(MessageType.sessionStop, SessionReasonPayload(reason: reason)) }
         pendingStart = false
@@ -958,7 +958,7 @@ final class AppModel: ObservableObject {
                 self.reactiveArmed = false
                 self.updateTapArming()
                 // Fresh verification evidence unless the user took over or the session is ending.
-                if ended.reason.wantsVerificationFrame, ended.error != "session_stop", self.sessionState.isActive {
+                if ended.reason.wantsVerificationFrame, self.sessionState.isActive {
                     self.dispatchFrame(FrameRequest(trigger: .reactiveEnd, maxEdge: nil, quality: nil))
                 }
             }

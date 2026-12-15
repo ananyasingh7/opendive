@@ -7,6 +7,7 @@
 ---
 
 ## Mission Checklist
+- [x] Phase 4 Finder rename, synthetic reactive and Guide planning trials, static-click controls and headless verification
 - [x] Phase 3 mode-specific slim tool schemas, paired eight-paradigm benchmark, voice warmup, speculative decoding and streaming Kokoro
 - [x] Phase 2 transport, negotiated IPC v1.1, grouped AX, ROI zoom, reactive loop delegation and before/after measurements
 - [x] Scaffold `daemon/` as a `uv`-managed Python 3.12+ package (`pyproject.toml`, `opendive-daemon` CLI entrypoint)
@@ -31,9 +32,9 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Phase 3 daemon complete.** See [Phase 3 Scoreboard](#phase-3-scoreboard-before-vs-after). Native reaction time and sustained clicks/min remain to be measured with the running app.
+- **Phase 4 daemon complete.** See [Phase 4 Final Scoreboard](#phase-4-final-scoreboard). Headless planning only. Claude owns the live arena.
 - **Status:** `IMPLEMENTED_AND_TESTED`
-- **Last Verified Command:** `uv run --project daemon pytest` passed all 219 tests in 14.88 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 39 files.
+- **Last Verified Command:** `uv run --project daemon pytest` passed all 235 tests in 15.24 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 41 files.
 
 ## Contract Proposals / Blockers for Orchestrator
 
@@ -594,3 +595,19 @@ uv run python -m benchmarks.voice --clips benchmarks/phase3_clips.json --speed f
 The paired voice replay ran the same module via `uv run python` and subprocesses with the current Python interpreter. For the old side only, a temporary package under daemon/benchmarks used `git show defab97:daemon/src/opendive_daemon/<module>.py` for __init__, protocol, worker and voice on PYTHONPATH. The replay deleted the temporary package on exit. Raw local outputs are ignored.
 
 Final verification used `uv run ruff format src tests benchmarks`, `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` from daemon/ (39 clean files). From the root, `export PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache'` then `uv run --project daemon pytest` passed all 219 tests in 14.88 s. `git diff --check -- daemon handoffs/codex.md` passed. Existing prompt assertions now check the compact wording, both coordinate conversions and the fresh-observation rule.
+
+## Phase 4 Final Scoreboard
+
+Headless DeepSeek planning on generated images and AX data only. No screen capture, native input, window interaction or execution of returned calls. The Calendar sidebar was generated locally to avoid downloading the Phase 3 public fixture.
+
+| First-turn plans | Complete run before final tuning | Latest two trials per case, combined |
+|---|---:|---:|
+| Cross-app, 18 tasks | 29/36 | 36/36 |
+| Reactive + Guide + static controls + Finder | 19/20 | 20/20 |
+
+- Finder improved from Phase 3's 1/2 to 2/2 in both full suites. The miss selected the correct row but omitted Return. A unique matched Finder row plus explicit select, rename and Return intent now pins both steps together. Input fell from 2,971 to 2,955 tokens.
+- All five modes passed 2/2 each on the latest versions. Checked exact mode, signature, region, click, count, timeout and stop count. Visible date and button controls used ordinary clicks 4/4. Guide passed 4/4 with highlight or paired arrow and callout, including geometry and IPC serialization. Matched AX centers fixed raw pixel arrows. Additional hints distinguish template from search area, preserve count and ROI, remove timing words from labels and reduce redundant focus calls.
+- The combined results include targeted reruns, not an independent clean sweep. Cross-app retained 24 trials and replaced 12 for six changed cases. Planning retained 16 and replaced four for two changed cases. The blue-target task is shared. Offline rescoring checked current request byte counts and hit rules. Cross-app median input was 2,950 tokens, TTFT 402.79 ms and first complete tool 587.97 ms. Results measure planner output only.
+- OpenRouter reported **$0.018393656 for 135 responses**. One additional request failed with a TLS alert before headers and returned no billing information. A new connection completed the suite. Live checks stopped with headroom under the $0.02 cap.
+- From daemon/ ran `uv run --offline --with pillow python -m benchmarks.reactive_plan --live` with `--cross --seed 625 --reps 2` and `--seed 870 --reps 2`. Reran with `--only diff_centroid react allow send draft scroll recovery --reps 2 --seed 281`, then `--only recovery --reps 2 --seed 519`. Earlier pilots used seeds 1703, 214 and 705. Local files are benchmarks/phase4_*.jsonl. Use `uv run --offline python -m benchmarks.reactive_plan --report benchmarks/phase4_verify.jsonl` for the single planning run.
+- With UV_OFFLINE=1 and PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache', `uv run --project daemon pytest` passed 235 tests in 15.24 s. From daemon/ `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` passed for 41 files. No contract change.
