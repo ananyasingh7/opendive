@@ -17,7 +17,10 @@ public final class HardwareJPEGEncoder: @unchecked Sendable {
     public static let shared = HardwareJPEGEncoder()
 
     private let lock = NSLock()
-    private var sessions: [String: VTCompressionSession] = [:]
+    /// Keyed by `width << 32 | height` (no per-frame String building).
+    private var sessions: [Int: VTCompressionSession] = [:]
+    private var sessionQuality: [Int: Int] = [:]
+    private static let pixelBufferAttributes = [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary
     /// Whether the last created session reported hardware acceleration.
     public private(set) var lastSessionIsHardware: Bool?
 
@@ -26,7 +29,7 @@ public final class HardwareJPEGEncoder: @unchecked Sendable {
     }
 
     private func session(width: Int, height: Int) -> VTCompressionSession? {
-        let key = "\(width)x\(height)"
+        let key = width << 32 | height
         if let cached = sessions[key] { return cached }
         var session: VTCompressionSession?
         let spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
@@ -52,11 +55,14 @@ public final class HardwareJPEGEncoder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let session = session(width: bitmap.width, height: bitmap.height) else { return nil }
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: Double(min(max(quality, 1), 100)) / 100))
+        let key = bitmap.width << 32 | bitmap.height, q = min(max(quality, 1), 100)
+        if sessionQuality[key] != q { // property set (and its NSNumber) only when the quality changes
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: Double(q) / 100))
+            sessionQuality[key] = q
+        }
         var pixelBuffer: CVPixelBuffer?
-        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()]
         guard CVPixelBufferCreateWithBytes(nil, bitmap.width, bitmap.height, kCVPixelFormatType_32BGRA, bitmap.data, bitmap.rowBytes,
-                                           nil, nil, attrs as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+                                           nil, nil, Self.pixelBufferAttributes, &pixelBuffer) == kCVReturnSuccess,
               let pixelBuffer else { return nil }
         var output: Data?
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: pixelBuffer, presentationTimeStamp: .zero, duration: .invalid,

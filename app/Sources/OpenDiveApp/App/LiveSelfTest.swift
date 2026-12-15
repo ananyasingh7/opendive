@@ -96,6 +96,16 @@ enum LiveSelfTest {
             return false
         }
         // Flight recorder on for the run (use `open --env OPENDIVE_LOG_DIR=<dir>` to keep it out of the real logs).
+        // Pre-flight + per-step guard: a system authentication dialog aborts the run before any further input.
+        let gate = LiveInputGate.harness
+        gate.reset()
+        func step(_ name: String) -> Bool {
+            guard !gate.clear(name) else { return true }
+            check(false, gate.abortReason ?? "ABORTED before \(name)")
+            Flight.rec("selftest", "aborted.protected_ui", ["step": .string(name)])
+            return false
+        }
+        guard step("pre-flight") else { return false }
         FlightRecorder.app.isEnabled = true
         Flight.rec("selftest", "start", ["report": .string(request.reportPath)])
         Flight.rec("selftest", "secret_probe", payload: SessionConfigUpdatePayload(openrouterApiKey: "sk-or-selftest-DO-NOT-WRITE"),
@@ -110,6 +120,11 @@ enum LiveSelfTest {
         }
 
         func run(_ actions: [ActionSpec], mapper: CoordinateMapper, speed: SpeedMode = .fastest) async -> ActionResultPayload {
+            // Every batch of every sub-check passes the gate (sub-checks call this closure many times).
+            guard gate.clear("batch \(actions.map(\.tool.rawValue).joined(separator: ","))") else {
+                return ActionResultPayload(actionId: actions.first?.actionId ?? "", batchId: nil, status: .error, completedCount: 0,
+                                           elapsedMs: 0, error: gate.abortReason)
+            }
             let payload = ActionExecutePayload(batchId: UUID().uuidString.lowercased(), speed: speed, stopOnUiChange: false,
                                                actions: actions)
             return await executor.execute(payload, mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -118,6 +133,7 @@ enum LiveSelfTest {
             ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
         }
 
+        guard step("1 mouse_move mapping") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 1. Pointer mapping on every display (negative origins included): mouse_move → real cursor position.
         for d in displays {
             for (nx, ny) in [(500.0, 500.0), (100.0, 900.0)] {
@@ -130,23 +146,27 @@ enum LiveSelfTest {
         }
         CGWarpMouseCursorPosition(savedCursor)
 
+        guard step("1b typing") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 1b. type_text through the real executor into a native AppKit field in OpenDive's own scratch window (safe: no
         // other app's data). A ⌘ chord right before typing proves modifier flags never leak into the text.
         await typingChecks(mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero), check: check) { actions, mapper, speed in
             await run(actions, mapper: mapper, speed: speed)
         }
 
+        guard step("1c click pacing") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 1c. Phase 2 pacing: clicks, double-clicks and repeated key_press on native controls, Normal and Fastest.
         await clickChecks(check: check) { actions, mapper, speed in
             await run(actions, mapper: mapper, speed: speed)
         }
 
+        guard step("2 focus_app") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 2. focus_app through the real executor.
         let focus = await run([spec(.focusApp, ActionArgs(appName: "Calendar"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))
         try? await Task.sleep(nanoseconds: 600_000_000)
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
         check(focus.status == .ok && frontBundle == "com.apple.iCal", "focus_app Calendar status=\(focus.status.rawValue) frontmost=\(frontBundle) \(focus.elapsedMs)ms")
 
+        guard step("3 AX round trip") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 3. Capture geometry for Calendar's window + AX element round trip (AX frame → 0..1000 → global → hit-test).
         guard let front = DisplayCatalog.frontmostWindow(),
               let displayID = DisplayCatalog.displayID(containing: front.bounds, in: displays),
@@ -180,6 +200,7 @@ enum LiveSelfTest {
         }
         check(hits > 0 && misses <= max(2, hits / 10), "AX round trip: \(hits) elements hit-test back into Calendar at their mapped centre, \(misses) misses (of \(snapshot.elements.count))")
 
+        guard step("3b Calendar search typing") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 3b. Phase 3 typing speed into a real third-party field (Calendar search; cleared afterwards).
         await calendarSearchTyping(pid: front.pid, snapshot: snapshot, mapper: mapper, check: check) { actions, mapper, speed in
             await run(actions, mapper: mapper, speed: speed)
@@ -193,6 +214,7 @@ enum LiveSelfTest {
                   "⌘N → keyCode \(chord.keyCode.map(String.init) ?? "-") + command; Calendar menu item for ⌘N: \(item ?? "none")")
         }
 
+        guard step("5 AX survey") else { return finish(failures: failures, previousApp: previousApp, note: note) }
         // 5. Read-only AX survey of what the model gets as element_ids in Calendar and Messages (no input posted).
         surveyAX(app: "Calendar", ax: ax, displays: displays, note: note)
         let messages = await run([spec(.focusApp, ActionArgs(appName: "Messages"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))

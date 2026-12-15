@@ -121,7 +121,10 @@ async def test_completion_must_wait_for_observation(calls):
         await capture(s, 2, "Calendar")
         await asyncio.wait_for(task, 2)
         assert len(requests) == 2
-        assert "Never call task_complete" in requests[0]["messages"][0]["content"]
+        prompt = requests[0]["messages"][0]["content"]
+        assert "task_complete for direct answers or verified results" in prompt
+        assert "Never combine either with input" in prompt
+        assert "After actions inspect fresh evidence" in prompt
         assert base64.b64encode(b"Calendar").decode() in str(
             requests[1]["messages"][-1]
         )

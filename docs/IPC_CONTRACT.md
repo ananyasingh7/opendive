@@ -400,7 +400,7 @@ Emitted once when the loop terminates; unless `reason` is `session_stop` or `use
 ```json
 {
   "reactive_id": "<uuid>",
-  "reason": "done | count_reached | absent_timeout | timeout | user_override | esc_esc | window_changed | redacted | blocked_guide_mode | cancelled | error",
+  "reason": "done | count_reached | absent_timeout | timeout | user_override | esc_esc | window_changed | redacted | blocked_guide_mode | cancelled | session_stop | error",
   "actions": 30,
   "misses": 0,
   "stale_rejected": 4,

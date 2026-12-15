@@ -7,21 +7,28 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Owned BGRX bitmap (top-left origin) produced by `VImageComposer.scale`.
+/// Owned BGRX bitmap (top-left origin) produced by `VImageComposer.scale`. Its storage comes from (and returns to) a
+/// `BufferPool`, so steady-state frames of the same size reuse memory instead of mmap + zero-fill each time. Pooled
+/// storage holds stale pixels: whoever creates the bitmap must overwrite all of it.
 public final class ScaledBitmap: @unchecked Sendable {
     public let width: Int
     public let height: Int
     public let rowBytes: Int
     public let data: UnsafeMutableRawPointer
+    private let pool: BufferPool?
 
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, pool: BufferPool? = .shared) {
         self.width = width
         self.height = height
         rowBytes = width * 4
-        data = UnsafeMutableRawPointer.allocate(byteCount: rowBytes * height, alignment: 64)
+        self.pool = pool
+        let byteCount = rowBytes * height
+        data = pool?.take(byteCount: byteCount) ?? UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: BufferPool.alignment)
     }
 
-    deinit { data.deallocate() }
+    deinit {
+        if let pool { pool.give(data, byteCount: rowBytes * height) } else { data.deallocate() }
+    }
 
     public var size: CGSize { CGSize(width: width, height: height) }
 
@@ -81,10 +88,11 @@ public enum VImageComposer {
     }
 
     /// Crops `crop` (top-left-origin pixels, clipped to the buffer) and scales it to `size` in one vImage pass.
-    public static func scale(_ view: BGRAView, crop: CGRect, to size: CGSize) -> ScaledBitmap? {
+    /// Every destination pixel is written, which is what makes pooled (stale) storage safe to hand out.
+    public static func scale(_ view: BGRAView, crop: CGRect, to size: CGSize, pool: BufferPool? = .shared) -> ScaledBitmap? {
         let c = crop.integral.intersection(view.bounds)
         guard !c.isNull, c.width >= 1, c.height >= 1, size.width >= 1, size.height >= 1 else { return nil }
-        let out = ScaledBitmap(width: Int(size.width), height: Int(size.height))
+        let out = ScaledBitmap(width: Int(size.width), height: Int(size.height), pool: pool)
         var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: view.base) + Int(c.minY) * view.bytesPerRow + Int(c.minX) * 4,
                                 height: vImagePixelCount(c.height), width: vImagePixelCount(c.width), rowBytes: view.bytesPerRow)
         var dst = vImage_Buffer(data: out.data, height: vImagePixelCount(out.height), width: vImagePixelCount(out.width), rowBytes: out.rowBytes)
@@ -92,7 +100,15 @@ public enum VImageComposer {
         if Int(c.width) == out.width, Int(c.height) == out.height {
             error = vImageCopyBuffer(&src, &dst, 4, vImage_Flags(kvImageNoFlags))
         } else {
-            error = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            // vImage would malloc + free its own temp buffer on every call; hand it a pooled one instead.
+            let tempSize = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageGetTempBufferSize))
+            if tempSize > 0, let pool {
+                let temp = pool.take(byteCount: tempSize)
+                error = vImageScale_ARGB8888(&src, &dst, temp, vImage_Flags(kvImageNoFlags))
+                pool.give(temp, byteCount: tempSize)
+            } else {
+                error = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            }
         }
         return error == kvImageNoError ? out : nil
     }

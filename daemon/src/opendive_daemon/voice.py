@@ -88,7 +88,32 @@ class Worker:
         )
         self.ready = await self.read() == b"ready"
 
+    async def stream(self, data):
+        """Drain all TTS frames even when playback is cancelled mid-sentence."""
+        queue = asyncio.Queue()
+
+        async def receive():
+            try:
+                while chunk := await self.read():
+                    queue.put_nowait(chunk)
+            except WORKER_FAILURES as exc:
+                queue.put_nowait(exc)
+            finally:
+                queue.put_nowait(None)
+
+        async with self.lock:
+            if self.pending:
+                await asyncio.shield(self.pending)
+            self.proc.stdin.write(struct.pack("!I", len(data)) + data)
+            self.pending = asyncio.create_task(receive())
+            while (chunk := await queue.get()) is not None:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
     async def infer(self, data):
+        if self.kind == "tts":
+            return b"".join([chunk async for chunk in self.stream(data)])
         async with self.lock:
             # Drain a cancelled sentence before sending the next one.
             if self.pending:
@@ -179,6 +204,8 @@ class Voice:
         self.queue = asyncio.Queue(maxsize=BUFFER_CHUNKS)
         self.listener = self.speaker = self.recognition = None
         self.recognizing_audio = b""
+        self.generation = 0
+        self.preview = None
         self.phrases = asyncio.Queue()
         self.tail = ""
         self.seq = 0
@@ -338,6 +365,24 @@ class Voice:
         if not self.listener or self.listener.done():
             self.listener = asyncio.create_task(self.listen())
 
+    def invalidate_preview(self):
+        self.generation += 1
+        if self.preview:
+            self.preview.cancel()
+            self.preview = None
+            self.recorder.event("whisper.discard", generation=self.generation - 1)
+
+    async def speculate(self, audio, generation):
+        # Only transcribe() can publish a result. A cancelled worker read
+        # drains on its own before the next input is written.
+        try:
+            async with asyncio.timeout(30):
+                text = await self.models["stt"].infer(audio)
+            return text if generation == self.generation else None
+        except WORKER_FAILURES:
+            self.recorder.event("whisper.speculation_failed", generation=generation)
+            return None
+
     async def listen(self):
         vad = self.models["vad"]
         onset = None
@@ -363,6 +408,7 @@ class Voice:
                         prob = struct.unpack("!f", await vad.infer(pcm))[0]
                     except WORKER_FAILURES as exc:
                         await self.failure("vad", "inference", exc)
+                        self.invalidate_preview()
                         self.endpoint = Endpoint()
                 now = monotonic()
                 if self.recorder.enabled:
@@ -387,11 +433,32 @@ class Voice:
                         is_speaking=prob >= THRESHOLD,
                     )
                     self.last_level = max(now - 1 / 30, self.last_level + 1 / 30)
+            # Speech resumption invalidates even a completed preview. Be
+            # conservative about quiet phonemes and noisy final syllables.
+            if self.preview and (ptt or prob >= THRESHOLD / 2 or rms > 0.025):
+                self.invalidate_preview()
             starting = not self.endpoint.audio
             active = self.session.state in (State.THINKING, State.ACTING)
             trigger, audio = self.endpoint.feed(
                 pcm, prob, rms, end, ptt, active=active, speed=self.session.cfg.speed
             )
+            lead_ms = 384 if self.session.cfg.speed == "fastest" else 416
+            if (
+                not ptt
+                and self.endpoint.silence == lead_ms
+                and self.models["stt"].ready
+                and self.preview is None
+                and prob < THRESHOLD / 2
+                and rms <= 0.025
+            ):
+                snapshot = (pending_audio + bytes(self.endpoint.audio))[-32000 * 60 :]
+                self.generation += 1
+                self.recorder.event(
+                    "whisper.speculate", generation=self.generation, silence_ms=lead_ms
+                )
+                self.preview = asyncio.create_task(
+                    self.speculate(snapshot, self.generation)
+                )
             if trigger or (ptt and starting and pcm):
                 onset = (
                     monotonic() - (0.352 if active else 0.192)
@@ -439,6 +506,7 @@ class Voice:
                         pending_audio_ms=len(pending_audio) // 32,
                         path=clip,
                     )
+                preview, self.preview = self.preview, None
                 self.recognition = asyncio.create_task(
                     self.transcribe(
                         self.recognizing_audio,
@@ -446,6 +514,7 @@ class Voice:
                         onset=onset,
                         prefix=prefix,
                         clip=clip,
+                        preview=preview,
                     )
                 )
                 self.recognition.add_done_callback(self.clear_audio)
@@ -457,7 +526,9 @@ class Voice:
         if task is self.recognition:
             self.recognizing_audio = b""
 
-    async def transcribe(self, audio, *, ptt=False, onset=None, prefix="", clip=None):
+    async def transcribe(
+        self, audio, *, ptt=False, onset=None, prefix="", clip=None, preview=None
+    ):
         if clip is None:
             clip = self.recorder.clip(
                 audio, "user", ptt=ptt, duration_ms=len(audio) // 32
@@ -470,11 +541,33 @@ class Voice:
         start = monotonic()
         try:
             async with asyncio.timeout(30):
-                text = (await self.models["stt"].infer(audio)).decode().strip()
+                result = await preview if preview is not None else None
+                if result and result.strip():
+                    self.recorder.event("whisper.reuse", generation=self.generation)
+                else:
+                    result = await self.models["stt"].infer(audio)
+                text = result.decode().strip()
         except WORKER_FAILURES as exc:
             await self.failure("stt", "transcription", exc)
             await self.interim("Transcription failed. Retry local models.")
             return
+        # Fastest can endpoint inside a natural pause. If the recognition
+        # ends in a dangling phrase, retain the original audio through the
+        # normal short-utterance window. A fresh onset cancels this task and
+        # re-decodes both segments together before publishing anything.
+        if not ptt and self.session.cfg.speed == "fastest" and text:
+            fragment = re.search(
+                r"\b(?:on|at|for|from|to|with|and|the|called|named|saying)$",
+                words(text),
+            )
+            if fragment or any(self.endpoint.recent):
+                hold = max(0, start + 0.512 - monotonic())
+                self.recorder.event(
+                    "whisper.hold",
+                    delay_ms=round(hold * 1000),
+                    reason="fragment" if fragment else "resumed",
+                )
+                await asyncio.sleep(hold)
         latency = int((monotonic() - start) * 1000)
         self.recorder.event(
             "whisper.final", text=text, latency_ms=latency, path=clip, ptt=ptt
@@ -542,6 +635,14 @@ class Voice:
         if not self.speaker or self.speaker.done():
             self.speaker = asyncio.create_task(self.play())
 
+    async def chunks(self, model, text):
+        payload = json.dumps([self.session.cfg.voice, text]).encode()
+        if hasattr(model, "stream"):
+            async for data in model.stream(payload):
+                yield data
+        else:
+            yield await model.infer(payload)
+
     async def play(self):
         model = self.models["tts"]
         while True:
@@ -551,17 +652,48 @@ class Voice:
             start = monotonic()
             self.recorder.event("tts.start", text=text, voice=self.session.cfg.voice)
             LOG.info("tts.start text=%r", self.session.safe(text))
+            audio = bytearray()
+            first_ms = None
+            skipped = False
             try:
-                data = await model.infer(
-                    json.dumps([self.session.cfg.voice, text]).encode()
-                )
+                async for chunk in self.chunks(model, text):
+                    if not chunk:
+                        continue
+                    audio.extend(chunk)
+                    if (
+                        skipped
+                        or self.endpoint.audio
+                        or (self.recognition and not self.recognition.done())
+                    ):
+                        skipped = True
+                        continue
+                    if first_ms is None:
+                        self.reset()
+                        first_ms = round((monotonic() - start) * 1000, 3)
+                        self.spoken.append((0, words(text)))
+                    self.playback_until = (
+                        max(monotonic(), self.playback_until) + len(chunk) / 96000
+                    )
+                    self.spoken[-1] = (self.playback_until, words(text))
+                    for i in range(0, len(chunk), 9600):
+                        await self.session.binary_out(
+                            pack(
+                                TTS,
+                                int(i + 9600 >= len(chunk)),
+                                self.seq,
+                                chunk[i : i + 9600],
+                            )
+                        )
+                        self.seq = (self.seq + 1) % 65536
+                        await asyncio.sleep(0)
             except WORKER_FAILURES as exc:
                 return await self.failure("tts", "synthesis", exc)
             synthesis_ms = int((monotonic() - start) * 1000)
-            if not data:
+            if not audio:
                 self.recorder.event("tts.empty", text=text, latency_ms=synthesis_ms)
                 LOG.warning("tts.empty")
                 continue
+            data = bytes(audio)
             clip = self.recorder.clip(
                 data,
                 "tts",
@@ -569,27 +701,12 @@ class Voice:
                 latency_ms=synthesis_ms,
                 audio_ms=len(data) // 96,
             )
-            # PCM is mono float32 at 24 kHz. WebSocket writes finish far
-            # sooner than speaker playback. Accumulate queued durations.
-            if self.endpoint.audio or (
-                self.recognition and not self.recognition.done()
-            ):
+            if skipped:
                 self.recorder.event("tts.skipped", reason="user_speaking", path=clip)
-                LOG.info("tts.skipped reason=user_speaking")
                 continue
-            self.reset()
-            self.playback_until = (
-                max(monotonic(), self.playback_until) + len(data) / 96000
-            )
-            self.spoken.append((self.playback_until, words(text)))
-            for i in range(0, len(data), 9600):
-                await self.session.binary_out(
-                    pack(TTS, int(i + 9600 >= len(data)), self.seq, data[i : i + 9600])
-                )
-                self.seq = (self.seq + 1) % 65536
-                await asyncio.sleep(0)
             self.recorder.event(
                 "tts.end",
+                ttfa_ms=first_ms,
                 text=text,
                 path=clip,
                 latency_ms=synthesis_ms,
@@ -623,6 +740,7 @@ class Voice:
             self.reset_vad = True
 
     def reset(self):
+        self.invalidate_preview()
         self.levels.clear()
         self.reset_vad = True
         for task in (self.listener, self.recognition):

@@ -1,5 +1,5 @@
 // ABOUTME: Pixel detectors for the reactive reflex engine on raw BGRA buffers: colour blob (with area bounds),
-// ABOUTME: diff centroid against a reference grid, and coarse grayscale template matching (SAD with early exit).
+// ABOUTME: diff centroid against a reference grid, and pyramid grayscale template matching with reusable scratch memory.
 
 import CoreGraphics
 import Foundation
@@ -143,74 +143,77 @@ public struct TemplateMatcher: Sendable {
         sourceSize = area.size
     }
 
-    /// Lowest-SAD placement of `level` with origins inside `origins` (buffer pixels, stepped by the level factor).
-    private func search(_ view: BGRAView, level: Level, origins: CGRect, limit: Int) -> (x: Int, y: Int, sad: Int)? {
-        search(view, level: level, origins: origins, limit: limit, keep: 1).first
-    }
+    typealias Placement = (x: Int, y: Int, sad: Int)
 
-    /// Up to `keep` best placements, at least one template apart (non-maximum suppression).
-    private func search(_ view: BGRAView, level: Level, origins: CGRect, limit: Int, keep: Int) -> [(x: Int, y: Int, sad: Int)] {
+    /// Up to `keep` best placements of `level` with origins inside `origins` (buffer pixels, stepped by the level
+    /// factor), at least half a template apart (non-maximum suppression), best first, written into `scratch.top`.
+    private func search(_ view: BGRAView, level: Level, origins: CGRect, limit: Int, keep: Int, scratch: DetectorScratch) {
+        scratch.top.removeAll(keepingCapacity: true)
         let f = level.factor
         let bounds = view.bounds
         let minX = max(0, Int(origins.minX)), minY = max(0, Int(origins.minY))
         let maxX = min(Int(bounds.width) - level.width * f, Int(origins.maxX))
         let maxY = min(Int(bounds.height) - level.height * f, Int(origins.maxY))
-        guard maxX >= minX, maxY >= minY else { return [] }
-        // Luma of every sample the search touches, once (coarse grid of the search window).
+        guard maxX >= minX, maxY >= minY else { return }
+        // Luma of every sample the search touches, once (coarse grid of the search window), in reused scratch memory.
         let cols = (maxX - minX) / f + level.width, rows = (maxY - minY) / f + level.height
-        var grid = [UInt8](repeating: 0, count: cols * rows)
+        let g = scratch.grid(count: cols * rows)
+        let lastX = Int(bounds.width) - 1, lastY = Int(bounds.height) - 1
         for y in 0..<rows {
-            for x in 0..<cols {
-                grid[y * cols + x] = UInt8(clamping: view.luma(min(Int(bounds.width) - 1, minX + x * f), min(Int(bounds.height) - 1, minY + y * f)))
-            }
+            let sy = min(lastY, minY + y * f)
+            for x in 0..<cols { g[y * cols + x] = UInt8(clamping: view.luma(min(lastX, minX + x * f), sy)) }
         }
-        var top: [(x: Int, y: Int, sad: Int)] = []
         var cutoff = limit + 1 // SAD a placement must beat to enter `top`
         let separation = max(level.width, level.height) * f / 2
-        grid.withUnsafeBufferPointer { g in
-            level.pixels.withUnsafeBufferPointer { t in
-                for oy in 0...((maxY - minY) / f) {
-                    for ox in 0...((maxX - minX) / f) {
-                        var sad = 0
-                        var ty = 0
-                        while ty < level.height, sad < cutoff {
-                            let grow = (oy + ty) * cols + ox, trow = ty * level.width
-                            for tx in 0..<level.width { sad += abs(Int(g[grow + tx]) - Int(t[trow + tx])) }
-                            ty += 1
-                        }
-                        guard sad < cutoff else { continue }
-                        let x = minX + ox * f, y = minY + oy * f
-                        if let near = top.firstIndex(where: { abs($0.x - x) < separation && abs($0.y - y) < separation }) {
-                            if sad < top[near].sad { top[near] = (x, y, sad) }
-                        } else {
-                            top.append((x, y, sad))
-                        }
-                        top.sort { $0.sad < $1.sad }
-                        if top.count > keep { top.removeLast() }
-                        if top.count == keep { cutoff = top[keep - 1].sad }
+        level.pixels.withUnsafeBufferPointer { t in
+            for oy in 0...((maxY - minY) / f) {
+                for ox in 0...((maxX - minX) / f) {
+                    var sad = 0
+                    var ty = 0
+                    while ty < level.height, sad < cutoff {
+                        let grow = (oy + ty) * cols + ox, trow = ty * level.width
+                        for tx in 0..<level.width { sad += abs(Int(g[grow + tx]) - Int(t[trow + tx])) }
+                        ty += 1
                     }
+                    guard sad < cutoff else { continue }
+                    let x = minX + ox * f, y = minY + oy * f
+                    if let near = scratch.top.firstIndex(where: { abs($0.x - x) < separation && abs($0.y - y) < separation }) {
+                        if sad < scratch.top[near].sad { scratch.top[near] = (x, y, sad) }
+                    } else {
+                        scratch.top.append((x, y, sad))
+                    }
+                    scratch.top.sort { $0.sad < $1.sad }
+                    if scratch.top.count > keep { scratch.top.removeLast() }
+                    if scratch.top.count == keep { cutoff = scratch.top[keep - 1].sad }
                 }
             }
         }
-        return top
     }
 
-    /// Best match inside `roi` whose mean absolute luma difference is ≤ `maxMeanDiff` (0..255).
-    public func detect(_ view: BGRAView, roi: CGRect, maxMeanDiff: Int) -> Detection? {
+    /// Best match inside `roi` whose mean absolute luma difference is ≤ `maxMeanDiff` (0..255). Pass a long-lived
+    /// `scratch` (one per detecting queue) to make repeated calls allocation-free.
+    public func detect(_ view: BGRAView, roi: CGRect, maxMeanDiff: Int, scratch: DetectorScratch? = nil) -> Detection? {
+        let scratch = scratch ?? DetectorScratch()
         let area = roi.intersection(view.bounds).integral
         guard !area.isNull, area.width >= sourceSize.width, area.height >= sourceSize.height else { return nil }
         let origins = CGRect(x: area.minX, y: area.minY, width: area.width - sourceSize.width, height: area.height - sourceSize.height)
         // Scout: generous limit (coarse sampling blurs edges), keep 8 candidates.
-        let candidates = search(view, level: scout, origins: origins, limit: 2 * maxMeanDiff * scout.width * scout.height, keep: 8)
-        guard !candidates.isEmpty else { return nil }
-        func refine(_ c: (x: Int, y: Int, sad: Int), from step: Int, level: Level) -> (x: Int, y: Int, sad: Int)? {
+        search(view, level: scout, origins: origins, limit: 2 * maxMeanDiff * scout.width * scout.height, keep: 8, scratch: scratch)
+        guard !scratch.top.isEmpty else { return nil }
+        scratch.candidates.removeAll(keepingCapacity: true)
+        scratch.candidates.append(contentsOf: scratch.top)
+        func refine(_ c: Placement, from step: Int, level: Level) -> Placement? {
             // ±2 steps: a coarse optimum can sit almost two steps from the true one (sampling phase).
             let s = CGFloat(2 * step)
             let window = CGRect(x: CGFloat(c.x) - s, y: CGFloat(c.y) - s, width: 2 * s, height: 2 * s)
                 .intersection(origins.insetBy(dx: -0.5, dy: -0.5))
-            return search(view, level: level, origins: window, limit: Int.max / 4)
+            search(view, level: level, origins: window, limit: Int.max / 4, keep: 1, scratch: scratch)
+            return scratch.top.first
         }
-        let coarseBest = candidates.compactMap { refine($0, from: scout.factor, level: coarse) }.min { $0.sad < $1.sad }
+        var coarseBest: Placement?
+        for candidate in scratch.candidates {
+            if let r = refine(candidate, from: scout.factor, level: coarse), r.sad < coarseBest?.sad ?? .max { coarseBest = r }
+        }
         guard let rough = coarseBest, rough.sad <= maxMeanDiff * coarse.width * coarse.height else { return nil }
         let refined = refine(rough, from: coarse.factor, level: fine) ?? rough
         let score = Double(refined.sad) / Double(fine.width * fine.height)
@@ -218,5 +221,35 @@ public struct TemplateMatcher: Sendable {
         let bounds = CGRect(origin: CGPoint(x: refined.x, y: refined.y), size: sourceSize)
         return Detection(point: CGPoint(x: bounds.midX, y: bounds.midY), bounds: bounds,
                          areaPx: Int(sourceSize.width * sourceSize.height), score: score)
+    }
+}
+
+/// Reusable per-queue working memory for `TemplateMatcher.detect`: the luma search grid (grown, never shrunk) and the
+/// candidate lists. Not thread-safe: own one per serial detection queue.
+public final class DetectorScratch: @unchecked Sendable {
+    private var storage: UnsafeMutablePointer<UInt8>
+    public private(set) var capacity: Int
+    /// Times the grid had to grow (stays flat in steady state).
+    public private(set) var growths = 0
+    var top: [TemplateMatcher.Placement] = []
+    var candidates: [TemplateMatcher.Placement] = []
+
+    public init(initialCapacity: Int = 64 * 1024) {
+        capacity = max(1, initialCapacity)
+        storage = .allocate(capacity: capacity)
+        top.reserveCapacity(16)
+        candidates.reserveCapacity(16)
+    }
+
+    deinit { storage.deallocate() }
+
+    func grid(count: Int) -> UnsafeMutablePointer<UInt8> {
+        if count > capacity {
+            storage.deallocate()
+            capacity = max(count, capacity * 2)
+            storage = .allocate(capacity: capacity)
+            growths += 1
+        }
+        return storage
     }
 }

@@ -41,7 +41,7 @@ def test_profiles():
         "require_parameters": True,
     }
     assert normal["reasoning"] == {"enabled": False}
-    assert len(normal["tools"]) == 17
+    assert len(normal["tools"]) == 11
     assert "risk_level" not in str(normal["tools"])
     assert "request_confirmation" not in str(normal["tools"])
     fast = request(Settings(mode="guide", speed="fastest", zdr_only=True), [])

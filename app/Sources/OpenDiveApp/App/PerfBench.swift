@@ -84,6 +84,17 @@ enum PerfBench {
             write(board, request: request, startedAt: startedAt)
             return false
         }
+        // Pre-flight: never start (or continue) while a system authentication dialog is frontmost. The gate latches and
+        // is also checked by every bench loop (BenchWindow.userInterrupted) and every DirectClicker click.
+        let gate = LiveInputGate.harness
+        gate.reset()
+        func gateAborted(_ step: String) -> Bool {
+            guard !gate.clear(step) else { return false }
+            board.notes.append(gate.abortReason ?? "ABORTED")
+            write(board, request: request, startedAt: startedAt)
+            return true
+        }
+        if gateAborted("pre-flight") { return false }
 
         // Work display = where the frontmost window is (what production would capture), and its anchored viewport.
         let front = DisplayCatalog.frontmostWindow()
@@ -109,12 +120,14 @@ enum PerfBench {
             await pipelineSection(board, frame: sample, region: region, display: workDisplay, n: max(20, n / 2))
         }
         await production.stop()
+        if gateAborted("ipc/recorder/audio sections") { return false }
         if wants("ipc") { await ipcSection(board, n: n) }
         if wants("recorder") { recorderSection(board) }
         if wants("audio") { audioSection(board) }
 
         // Sections that need the bench window on the primary display.
         if wants("actions") || wants("detect") || wants("arena") {
+            if gateAborted("bench window sections") { return false }
             let bench = BenchWindow()
             defer { bench.close() }
             if wants("actions") { await actionsSection(board, bench: bench, n: n) }
@@ -124,6 +137,11 @@ enum PerfBench {
                 if wants("arena") { await arenaSection(board, bench: bench, engine: engine) }
                 await engine.stop()
             }
+        }
+        if let reason = gate.abortReason {
+            board.notes.append(reason)
+            write(board, request: request, startedAt: startedAt)
+            return false
         }
         write(board, request: request, startedAt: startedAt)
         return true
@@ -701,6 +719,7 @@ enum PerfBench {
             }
             bench.focusCanvas()
             for _ in 0..<iterations {
+                guard !bench.userInterrupted() else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.keyPress, ActionArgs(keys: ["a"]), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -710,6 +729,7 @@ enum PerfBench {
             var typing: [Double] = [], perChar: [Double] = [], delivered = 0
             let text = "the quick brown fox jumps"
             for _ in 0..<5 {
+                guard !bench.userInterrupted() else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.typeText, ActionArgs(text: text), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -733,6 +753,7 @@ enum PerfBench {
             var pasteMs: [Double] = []
             let long = String(repeating: "abcde fghi", count: 5)[...].prefix(45)
             for _ in 0..<5 {
+                guard !bench.userInterrupted() else { break }
                 bench.resetEvents()
                 let t0 = perfNowNs()
                 _ = await executor.execute(payload(.typeText, ActionArgs(text: String(long)), speed), mode: .act, mapper: mapper, hooks: ExecutorHooks())
@@ -1154,6 +1175,13 @@ enum PerfBench {
     private static func kb(_ bytes: Int) -> String { String(format: "%.1f KB", Double(bytes) / 1024) }
 }
 
+// MARK: - Live input gate (system authentication dialogs)
+
+extension LiveInputGate {
+    /// Shared by --perf-bench, --live-selftest and DirectClicker; reset at the start of each harness run.
+    static let harness = LiveInputGate { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+}
+
 // MARK: - Direct clicker (reflex ceiling: no glide, no holds)
 
 final class DirectClicker: @unchecked Sendable {
@@ -1167,6 +1195,7 @@ final class DirectClicker: @unchecked Sendable {
     }
 
     func click(at point: CGPoint) {
+        guard LiveInputGate.harness.clear("raw CGEvent click") else { return }
         for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
             guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else { continue }
             if type != .mouseMoved { event.setIntegerValueField(.mouseEventClickState, value: 1) }
@@ -1422,6 +1451,10 @@ final class BenchWindow {
     /// True when the user pressed Esc or moved the physical mouse away from where we last put it.
     func userInterrupted() -> Bool {
         if interrupted { return true }
+        if !LiveInputGate.harness.clear("next bench input") {
+            interrupted = true // system auth dialog: stop every bench loop (reason is in the gate)
+            return true
+        }
         if let last = lastSyntheticCursor, let now = CGEvent(source: nil)?.location, hypot(now.x - last.x, now.y - last.y) > 4 {
             interrupted = true
         }

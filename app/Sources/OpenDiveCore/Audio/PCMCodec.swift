@@ -12,6 +12,11 @@ public enum PCMCodec {
 
     /// Converts float samples (-1...1) to 16-bit signed little-endian bytes, clamping overs.
     public static func int16LEData(from samples: [Float]) -> Data {
+        samples.withUnsafeBufferPointer { int16LEData(from: $0) }
+    }
+
+    /// Pointer variant (no intermediate array): used straight on the chunker's pending storage.
+    public static func int16LEData(from samples: UnsafeBufferPointer<Float>) -> Data {
         var data = Data(count: samples.count * 2)
         data.withUnsafeMutableBytes { raw in
             let out = raw.bindMemory(to: UInt8.self)
@@ -43,8 +48,33 @@ public enum PCMCodec {
         return samples
     }
 
+    /// Copies 32-bit float LE bytes straight into `destination` (one copy; no intermediate `[Float]`). Returns the
+    /// number of samples written (trailing partial samples dropped, at most `capacity`).
+    @discardableResult
+    public static func copyFloat32LE(_ data: Data, into destination: UnsafeMutablePointer<Float>, capacity: Int) -> Int {
+        let count = min(data.count / 4, capacity)
+        guard count > 0 else { return 0 }
+        data.withUnsafeBytes { raw in
+            if UInt32(1).littleEndian == 1 {
+                // Little-endian host (all Apple Silicon / Intel Macs): the wire layout is the in-memory layout.
+                UnsafeMutableRawPointer(destination).copyMemory(from: raw.baseAddress!, byteCount: count * 4)
+            } else {
+                let bytes = raw.bindMemory(to: UInt8.self)
+                for i in 0..<count {
+                    let bits = UInt32(bytes[i * 4]) | UInt32(bytes[i * 4 + 1]) << 8 | UInt32(bytes[i * 4 + 2]) << 16 | UInt32(bytes[i * 4 + 3]) << 24
+                    destination[i] = Float(bitPattern: bits)
+                }
+            }
+        }
+        return count
+    }
+
     /// Root-mean-square of a block, 0..1.
     public static func rms(_ samples: [Float]) -> Float {
+        samples.withUnsafeBufferPointer { rms($0) }
+    }
+
+    public static func rms(_ samples: UnsafeBufferPointer<Float>) -> Float {
         guard !samples.isEmpty else { return 0 }
         var sum: Float = 0
         for s in samples { sum += s * s }
@@ -72,13 +102,32 @@ public struct MicChunker: Sendable {
     public var pendingSampleCount: Int { pending.count }
 
     public mutating func append(_ samples: [Float]) -> [Data] {
+        samples.withUnsafeBufferPointer { append($0) }
+    }
+
+    /// Pointer variant: chunks are encoded straight from `pending` (no per-chunk array copy) and the consumed prefix is
+    /// dropped once per call instead of once per chunk.
+    public mutating func append(_ samples: UnsafeBufferPointer<Float>) -> [Data] {
         pending.append(contentsOf: samples)
+        return drain()
+    }
+
+    /// `count` samples of silence (echo-gated mic blocks) without allocating a zero array.
+    public mutating func appendSilence(count: Int) -> [Data] {
+        pending.append(contentsOf: repeatElement(0, count: max(0, count)))
+        return drain()
+    }
+
+    private mutating func drain() -> [Data] {
+        let n = PCMCodec.micChunkSamples
+        guard pending.count >= n else { return [] }
+        let full = pending.count / n
         var chunks: [Data] = []
-        while pending.count >= PCMCodec.micChunkSamples {
-            let chunk = Array(pending.prefix(PCMCodec.micChunkSamples))
-            pending.removeFirst(PCMCodec.micChunkSamples)
-            chunks.append(PCMCodec.int16LEData(from: chunk))
+        chunks.reserveCapacity(full)
+        pending.withUnsafeBufferPointer { p in
+            for c in 0..<full { chunks.append(PCMCodec.int16LEData(from: UnsafeBufferPointer(rebasing: p[(c * n)..<((c + 1) * n)]))) }
         }
+        pending.removeFirst(full * n)
         return chunks
     }
 
@@ -91,5 +140,6 @@ public struct MicChunker: Sendable {
         return PCMCodec.int16LEData(from: chunk)
     }
 
-    public mutating func reset() { pending.removeAll() }
+    /// Keeps capacity: reset runs on every muted / PTT-gated tap buffer.
+    public mutating func reset() { pending.removeAll(keepingCapacity: true) }
 }

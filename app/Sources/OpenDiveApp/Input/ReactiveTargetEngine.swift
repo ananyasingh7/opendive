@@ -19,6 +19,9 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         let maskSecureFields: Bool
         /// Secure-field rects known at start (latest AX snapshot).
         let secureRects: [CGRect]
+        /// Protocol/detector verification only (`--v11-integration`): detections count as actions but no CGEvent is
+        /// ever posted. Never set by AppModel.
+        var dryRun = false
     }
 
     var onEvent: ((ReactiveEventPayload) -> Void)?
@@ -50,6 +53,8 @@ final class ReactiveTargetEngine: @unchecked Sendable {
     private var roiGlobal: CGRect = .zero
     private var diffReference: LumaGrid?
     private var template: TemplateMatcher?
+    /// Reused across template_match frames (engine queue only): no per-frame grid / candidate allocations.
+    private let detectorScratch = DetectorScratch()
     private var lastTextScanNs: UInt64 = 0
     private var lastRedactionCheckNs: UInt64 = 0
     private var lastAXPollNs: UInt64 = 0
@@ -281,6 +286,8 @@ final class ReactiveTargetEngine: @unchecked Sendable {
         do {
             let posted: UInt64
             switch ctx.start.action.tool {
+            case _ where ctx.dryRun:
+                posted = MachClock.nowNs()
             case .keyPress:
                 posted = try executor.reflexKey(KeyMap.chord(ctx.start.action.keys ?? []))
             default:
@@ -290,6 +297,10 @@ final class ReactiveTargetEngine: @unchecked Sendable {
             let reaction = MachClock.ms(from: seenNs, to: posted)
             run.noteAction(atNs: posted, reactionMs: reaction > 0 ? reaction : nil)
             stale.noteAction(atNs: posted, point: ctx.start.action.tool == .keyPress ? nil : detection)
+        } catch ActionExecutor.ExecutorError.protectedUI(let bundle) {
+            self.run = run
+            finish(.error, error: "system authentication dialog frontmost (\(bundle)); reflex stopped")
+            return
         } catch {
             run.noteMiss()
             log.error("reactive action failed: \(String(describing: error), privacy: .public)")
@@ -397,7 +408,7 @@ final class ReactiveTargetEngine: @unchecked Sendable {
             }
         case .templateMatch:
             guard let template else { return nil }
-            found = withView(frame) { template.detect($0, roi: roi, maxMeanDiff: signature.tolerance ?? 24)?.point }
+            found = withView(frame) { template.detect($0, roi: roi, maxMeanDiff: signature.tolerance ?? 24, scratch: detectorScratch)?.point }
         case .textMatch:
             let now = MachClock.nowNs()
             guard now &- lastTextScanNs >= 66_000_000, let text = signature.text else { return nil } // ≤15 Hz Vision

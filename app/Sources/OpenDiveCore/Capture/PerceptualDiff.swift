@@ -21,51 +21,63 @@ public struct LuminanceThumbnail: Equatable, Sendable {
     ///   - width/height: Source dimensions in pixels.
     ///   - bytesPerRow: Source stride (may include padding).
     public static func fromBGRA(base: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> LuminanceThumbnail {
-        var out = [UInt8](repeating: 0, count: Self.width * Self.height)
-        guard width > 0, height > 0 else { return LuminanceThumbnail(samples: out) }
+        guard width > 0, height > 0 else { return LuminanceThumbnail(samples: [UInt8](repeating: 0, count: Self.width * Self.height)) }
         let bytes = base.assumingMemoryBound(to: UInt8.self)
         // Sample a sparse grid inside each cell: accurate enough for change detection and well under 1 ms.
         let samplesPerAxis = 4
-        for ty in 0..<Self.height {
-            let y0 = ty * height / Self.height
-            let y1 = max(y0 + 1, (ty + 1) * height / Self.height)
+        // Column byte offsets of every sample (64 cells × 4), computed once per frame on the stack, not per row.
+        let samples = withUnsafeTemporaryAllocation(of: Int.self, capacity: Self.width * samplesPerAxis) { xOffsets in
             for tx in 0..<Self.width {
                 let x0 = tx * width / Self.width
                 let x1 = max(x0 + 1, (tx + 1) * width / Self.width)
-                var sum = 0
-                var count = 0
-                for sy in 0..<samplesPerAxis {
-                    let y = min(height - 1, y0 + (y1 - y0) * sy / samplesPerAxis)
-                    let row = bytes + y * bytesPerRow
-                    for sx in 0..<samplesPerAxis {
-                        let x = min(width - 1, x0 + (x1 - x0) * sx / samplesPerAxis)
-                        let p = row + x * 4
-                        let b = Int(p[0]), g = Int(p[1]), r = Int(p[2])
-                        sum += (299 * r + 587 * g + 114 * b) / 1000
-                        count += 1
+                for sx in 0..<samplesPerAxis { xOffsets[tx * samplesPerAxis + sx] = min(width - 1, x0 + (x1 - x0) * sx / samplesPerAxis) * 4 }
+            }
+            // The one heap allocation: the thumbnail's own storage (kept by the ring / diff gate), written in place.
+            return [UInt8](unsafeUninitializedCapacity: Self.width * Self.height) { out, initialized in
+                for ty in 0..<Self.height {
+                    let y0 = ty * height / Self.height
+                    let y1 = max(y0 + 1, (ty + 1) * height / Self.height)
+                    for tx in 0..<Self.width {
+                        var sum = 0
+                        for sy in 0..<samplesPerAxis {
+                            let row = bytes + min(height - 1, y0 + (y1 - y0) * sy / samplesPerAxis) * bytesPerRow
+                            for sx in 0..<samplesPerAxis {
+                                let p = row + xOffsets[tx * samplesPerAxis + sx]
+                                sum += (299 * Int(p[2]) + 587 * Int(p[1]) + 114 * Int(p[0])) / 1000
+                            }
+                        }
+                        out[ty * Self.width + tx] = UInt8(clamping: sum / (samplesPerAxis * samplesPerAxis))
                     }
                 }
-                out[ty * Self.width + tx] = UInt8(clamping: sum / max(count, 1))
+                initialized = Self.width * Self.height
             }
         }
-        return LuminanceThumbnail(samples: out)
+        return LuminanceThumbnail(samples: samples)
     }
 
-    /// Mean squared error normalized to 0..1.
+    /// Mean squared error normalized to 0..1 (integer accumulation: exact, no per-cell Double conversions).
     public func meanSquaredError(to other: LuminanceThumbnail) -> Double {
-        var total = 0.0
-        for i in 0..<samples.count {
-            let d = Double(Int(samples[i]) - Int(other.samples[i]))
-            total += d * d
+        let total = samples.withUnsafeBufferPointer { a in
+            other.samples.withUnsafeBufferPointer { b in
+                var sum = 0
+                for i in 0..<a.count {
+                    let d = Int(a[i]) - Int(b[i])
+                    sum += d * d
+                }
+                return sum
+            }
         }
-        return total / Double(samples.count) / (255.0 * 255.0)
+        return Double(total) / Double(samples.count) / (255.0 * 255.0)
     }
 
     /// Fraction (0..1) of cells whose luma changed by more than `cellThreshold`.
     public func changedFraction(to other: LuminanceThumbnail, cellThreshold: Int = 12) -> Double {
-        var changed = 0
-        for i in 0..<samples.count where abs(Int(samples[i]) - Int(other.samples[i])) > cellThreshold {
-            changed += 1
+        let changed = samples.withUnsafeBufferPointer { a in
+            other.samples.withUnsafeBufferPointer { b in
+                var count = 0
+                for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > cellThreshold { count += 1 }
+                return count
+            }
         }
         return Double(changed) / Double(samples.count)
     }

@@ -1,5 +1,6 @@
 // ABOUTME: `--v11-integration <report>`: spawns the REAL Python opendive-daemon (upstream URL pointed at a local scripted
-// ABOUTME: OpenRouter stand-in) and drives one turn through the production FramePipeline: full frame, ROI, post_action_push.
+// ABOUTME: OpenRouter stand-in) and drives two turns through the production FramePipeline: full frame, ROI, post_action_push,
+// ABOUTME: then reactive_click → reactive.start → ReactiveTargetEngine (DRY RUN: zero CGEvents) → reactive.ended → reactive_end frame.
 
 import AppKit
 import Foundation
@@ -26,6 +27,9 @@ enum V11Integration {
     sys.argv = ["opendive-daemon"] + sys.argv[1:]
     main()
     """
+
+    /// Daemon `ReactiveClick` arguments (strict Pydantic): absent magenta, 3 actions max, 1.5 s timeout.
+    static let reactiveArguments = #"{"mode":"color_blob","roi":[0,0,1000,1000],"signature":{"rgb":[255,0,255],"tolerance":4,"min_area_px":64},"action":{"tool":"mouse_click"},"max_actions":3,"max_cpm":120,"timeout_ms":1500,"stop_on":{"count":3}}"#
 
     // swiftlint:disable:next function_body_length
     static func run(reportPath: String) async -> Bool {
@@ -62,6 +66,10 @@ enum V11Integration {
             ("inspect_region", #"{"x1":250,"y1":250,"x2":750,"y2":750,"reason":"Read the dense middle region"}"#),
             ("wait", #"{"ms":150,"reason":"Let the UI settle"}"#),
             ("task_complete", #"{"summary":"Integration check complete."}"#),
+            // Turn 2: one bounded reflex. Magenta is chosen to be absent, so the dry run ends by timeout; detections (if
+            // any) are counted without posting input either way.
+            ("reactive_click", Self.reactiveArguments),
+            ("task_complete", #"{"summary":"Reactive integration check complete."}"#),
         ])
         guard let llmPort = await llm.start() else {
             check(false, "fake OpenRouter did not start")
@@ -117,7 +125,7 @@ enum V11Integration {
             return false
         }
         let caps = Set(ready.capabilities ?? [])
-        check(caps.isSuperset(of: [Capability.postActionPush, Capability.roiCapture, Capability.frameTiming]),
+        check(caps.isSuperset(of: Set(Capability.all)),
               "OPENDIVE_READY capabilities parsed: \(ready.capabilities ?? []) (protocol \(ready.protocolVersion))")
 
         // 3. App side: production capture/AX/executor/client.
@@ -135,6 +143,7 @@ enum V11Integration {
         }
         defer { Task { await capture.stop() } }
         let session = HarnessSession(display: display, capture: capture, ax: ax, executor: executor, client: client)
+        let inputBaselineNs = executor.lastInputNs
         client.onText = { text in Task { @MainActor in session.route(text) } }
         client.onConnectionChange = { state in Task { @MainActor in session.connection(state) } }
         client.connect(info: ready, token: token)
@@ -154,6 +163,16 @@ enum V11Integration {
         while Date() < turnDeadline {
             if session.closedCode != nil { break }
             if llm.requests.count >= 3, session.states.last?.state == .listening, session.states.count > 2 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        // Turn 2: reactive_reflex (dry run).
+        let turnOneRounds = llm.requests.count
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        client.send(MessageType.userTextInput, UserTextInputPayload(text: "v1.1 integration check: watch for the magenta target with a reflex, then finish."))
+        let reactiveDeadline = Date().addingTimeInterval(45)
+        while Date() < reactiveDeadline {
+            if session.closedCode != nil { break }
+            if llm.requests.count >= turnOneRounds + 2, session.states.last?.state == .listening, session.reactiveEnded != nil { break }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         try? await Task.sleep(nanoseconds: 500_000_000)
@@ -205,6 +224,24 @@ enum V11Integration {
         let images = llm.requests.map(\.images)
         check(images.count >= 3 && images[1] >= 1 && images[2] >= 1,
               "ROI crop and pushed post-action frame reached the LLM request (images per round \(images))")
+        // 6. reactive_reflex: start → engine (dry run) → ended → reactive_end verification frame.
+        let start = session.reactiveStarts.first
+        check(start != nil && start?.mode == .colorBlob && start?.basisFrameId != nil && start?.displayId == display.id
+              && start?.roi == [0, 0, 1000, 1000] && start?.maxActions == 3,
+              "daemon sent reactive.start (mode=\(start?.mode.rawValue ?? "-") basis=\(start?.basisFrameId != nil) display=\(start?.displayId.map(String.init) ?? "-") max_actions=\(start?.maxActions ?? -1))")
+        check(session.reactiveRejected == nil, "app accepted reactive.start (ReactiveLimits)\(session.reactiveRejected.map { ": rejected \($0)" } ?? "")")
+        let ended = session.reactiveEnded
+        check(ended != nil && ended?.reactiveId == start?.reactiveId && ended?.reason != .error,
+              "app sent reactive.ended reason=\(ended?.reason.rawValue ?? "-") actions=\(ended?.actions ?? -1) elapsed=\(ended?.elapsedMs ?? -1)ms stale=\(ended?.staleRejected ?? -1) (dry run: \(session.dryRunCGEvents) CGEvents posted)")
+        check(session.dryRunCGEvents == 0 && executor.lastInputNs == inputBaselineNs, "dry run posted zero CGEvents (executor lastInputNs unchanged)")
+        let endFrame = sentFrames.first { ($0["trigger"] as? String) == "reactive_end" }
+        check(endFrame != nil, "app sent the reactive_end verification frame (bytes=\(endFrame?["bytes"] ?? "-"), compose=\(endFrame?["compose_ms"] ?? "-")ms)")
+        let daemonEnded = daemonRows.first { ($0["event"] as? String) == "reactive.ended" }
+        check((daemonEnded?["matched"] as? Bool) == true, "daemon matched reactive.ended to its run (reason=\(daemonEnded?["reason"] ?? "-"))")
+        check(reasons.contains("reactive_end"), "daemon accepted the reactive_end verification frame (frame.received reason=reactive_end)")
+        check(daemonRows.contains { ($0["event"] as? String) == "reactive.start" }, "daemon recorded reactive.start")
+        check(llm.requests.count >= turnOneRounds + 2 && (llm.requests.last?.images ?? 0) >= 1,
+              "reactive tool result + verification frame reached the next LLM round (rounds \(llm.requests.count), images \(llm.requests.map(\.images)))")
         note("daemon stderr tail: \(output.stderrTail(6))")
         // Frames/AX of the user's screen: never keep them (OPENDIVE_V11_KEEP=1 keeps them for debugging only).
         if ProcessInfo.processInfo.environment["OPENDIVE_V11_KEEP"] != "1" { try? FileManager.default.removeItem(at: work) }
@@ -241,8 +278,14 @@ private final class HarnessSession {
     var states: [StateChangedPayload] = []
     var frameRequests: [RequestFramePayload] = []
     var executes: [ActionExecutePayload] = []
+    var reactiveStarts: [ReactiveStartPayload] = []
+    var reactiveEnded: ReactiveEndedPayload?
+    var reactiveRejected: String?
+    /// Stays 0: the engine runs with `dryRun`, so detections never reach the executor.
+    var dryRunCGEvents = 0
     private var viewport: CGRect?
     private var mapper: CoordinateMapper?
+    private let reactive: ReactiveTargetEngine
 
     init(display: DisplayInfo, capture: ScreenCaptureEngine, ax: AXSnapshotter, executor: ActionExecutor, client: DaemonClient) {
         self.display = display
@@ -250,6 +293,18 @@ private final class HarnessSession {
         self.ax = ax
         self.executor = executor
         self.client = client
+        reactive = ReactiveTargetEngine(capture: capture, executor: executor, ax: ax)
+        reactive.onEvent = { event in client.send(MessageType.reactiveEvent, event) }
+        reactive.onSyntheticCursor = { [weak self] _ in Task { @MainActor in self?.dryRunCGEvents += 1 } }
+        // Same as AppModel: ended first, then the verification frame unless the user took over.
+        reactive.onEnded = { [weak self] ended in
+            client.send(MessageType.reactiveEnded, ended)
+            Task { @MainActor in
+                guard let self else { return }
+                self.reactiveEnded = ended
+                if ended.reason.wantsVerificationFrame { self.dispatch(FrameRequest(trigger: .reactiveEnd, maxEdge: nil, quality: nil)) }
+            }
+        }
     }
 
     func connection(_ state: DaemonClient.ConnectionState) {
@@ -273,6 +328,13 @@ private final class HarnessSession {
             request.roi = roi
             request.basisFrameId = p.basisFrameId
             dispatch(request)
+        case MessageType.reactiveStart:
+            guard let p = try? EnvelopeCodec.payload(ReactiveStartPayload.self, from: text) else { return }
+            reactiveStarts.append(p)
+            startReactive(p)
+        case MessageType.reactiveCancel:
+            let p = try? EnvelopeCodec.payload(ReactiveCancelPayload.self, from: text)
+            reactive.cancel(reactiveId: p?.reactiveId)
         case MessageType.actionExecute:
             guard let p = try? EnvelopeCodec.payload(ActionExecutePayload.self, from: text) else { return }
             executes.append(p)
@@ -286,6 +348,27 @@ private final class HarnessSession {
         default:
             break
         }
+    }
+
+    /// AppModel.startReactive without the tap arming, and with `dryRun` forced on.
+    private func startReactive(_ start: ReactiveStartPayload) {
+        func reject(_ reason: ReactiveEndReason, _ error: String) {
+            reactiveRejected = "\(reason.rawValue): \(error)"
+            client.send(MessageType.reactiveEnded, ReactiveEndedPayload(
+                reactiveId: start.reactiveId, reason: reason, actions: 0, misses: 0, staleRejected: 0, elapsedMs: 0, clicksPerMin: 0,
+                reactionMeanMs: nil, reactionP50Ms: nil, reactionP95Ms: nil, error: error))
+        }
+        let limits: ReactiveLimits
+        switch ReactiveLimits.validate(start, mode: .act) {
+        case .success(let l): limits = l
+        case .failure(let rejection): return reject(rejection.reason, rejection.message ?? "invalid")
+        }
+        guard let viewport else { return reject(.error, "no frame has been sent yet") }
+        var context = ReactiveTargetEngine.Context(start: start, limits: limits, viewport: viewport, displayID: display.id,
+                                                   blocklist: SensitiveAppBlocklist(), maskSecureFields: true,
+                                                   secureRects: ax.recentSecureRects(maxAge: 5) ?? [])
+        context.dryRun = true
+        reactive.start(context)
     }
 
     /// Same job resolution as AppModel.dispatchFrame (viewport, ROI, coverage, defaults).

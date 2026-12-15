@@ -178,12 +178,15 @@ final class AudioEngine: @unchecked Sendable {
         try engine.start()
 
         player.play()
+        // Render → audible delay of this route (large on Bluetooth): the echo gate's tail covers it.
+        let outputLatency = engine.outputNode.presentationLatency
         let isMuted = lock.withLock { () -> Bool in
             self.player = player
             running = true
             activeAEC = aec
             echoGate.flushed(at: Date())
             echoGate.aecActive = aec
+            echoGate.outputLatency = outputLatency
             chunker.reset()
             return muted
         }
@@ -208,6 +211,8 @@ final class AudioEngine: @unchecked Sendable {
             "input_bluetooth": .bool(route.inputIsBluetooth), "output_bluetooth": .bool(route.outputIsBluetooth),
             "tap_sample_rate": .of(inputFormat.sampleRate), "tap_channels": .of(inputFormat.channelCount),
             "tap_format": .of(inputFormat.commonFormat.rawValue), "interleaved": .bool(inputFormat.isInterleaved),
+            "tap_requested_frames": .of(Int(bufferSize)), "output_latency_ms": .of((outputLatency * 1000 * 10).rounded() / 10),
+            "echo_tail_ms": .of(Int(lock.withLock { echoGate.effectiveTail } * 1000)),
         ])
         onStatus?(.running(aec: aec, input: device, aecUnavailableReason: aecUnavailableReason))
     }
@@ -343,14 +348,14 @@ final class AudioEngine: @unchecked Sendable {
 
     /// Schedules a 24 kHz float32 LE chunk from channel 0x02.
     func enqueueTTS(_ body: Data) {
-        let samples = PCMCodec.floatSamples(fromFloat32LE: body)
-        guard !samples.isEmpty, let player = lock.withLock({ running ? self.player : nil }),
-              let buffer = AVAudioPCMBuffer(pcmFormat: ttsFormat, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { src in
-            buffer.floatChannelData![0].update(from: src.baseAddress!, count: samples.count)
-        }
-        let duration = Double(samples.count) / ttsFormat.sampleRate
+        // One copy, wire bytes → the player's buffer (no intermediate [Float]); the buffer itself must be fresh because
+        // the player owns it until .dataPlayedBack.
+        let sampleCount = body.count / 4
+        guard sampleCount > 0, let player = lock.withLock({ running ? self.player : nil }),
+              let buffer = AVAudioPCMBuffer(pcmFormat: ttsFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let channel = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(PCMCodec.copyFloat32LE(body, into: channel, capacity: sampleCount))
+        let duration = Double(buffer.frameLength) / ttsFormat.sampleRate
         let epoch = lock.withLock { echoGate.scheduled(duration: duration, at: Date()) }
         // .dataPlayedBack fires when the samples were actually rendered (or discarded by stop()), so the echo gate
         // tracks audible output rather than IPC arrival.
@@ -376,29 +381,14 @@ final class AudioEngine: @unchecked Sendable {
     // MARK: Capture
 
     private func process(_ buffer: AVAudioPCMBuffer, resampler: MicResampler, generation token: Int) {
-        let samples = resampler.convert(buffer)
-        guard !samples.isEmpty else { return }
-        let rms = PCMCodec.rms(samples)
-
-        let (current, chunks, firstChunk, echoGated, echoEdge): (Bool, [Data], Bool, Bool, Bool?) = lock.withLock {
-            guard token == generation else { return (false, [], false, false, nil) }
-            buffersSeen += 1
-            if !PCMCodec.isDigitalSilence(rms: rms) { audibleSeen = true }
-            let gated = muted || (pttEnabled && !pttActive)
-            guard !gated else {
-                chunker.reset()
-                return (true, [], false, false, nil)
-            }
-            // Holding push-to-talk is an explicit "I am talking": never echo-gate it.
-            let echo = echoGate.isGating(at: Date()) && !pttActive
-            let edge: Bool? = echo != echoGateLogged ? echo : nil
-            echoGateLogged = echo
-            // Zeros (not a gap) keep the 16 kHz cadence, so the daemon's endpointing still sees the utterance end.
-            let chunks = chunker.append(echo ? [Float](repeating: 0, count: samples.count) : samples)
-            let first = chunksSent == 0 && !chunks.isEmpty
-            chunksSent += chunks.count
-            return (true, chunks, first, echo, edge)
+        // Samples live in the resampler's reused storage; only the outgoing 1024-byte chunks are allocated.
+        let converted = resampler.withConverted(buffer) { samples -> (Float, (Bool, [Data], Bool, Bool, Bool?))? in
+            guard !samples.isEmpty else { return nil }
+            let rms = PCMCodec.rms(samples)
+            return (rms, gateAndChunk(samples, rms: rms, generation: token))
         }
+        guard let (rms, outcome) = converted ?? nil else { return }
+        let (current, chunks, firstChunk, echoGated, echoEdge) = outcome
         guard current else { return }
         if let echoEdge {
             log.notice("mic echo gate \(echoEdge ? "closed (TTS audible, no AEC)" : "released", privacy: .public)")
@@ -413,8 +403,33 @@ final class AudioEngine: @unchecked Sendable {
         onLocalLevel?(echoGated ? 0 : rms)
         if firstChunk {
             log.notice("mic streaming: first 0x01 chunk sent (in=\(buffer.format.sampleRate, privacy: .public)Hz → 16 kHz, rms=\(rms, privacy: .public))")
-            Flight.rec("audio", "mic.first_chunk", ["in_sample_rate": .of(buffer.format.sampleRate), "rms": .of(rms)])
+            Flight.rec("audio", "mic.first_chunk", ["in_sample_rate": .of(buffer.format.sampleRate), "rms": .of(rms),
+                                                    "tap_frames": .of(Int(buffer.frameLength)),
+                                                    "tap_ms": .of((Double(buffer.frameLength) / buffer.format.sampleRate * 10_000).rounded() / 10)])
         }
         for chunk in chunks { onMicChunk?(chunk, []) }
+    }
+
+    /// Audio thread, under `lock`: mute / PTT / echo gating and 512-sample chunking.
+    private func gateAndChunk(_ samples: UnsafeBufferPointer<Float>, rms: Float, generation token: Int) -> (Bool, [Data], Bool, Bool, Bool?) {
+        lock.withLock {
+            guard token == generation else { return (false, [], false, false, nil) }
+            buffersSeen += 1
+            if !PCMCodec.isDigitalSilence(rms: rms) { audibleSeen = true }
+            let gated = muted || (pttEnabled && !pttActive)
+            guard !gated else {
+                chunker.reset()
+                return (true, [], false, false, nil)
+            }
+            // Holding push-to-talk is an explicit "I am talking": never echo-gate it.
+            let echo = echoGate.isGating(at: Date()) && !pttActive
+            let edge: Bool? = echo != echoGateLogged ? echo : nil
+            echoGateLogged = echo
+            // Zeros (not a gap) keep the 16 kHz cadence, so the daemon's endpointing still sees the utterance end.
+            let chunks = echo ? chunker.appendSilence(count: samples.count) : chunker.append(samples)
+            let first = chunksSent == 0 && !chunks.isEmpty
+            chunksSent += chunks.count
+            return (true, chunks, first, echo, edge)
+        }
     }
 }

@@ -251,7 +251,8 @@ async def test_calendar_quick_event_observes_new_frames_and_ax():
             assert "x 0..1280, y 0..360" in latest[0]["text"]
             assert (
                 "Cmd+N" in messages[0]["content"]
-                and "1000*pixel_y/height" in messages[0]["content"]
+                and "pixelY*1000/height" in messages[0]["content"]
+                and "pixelX*1000/width" in messages[0]["content"]
             )
         drawer = s.ws.get("transcript.append")
         assert drawer[1]["text"] == "Working…"

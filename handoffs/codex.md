@@ -7,6 +7,7 @@
 ---
 
 ## Mission Checklist
+- [x] Phase 3 mode-specific slim tool schemas, paired eight-paradigm benchmark, voice warmup, speculative decoding and streaming Kokoro
 - [x] Phase 2 transport, negotiated IPC v1.1, grouped AX, ROI zoom, reactive loop delegation and before/after measurements
 - [x] Scaffold `daemon/` as a `uv`-managed Python 3.12+ package (`pyproject.toml`, `opendive-daemon` CLI entrypoint)
 - [x] Implement authenticated loopback WebSocket server (`--port 0 --token-stdin`, `OPENDIVE_READY` stdout handshake, `Origin` rejection, 2s ping/pong + stdin EOF clean exit)
@@ -30,9 +31,9 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Phase 2 daemon complete.** See [Phase 2 Scoreboard](#phase-2-scoreboard-before-vs-after). Native reaction time and sustained clicks/min remain to be measured with the running app.
+- **Phase 3 daemon complete.** See [Phase 3 Scoreboard](#phase-3-scoreboard-before-vs-after). Native reaction time and sustained clicks/min remain to be measured with the running app.
 - **Status:** `IMPLEMENTED_AND_TESTED`
-- **Last Verified Command:** `uv run --project daemon pytest` passed all 206 tests in 14.98 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 36 files.
+- **Last Verified Command:** `uv run --project daemon pytest` passed all 219 tests in 14.88 s on Apple Silicon, Python 3.12.14. Ruff lint and format checks passed for 39 files.
 
 ## Contract Proposals / Blockers for Orchestrator
 
@@ -475,3 +476,121 @@ Production Router, DeepSeek via InferenceNet. Public Apple Calendar sidebar scre
 From daemon/ the final benchmarks used `uv run --with pillow python -m benchmarks.local > benchmarks/phase2_local_final.json` and `uv run --with pillow python -m benchmarks.checkpoint --live --full --reps 3 > benchmarks/phase2_final.jsonl`. Intermediate live runs used the same checkpoint module with `--live` or `--live --full`. Outputs are local ignored files. No private desktop screenshots were sent.
 
 From daemon/ ran `uv run ruff format src tests benchmarks`, `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` (36 files clean). From repository root exported `PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache'` and ran `uv run --project daemon pytest` (206 passed in 14.98 s). The last regressions cover sparse numbered labels and stale pin removal, crop-relative batches and Guide drawings, and metadata arriving before ACK.
+
+## Phase 3 Scoreboard (Before vs After)
+
+### Live model results
+
+The same 1024 Q65 Calendar fixture with all v1.1 capabilities dropped from **7,362 to 3,212 input tokens** (56.4% smaller). Model-facing tools no longer carry the full dispatch validator tree. Each mode sends only its own tools plus speech, completion and negotiated zoom. The runtime Pydantic models, batch union validation, Swift actions and IPC contract are unchanged.
+
+| Median or score | Phase 2 | Phase 3 |
+|---|---:|---:|
+| Calendar body, bytes | 92,800 | 81,478 |
+| Calendar cached tokens | 7,296 | 3,200 |
+| Calendar TTFT, ms | 436.8725 | 393.789 |
+| Calendar first complete tool, ms | 554.0315 | 535.774 |
+| Calendar exact target ID | 4/6 | 5/6 |
+| Cross-app first decision | 24/36 (66.7%) | 35/36 (97.2%) |
+| Cross-app median input tokens | 7,148 | 2,980.5 |
+| Cross-app median body, bytes | 48,314 | 36,884 |
+| Cross-app TTFT, ms | 439.2045 | 386.3135 |
+| Cross-app first complete tool, ms | 556.2955 | 513.7355 |
+
+Shuffled adjacent pairs used DeepSeek through InferenceNet, reasoning disabled, Normal Act, all capabilities. The stored Phase 2 baseline in `daemon/benchmarks/data/phase2.json` freezes the system prompt and catalog from defab97. The harness adds first-step grounding to the candidate's state tail only. The static prompt and tools stay byte-stable for a fixed mode and capability set. Actual provider cache hits vary. The Calendar run used seed 751 and six pairs. One new miss used reactive_click on a static date. The suite used seed 625, two pairs per task, a public Calendar screenshot with manual AX and synthetic screens for the others. No private frames, live desktop inputs or messages were involved. This measures first decisions and validated arguments. It cannot establish end-to-end success rates or generalize to all apps.
+
+### Live per-tool token audit
+
+Measured marginal prompt tokens by adding one tool at a time to the same tiny request. The first row also carries the shared function-calling wrapper. Guide-only rows were measured by continuing the diagnostic sequence after the Act tools. They cost zero in the new Act request. Before and after were 5,789 and 1,719 incremental Act tokens (earlier Phase 2 estimate 5,787), 15,676 and 4,945 bytes of compact tool JSON. The new Guide catalog is 3,438 bytes. InferenceNet served all tool trials except the new empty control, which returned the same five-token count from Particle AI.
+
+| Tool | Before | After |
+|---|---:|---:|
+| `mouse_click` | 452 | 355 |
+| `mouse_move` | 148 | 74 |
+| `mouse_drag` | 186 | 112 |
+| `scroll` | 172 | 97 |
+| `type_text` | 97 | 76 |
+| `key_press` | 106 | 77 |
+| `focus_app` | 70 | 59 |
+| `wait` | 73 | 56 |
+| `batch_actions` | 1690 | 139 |
+| `annotate_highlight` | 339 | 173 |
+| `annotate_arrow` | 230 | 137 |
+| `annotate_diagram` | 454 | 233 |
+| `annotate_callout` | 181 | 113 |
+| `annotate_draw` | 237 | 134 |
+| `clear_annotations` | 58 | 52 |
+| `speak` | 74 | 65 |
+| `task_complete` | 67 | 59 |
+| `reactive_click` | 1002 | 450 |
+| `inspect_region` | 153 | 100 |
+
+The original batch schema embedded eight step variants with duplicated arguments. The slim schema enumerates desktop tool names and refers the planner to each tool's existing arguments. Shared guidance gives one batch example and keeps limits, verification and submission rules. Runtime parsing still rejects malformed actions. Guide excludes desktop, batch and reactive tools. Act excludes all six annotation tools.
+
+### Cross-app detail
+
+Each cell shows before → after. TTFT and complete tool are median client milliseconds. Triggering the right batch requires the complete edit sequence in one call. A click that only starts the sequence misses. Reactive tasks check mode, signature, region, primary click, action cap, timeout and stop count. The compact request took longer on some tasks, including the full three-action batch where the old output only selected a field.
+
+| Task | Hits out of 2 | TTFT | Complete tool | Input tokens | Bytes |
+|---|---:|---:|---:|---:|---:|
+| allow | 0 → 2 | 578.013 → 457.256 | 867.283 → 750.1615 | 7121 → 2941 | 40373 → 28943 |
+| batch | 0 → 2 | 366.4375 → 501.382 | 448.301 → 752.1465 | 7131 → 2981 | 44679 → 33356 |
+| calendar | 2 → 2 | 494.886 → 386.5705 | 612.2915 → 489.476 | 7362 → 3212 | 92800 → 81478 |
+| canvas | 2 → 2 | 435.6915 → 422.0065 | 551.785 → 525.0985 | 7089 → 2909 | 38944 → 27514 |
+| draft | 1 → 2 | 389.0375 → 346.2295 | 559.907 → 536.9245 | 7163 → 2983 | 46100 → 34670 |
+| edit | 2 → 2 | 473.229 → 377.8265 | 608.021 → 469.974 | 7261 → 3111 | 51231 → 39908 |
+| event | 2 → 2 | 403.3135 → 493.814 | 492.971 → 604.5605 | 7179 → 2999 | 52125 → 40695 |
+| field | 2 → 2 | 461.4625 → 366.217 | 556.2955 → 453.6175 | 7259 → 3109 | 51221 → 39898 |
+| open | 2 → 2 | 456.2355 → 385.3745 | 578.722 → 536.8355 | 7145 → 2995 | 62006 → 50683 |
+| react | 2 → 2 | 569.3035 → 406.872 | 1101.351 → 852.5105 | 7125 → 2945 | 39096 → 27666 |
+| recovery | 2 → 2 | 438.3305 → 344.899 | 533.298 → 451.9355 | 7145 → 2965 | 45177 → 33747 |
+| rename | 0 → 1 | 487.2825 → 441.0255 | 572.066 → 575.5715 | 7151 → 2971 | 62039 → 50609 |
+| save | 2 → 2 | 412.424 → 404.848 | 499.372 → 501.178 | 7256 → 3106 | 51215 → 39893 |
+| scroll | 0 → 2 | 394.921 → 405.623 | 597.3015 → 604.2355 | 7129 → 2965 | 61959 → 50575 |
+| send | 0 → 2 | 352.9765 → 283.5315 | 483.515 → 400.5605 | 7175 → 2995 | 46200 → 34770 |
+| tab | 2 → 2 | 450.7645 → 365.125 | 531.956 → 451.224 | 7138 → 2958 | 48312 → 36882 |
+| thread | 1 → 2 | 1218.6235 → 352.829 | 1329.627 → 429.060 | 7160 → 2980 | 46107 → 34677 |
+| toggle | 2 → 2 | 419.988 → 400.518 | 506.4395 → 525.0455 | 7142 → 2962 | 48316 → 36886 |
+
+The first pilot split edits, used pixel ROIs and included timing words in button labels. The scorer initially assumed negative scroll deltas meant down. Read-only verification of Swift ActionExecutor established positive dy for down. Corrected before scoring the final trials. A four-repeat intermediate suite reached 60/72 vs 48/72, with only 1/4 exact Calendar hits. The final revision pins a unique first-click AX ID or an unambiguous same-row control, clears it on the next observation, and supplies the signed scroll example. The remaining suite miss selected the correct Finder row but omitted Return to begin renaming. No task's hit count regressed in the final two-repeat sample.
+
+**Total Phase 3 spend was $0.041485602 across 380 paid calls**, including all diagnostics, pilots and retests. No further paid requests are required. Local aggregate charges live in the ignored phase3_charges.jsonl under benchmarks. CLI runs share a conservative $0.047 cumulative stop threshold.
+
+### Voice replay on Apple Silicon
+
+Real local Silero, Whisper and Kokoro workers ran offline in separate processes, with the same six synthetic PCM clips paced at 32 ms per packet for each profile and version. The benchmark sink records delivery to the daemon's binary output callback. It excludes Bluetooth, physical speaker and WebSocket playback latency. The replay compares defab97 workers with Phase 3 using the same benchmark driver. Times below are ms.
+
+| Metric | Normal before → after | Fastest before → after |
+|---|---:|---:|
+| First nonempty Silero packet | 18.377 → 0.502 | 20.174 → 0.422 |
+| Median post-endpoint STT wait | 518.9295 → 0.053 | 516.8065 → 130.526 |
+| 850 ms pause, wait after final endpoint | 914.154 → 0.050 | 518.352 → 134.509 |
+| Median first audio, six phrases | 69.799 → 65.7125 | 72.2535 → 67.9165 |
+| First audio, two-clause sentence | 149.862 → 50.671 | 134.309 → 55.655 |
+| Entire two-clause synthesis | 150.646 → 150.580 | 135.139 → 157.292 |
+| Whisper worker ready | 918.629 → 1391.547 | 1109.741 → 2101.516 |
+| Correct words with equivalent dates | 6/6 → 6/6 | 6/6 → 6/6 |
+| Ordinal-sensitive comparison | 6/6 → 6/6 | 5/6 → 5/6 |
+
+- Replayed Open Calendar, Thursday the 17th, message to Alex, Calendar is open, December 25th and the Thursday command with exactly 850 ms inserted silence. Both Fastest runs rendered December 25 without the ordinal suffix. Both scores are retained. No live AirPods recording, user audio or remote voice endpoint was used.
+- Pre-roll remains 1,216 ms. Onset remains 192/352 ms. Silence boundaries remain Fastest 768 ms and Normal 960/1,280 ms. Workers silently prime Silero and reset its history, run a short bounded silent Whisper decode and discard Kokoro warmup output. This shifts some cost into worker startup. Full decoding still takes about half a second. Normal's near-zero wait reflects work completed during silence.
+- Speculation starts after 416 ms Normal or 384 ms Fastest. A generation change, VAD resumption, suspicious energy or reset invalidates the preview. Only endpoint handling may publish. Empty or failed previews retry on full audio. PTT bypasses speculation. The first Fastest prototype returned an incomplete phrase at the 850 ms pause. Fastest now holds a dangling phrase or rising onset for the remainder of a 512 ms grace interval after its endpoint. The new onset cancels publication and merges the PCM segments. This heuristic can delay commands ending in a preposition and cannot detect every possible pause.
+- Kokoro now emits each clause and generator output through the worker pipe immediately. The daemon forwards PCM packets, tracks the echo window, records one clip per queued sentence and drains cancelled worker frames. The tradeoff was a longer total Fastest synthesis for the two-clause sample. The first usable audio was earlier in both profiles.
+- Guide has a separate static system prompt for teaching and annotations. Its tool list and prompt are tested offline. Paid trials covered Act. No Swift, IPC contract, model weights or external services were changed.
+
+### Phase 3 reproduction
+
+From `daemon/`, the live commands below are billable and share the local budget ledger. The final cross-app report command is offline. Intermediate trials used seeds 419, 743 and 392 and the diet smoke used two and eight pairs. The six-pair and seed 625 runs above include the final AX hints.
+
+```sh
+uv run --with pillow python -m benchmarks.diet --live --tools before > benchmarks/phase3_tools_before.jsonl
+uv run --with pillow python -m benchmarks.diet --live --tools after > benchmarks/phase3_tools_final.jsonl
+uv run --with pillow python -m benchmarks.diet --live --reps 6 > benchmarks/phase3_ground_calendar.jsonl
+uv run --with pillow python -m benchmarks.cross_app --live --reps 2 --seed 625 > benchmarks/phase3_ground_cross.jsonl
+uv run python -m benchmarks.cross_app --report benchmarks/phase3_ground_cross.jsonl
+uv run python -m benchmarks.voice --clips benchmarks/phase3_clips.json --speed normal
+uv run python -m benchmarks.voice --clips benchmarks/phase3_clips.json --speed fastest
+```
+
+The paired voice replay ran the same module via `uv run python` and subprocesses with the current Python interpreter. For the old side only, a temporary package under daemon/benchmarks used `git show defab97:daemon/src/opendive_daemon/<module>.py` for __init__, protocol, worker and voice on PYTHONPATH. The replay deleted the temporary package on exit. Raw local outputs are ignored.
+
+Final verification used `uv run ruff format src tests benchmarks`, `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks` from daemon/ (39 clean files). From the root, `export PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache'` then `uv run --project daemon pytest` passed all 219 tests in 14.88 s. `git diff --check -- daemon handoffs/codex.md` passed. Existing prompt assertions now check the compact wording, both coordinate conversions and the fresh-observation rule.

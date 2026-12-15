@@ -27,7 +27,7 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 203/203 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 236/236 unit tests pass (Phase 4), live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
@@ -325,6 +325,7 @@
   15. **SPEC §4.3 AX budget.** The app now uses 45 ms (was 25 ms), ranks inputs first, and includes popover and sheet windows. Without this, Calendar popover fields and Messages' compose field were cut off. *Proposal:* update SPEC §4.3 to "≤50 ms" (the cap stays at 120 elements). `daemon/` and the wire format are unaffected.
   16. **Performance hill-climb proposals P-A…P-E** (post-action frame piggyback, `include_ax`/ROI zoom, reactive reflex engine messages, settle de-duplication): see `## Performance Hill-Climb Baseline & Plan` → "IPC contract proposals" at the end of this file.
   17. **IPC v1.1 app-side interpretations (Phase 2, implemented):** see `## Phase 2 Hill-Climb (IPC v1.1) — Before/After` → "Contract notes" at the end of this file (displayTime semantics, quiet-window definition, ROI AX bounds, `include_ax:false` masking, reactive reason mapping, SPEC §5 pacing change).
+  18. **[Phase 4] `reactive.ended` reason on session stop.** The contract's JSON enum for `reactive.ended.reason` does **not** list `session_stop`. However, its prose ("unless `reason` is `session_stop` …"), `daemon/` (`ReactiveEnded.reason` accepts it) and the daemon's `reactive.cancel` reasons all do. The app follows the JSON enum byte-for-byte: on session stop it sends `reason: "cancelled", error: "session_stop"` and no verification frame. The daemon handles `session.stop` separately, so nothing breaks. *Proposal:* add `session_stop` to the `reactive.ended` enum in `docs/IPC_CONTRACT.md`; the app would then send it (one-line change in `AppModel.stopSession`).
 
 - **Notes for Next Session / Integrator:**
   - **Layout.**
@@ -777,3 +778,150 @@ Notes on the table:
 | Normal click / type_text | 173 ms / 24 ms per char | 55 + 8 + 12 / ≈7 ms per char (**live check pending**) |
 | Fastest type_text | 13 ms per char | ≈4 ms/char; 45+-char ASCII pasted (**live check pending**) |
 | Input into system auth dialogs | possible | **refused** |
+
+## Phase 4 — Code-Only & Offline Performance Polish (no live input, no signing)
+
+Constraints honoured: no `bundle.sh`, no `--live-selftest`, no live-input `--perf-bench`, no screen input. SecurityAgent was still frontmost throughout. Everything below was measured with `swift build`, `swift test`, or offline `swift test -c release -Xswiftc -enable-testing --filter <Bench>` on a synthetic, text-dense 2589×1440 frame.
+- `swift build`: **0 warnings**.
+- `swift test`: **236/236** (+33 vs Phase 3), about 19 s in debug. Bench iterations drop to smoke size in debug.
+
+### 1. Hot-path allocations: before → after (release, 300 iterations; audio 2000; p50 / p95 / p99 ms)
+
+| Path | Before (Phase 3 code) | After (Phase 4) | Change |
+|---|---|---|---|
+| scale 2589×1440 → 1024 + VideoToolbox q65 (production push path) | 2.13 / 2.51 / 2.66 | **1.71–1.73 / 1.93–2.00 / 2.07–2.10** | −19 % p50, −21 % p99 |
+| scale → 768 + VideoToolbox q65 | 1.76 / 2.06 / 2.16 | **1.41–1.44 / 1.71–1.76 / 1.83–1.89** | −19 % p50, −14 % p99 |
+| scale → 1024 + ImageIO q75 (ROI path) | 3.05 / 3.36 / 3.42 | 2.91–2.94 / 3.29–3.31 / 3.39–3.44 | −4 % (noise level) |
+| scale → 1024 only | 0.97 / 1.19 / 1.26 | 0.97 / 1.22–1.23 / 1.33–1.34 | **flat** (see the pool note) |
+| `color_blob`, full viewport | 1.77 / 1.86 / 1.96 | **0.75–0.77 / 0.82–0.84 / 0.88–0.90** | **−57 %** |
+| `template_match`, full viewport | 1.41 / 1.62 / 1.76 | 1.33–1.47 / 1.54–1.58 / 1.69–1.73 | ≈ −3 % (alloc-free; compute-bound) |
+| `diff_centroid`, full viewport | 0.94 / 1.00 / 1.05 | 0.89–0.90 / 0.94–1.00 / 0.97–1.07 | ≈ −4 % (already alloc-free) |
+| luminance thumbnail 64×36 (every captured frame) | 0.038 / 0.044 / 0.046 | **0.028 / 0.031–0.033 / 0.035–0.036** | −26 % |
+| diff gate MSE ×60 | 0.084 / 0.097 / 0.100 | **0.041 / 0.045 / 0.048–0.051** | −51 % |
+| mic tap 32 ms, 48 kHz stereo → 16 kHz (per buffer) | 0.0106–0.0118 / 0.013 / 0.014–0.015 | **0.0016–0.0017 / 0.0020 / 0.0021** | **−85 %** |
+| TTS 200 ms chunk decode → AVAudioPCMBuffer | 0.0033–0.0038 / 0.0046–0.0053 / 0.0065–0.0067 | **0.0019–0.0020 / 0.0025–0.0039 / 0.0044–0.0054** | −45 % |
+| mic chunker, 512 samples | 0.0006–0.0007 | 0.0006 | flat |
+
+The "before" hot-path numbers come from the same bench run on the Phase 3 code before any edit (`p4_before.txt`). The audio "before" numbers come from reference re-implementations of the pre-Phase-4 code that live in the test file and run in the same process.
+
+**What changed:**
+- **`BufferPool` (new, `OpenDiveCore/Capture`)**
+  - Lock-protected (`OSAllocatedUnfairLock`) free lists, recycled by exact size and bounded (2 per size, 16 MB total).
+  - `ScaledBitmap` storage comes from the pool and returns to it in `deinit`.
+  - vImage's scale temp buffer, which `vImageScale_ARGB8888(nil)` otherwise mallocs and frees on every call, is also pooled.
+  - Pooled storage holds stale pixels, so `VImageComposer.scale` must overwrite every pixel. A test feeds a red frame, then a blue frame, and asserts no red pixel survives in the reused buffer.
+  - Steady state: 89 % hits; the 314 misses come from 6 distinct bench sizes against the 2-per-size cap.
+- **Honest pool result:** a same-run A/B (`[unpooled]` rows) shows the pool is neutral offline. macOS malloc already recycles freed large blocks in a tight loop. The VideoToolbox gain comes from the encoder-side changes:
+  - the quality property is set only when it changes, instead of an `NSNumber` + `VTSessionSetProperty` every frame;
+  - the pixel-buffer attributes dictionary is static;
+  - the session key is an integer instead of a `String`.
+
+  The pool stays as jitter insurance: in the real app, AX, JSON and WebSocket allocations interleave with frames. I can't prove its value offline; a live `--perf-bench` p99 will tell.
+- **`DetectorScratch` (template_match):** the search grid and candidate lists are reused (`ReactiveTargetEngine` owns one). There are no per-frame allocations, and results are identical to a fresh run (test).
+- **`color_blob`:** `abs()` per channel is replaced by one unsigned range compare per channel. An exhaustive test over 0…255 × targets × tolerances matches `abs`.
+- **Thumbnail / diff gate:**
+  - sample x-offsets are precomputed on the stack;
+  - samples are written in place into uninitialised storage;
+  - MSE and changed-fraction accumulate in `Int`.
+  - A **bit-exact** check against the old algorithm passes.
+- **ScreenCaptureEngine:** the frame-listener array is snapshotted when listeners change, not rebuilt 60× per second.
+
+### 2. `reactive_reflex` end to end
+
+**Headless wire test (`ReactiveWireDaemonTests`, runs in `swift test`, no TCC or screen; skips if `uv` or `daemon/` is missing; about 0.2 s each):**
+- **Swift → daemon:** Swift-encoded payloads go through the real `opendive_daemon.protocol.parse` (strict Pydantic, `extra=forbid`). All pass:
+  - `reactive.event` (with and without `last_reaction_ms`);
+  - `reactive.ended` for all 11 reasons, with whole-number doubles such as `elapsed_ms: 1500` (strict `float` accepts JSON ints, verified);
+  - a `trigger: "reactive_end"` `frame_meta` with `timing`.
+- **Negative controls:** a bogus reason and an extra field are both rejected, which proves strict validation is active.
+- **Daemon → Swift:** `reactive.start` for all **5 modes**, built exactly as `state.reactive_click` builds it, plus `reactive.cancel` for all 4 reasons, all decode in Swift. `ReactiveLimits.validate` accepts every start.
+- `Capability.all` equals the daemon's `CAPABILITIES`.
+
+**Field-by-field check against `daemon/src/opendive_daemon/protocol.py` (read-only):**
+- `ReactiveStart`, `ReactiveEvent`, `ReactiveEnded` and `ReactiveCancel` all match.
+- Swift decodes the daemon's int `offset_x`/`offset_y` into `Double`, and `keys: null` and `button` defaults are handled.
+- `ReactiveEndReason` is a strict subset of the daemon's enum. The only gap is `session_stop`: see Contract Proposal 18.
+
+**`--v11-integration`, extended (code-complete; needs the re-signed bundle to run):**
+- **Turn 2 script:** `reactive_click` (`color_blob`, magenta, 3 actions max, 1.5 s timeout) → `task_complete`.
+- **Harness flow:**
+  - routes `reactive.start` → `ReactiveLimits` → the real `ReactiveTargetEngine` on the live 60 fps stream, with **`dryRun: true`**;
+  - `reactive.event` / `reactive.ended` are sent, followed by the `reactive_end` verification frame;
+  - `reactive.cancel` is honoured.
+- **Dry-run guarantee:** detections count as actions, but the executor is never called. The check asserts `executor.lastInputNs` is unchanged.
+- **9 new checks:**
+  - start fields (mode, basis, display, ROI, max_actions);
+  - the app accepted the start;
+  - `reactive.ended` sent, with a non-error reason;
+  - zero CGEvents posted;
+  - the `reactive_end` frame was sent;
+  - the daemon recorded `reactive.ended` with `matched:true`;
+  - the daemon logged `frame.received reason=reactive_end`;
+  - the daemon recorded `reactive.start`;
+  - the next LLM round carries the verification image.
+- READY now requires all 4 capabilities.
+
+**Safety gap closed:** `ActionExecutor.reflexClick`/`reflexKey` bypassed the batch-level protected-UI guard. They now throw `ExecutorError.protectedUI`, which ends the reflex with `reason: error`.
+
+### 3. SecurityAgent pre-flight guard (`LiveInputGate`, `OpenDiveCore/Input`)
+
+- **Latching:** once a protected bundle is frontmost, the gate stays tripped for the rest of the run. A disappearing dialog does not resume input.
+- **Explicit message:** "ABORTED before <step>: a system authentication dialog is frontmost (…); no further input will be posted. Dismiss it and rerun."
+- **`--live-selftest`:**
+  - a pre-flight check runs before anything else;
+  - a gate check runs before each of steps 1, 1b, 1c, 2, 3, 3b and 5;
+  - the shared `run()` batch helper checks the gate on **every** batch of every sub-check; a refused batch returns `error` without calling the executor.
+- **`--perf-bench`:**
+  - pre-flight checks run before capture, before the ipc/recorder/audio sections, and before the bench-window sections;
+  - `BenchWindow.userInterrupted()`, which guards every bench loop, now also trips on the gate (3 unguarded key/typing loops got the guard);
+  - `DirectClicker.click` (raw CGEvents that bypass the executor) refuses when the gate is tripped;
+  - a tripped run writes the reason into `board.notes` and returns false.
+- **Tests:** 5 (every protected bundle, case-insensitive; latch until reset; nil frontmost; concurrency).
+
+### 4. Audio / voice latency audit
+
+**Mic tap:**
+- **Sizing:** 32 ms requested (`max(256, rate × 0.032)`). That matches the 512-sample (32 ms) wire chunk, so the requested size is right. macOS may deliver larger buffers, so `mic.first_chunk` now records `tap_frames`/`tap_ms`, and the `audio.started` flight-recorder event records `tap_requested_frames`.
+- **Pending:** measure the actual delivered size on the next live run.
+
+**`MicResampler`:**
+- 3–5 allocations per tap buffer before (mono `[Float]`, SRC input and output `AVAudioPCMBuffer`s, normaliser buffer, result array). Now **0 on the audio thread**: `withConverted` hands reused storage to the engine, and 16 kHz mono is passed through with no copy.
+- The SRC input is **double-buffered**: Core Audio requires input to stay valid until the converter's next input-block call.
+- **Bit-identical** to the old allocating implementation across 7 tap formats with varying and growing block sizes (AirPods 24 k/16 k, 48 k stereo, 44.1 k, VP 3-ch, int16 interleaved, 16 k stereo).
+
+**Chunker:**
+- encodes straight from pending storage;
+- `appendSilence` replaces the zero arrays for echo-gated blocks;
+- `reset` keeps capacity (it runs on every muted or PTT-gated buffer).
+
+**TTS:**
+- wire bytes are copied once into the player buffer (`copyFloat32LE`), instead of Data → `[Float]` → buffer;
+- first-chunk scheduling was already immediate (the player is kept in `.play()`), so it is unchanged.
+
+**`TTSEchoGate` tail:**
+- `.dataPlayedBack` fires at *render* time, but Bluetooth output adds about 150–250 ms before the sound is heard, which the fixed 0.3 s tail under-covered.
+- New: `effectiveTail = max(0.3 s, outputLatency + 0.15 s)`, where `outputLatency = engine.outputNode.presentationLatency` (logged as `output_latency_ms` / `echo_tail_ms`).
+- **Never shorter than before:** zero regression for AirPods, longer only on high-latency routes; garbage latency is ignored and capped at 1 s.
+- **Not shortened:** cutting the post-TTS barge-in dead zone needs live AirPods latency numbers first.
+- All original `TTSEchoGateTests` pass unchanged; there are 4 new tail tests.
+
+### Phase 3 → Phase 4 summary
+
+| Metric | Phase 3 | Phase 4 |
+|---|---|---|
+| Push frame (scale + VT q65, 1024) p50 / p99 | 2.13 / 2.66 ms | **1.72 / 2.09 ms** |
+| `color_blob` full viewport | 1.77 ms | **0.76 ms** |
+| Per-frame thumbnail + diff gate | 0.038 + 0.0014 ms | 0.028 + 0.0007 ms |
+| template_match per-frame allocations | grid + ~10 arrays | **0** (scratch reuse) |
+| Mic tap processing per 32 ms buffer | 11 µs, 3–5 allocations | **1.7 µs, 0 allocations** |
+| TTS chunk decode | 2 copies | 1 copy |
+| reactive_reflex vs real daemon | daemon unit tests only | **cross-language wire test in `swift test`** + dry-run live harness (pending run) |
+| Auth-dialog safety | executor batches only | + reflex primitives, + both harnesses (latching pre-flight gate) |
+| Tests | 203 | **236** |
+
+### Pending: needs the user at the Mac (SecurityAgent dismissed)
+1. `./scripts/bundle.sh release` (Terminal Local Signing).
+2. `--v11-integration`: now 24 checks, including the dry-run reactive turn.
+3. `--live-selftest`: Phase 3 pacing and typing verification, now gated.
+4. `--perf-bench`: live `encode.jpeg_engine`; pool p99 on real frames; 5-mode arena.
+5. Read `output_latency_ms` and `tap_frames` from the audio flight-recorder events on AirPods to decide whether the echo tail or tap size can safely shrink.

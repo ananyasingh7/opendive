@@ -324,21 +324,72 @@ def public_speech(text):
     return " ".join(dict.fromkeys(sentences[:2]))
 
 
-def compact_schema(value):
-    if isinstance(value, dict):
-        return {
-            k: compact_schema(v)
-            for k, v in value.items()
-            if not (k == "title" and isinstance(v, str)) and v is not None
+DESCRIPTIONS = {
+    "mouse_click": "Click element_id or x,y",
+    "mouse_move": "Hover over a target",
+    "mouse_drag": "Drag between two points",
+    "scroll": "Scroll by signed deltas",
+    "type_text": "Type into focused field",
+    "key_press": "Press one key chord",
+    "focus_app": "Launch or focus app",
+    "wait": "Wait for UI change",
+    "batch_actions": "Required for predictable multi-step edits",
+    "annotate_highlight": "Highlight element_id or rectangle",
+    "annotate_arrow": "Draw directional arrow",
+    "annotate_diagram": "Draw labeled node graph",
+    "annotate_callout": "Show text at point",
+    "annotate_draw": "Draw freehand strokes",
+    "clear_annotations": "Clear selected or all annotations",
+    "speak": "Ask question or explain blocker",
+    "task_complete": "Report verified outcome or answer",
+    "reactive_click": "Watch and react locally",
+    "inspect_region": "Zoom into unclear rectangle",
+}
+
+
+def compact_schema(cls):
+    """Project strict validators to a concise planner schema. Never mutate validators."""
+    schema = cls.model_json_schema()
+
+    def project(node):
+        if "$ref" in node:
+            return project(schema["$defs"][node["$ref"].split("/")[-1]])
+        if "anyOf" in node:
+            return project(next(x for x in node["anyOf"] if x.get("type") != "null"))
+        out = {k: node[k] for k in ("type", "enum", "required") if k in node}
+        if "items" in node:
+            out["items"] = project(node["items"])
+        if "properties" in node:
+            out["properties"] = {
+                k: project(v)
+                for k, v in node["properties"].items()
+                if k != "risk_level"
+            }
+        return out
+
+    if cls is Batch:
+        # Step is a union of the eight desktop schemas already in this catalog.
+        schema["properties"]["actions"]["items"] = {
+            "type": "object",
+            "required": ["tool", "args"],
+            "properties": {
+                "tool": {"type": "string", "enum": list(ACTIONS)},
+                "args": {"type": "object"},
+            },
         }
-    if isinstance(value, list):
-        return [compact_schema(v) for v in value]
-    return value
+    if cls is ReactiveClick:
+        schema["required"].append("stop_on")
+    return project(schema)
 
 
 @cache
 def catalog(guide, capabilities=frozenset()):
-    available = TOOLS.copy()
+    available = {
+        name: cls
+        for name, cls in TOOLS.items()
+        if name in {"speak", "task_complete"}
+        or guide == (name.startswith("annotate_") or name == "clear_annotations")
+    }
     if not guide and "reactive_reflex" in capabilities:
         available["reactive_click"] = ReactiveClick
     if "roi_capture" in capabilities:
@@ -348,23 +399,11 @@ def catalog(guide, capabilities=frozenset()):
             "type": "function",
             "function": {
                 "name": name,
-                "parameters": compact_schema(cls.model_json_schema()),
-                **(
-                    {
-                        "description": (
-                            "Act only. For explicitly requested repeated visual targets, call alone on a full frame. "
-                            "Use a tight normalized ROI and one signature: color_blob rgb, diff_centroid diff_threshold, "
-                            "template_match template_roi, text_match text or ax_appear ax_label/ax_role. "
-                            "Verify the ending frame. Never repeat sends, submits or window operations."
-                        )
-                    }
-                    if name == "reactive_click"
-                    else {}
-                ),
+                "description": DESCRIPTIONS[name],
+                "parameters": compact_schema(cls),
             },
         }
         for name, cls in available.items()
-        if not guide or name not in (*ACTIONS, "batch_actions")
     ]
 
 

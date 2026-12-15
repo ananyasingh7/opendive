@@ -52,7 +52,11 @@ final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private var waiters: [Waiter] = []
-    private var listeners: [UUID: (CapturedFrame) -> Void] = [:]
+    private var listeners: [UUID: (CapturedFrame) -> Void] = [:] {
+        didSet { listenerSnapshot = Array(listeners.values) }
+    }
+    /// Rebuilt only when listeners change, so the 60 fps sample handler copies a reference instead of a new array.
+    private var listenerSnapshot: [(CapturedFrame) -> Void] = []
     private(set) var displayID: CGDirectDisplayID?
     private(set) var fps = ScreenCaptureEngine.defaultFPS
     /// Display bounds (Quartz) of the running stream.
@@ -338,7 +342,7 @@ extension ScreenCaptureEngine: SCStreamOutput {
             if thumbnailHistory.count > 64 { thumbnailHistory.removeFirst(thumbnailHistory.count - 64) }
             let changed = diffGate.evaluate(thumbnail)
             if changed { lastChangeAt = now }
-            return (frame, changed, Array(self.listeners.values))
+            return (frame, changed, listenerSnapshot)
         }
         resumeWaiters(with: frame)
         listeners.forEach { $0(frame) }

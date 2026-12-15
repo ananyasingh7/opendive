@@ -37,14 +37,22 @@ public enum ColorBlobFinder {
         let bytes = base.assumingMemoryBound(to: UInt8.self)
         var count = 0, sumX = 0, sumY = 0
         var minX = Int.max, minY = Int.max, maxX = Int.min, maxY = Int.min
-        let tr = Int(color.r), tg = Int(color.g), tb = Int(color.b)
+        // |v - t| <= tol  ⇔  lo <= v <= hi  ⇔  UInt(v - lo) <= hi - lo (one unsigned compare per channel, no abs).
+        let tol = max(0, tolerance)
+        func range(_ t: UInt8) -> (lo: Int, span: UInt) {
+            let lo = max(0, Int(t) - tol)
+            return (lo, UInt(min(255, Int(t) + tol) - lo))
+        }
+        let r = range(color.r), g = range(color.g), b = range(color.b)
+        let maxXEnd = Int(area.maxX), maxYEnd = Int(area.maxY)
         var y = Int(area.minY)
-        while y < Int(area.maxY) {
+        while y < maxYEnd {
             let row = bytes + y * bytesPerRow
             var x = Int(area.minX)
-            while x < Int(area.maxX) {
+            while x < maxXEnd {
                 let p = row + x * 4
-                if abs(Int(p[2]) - tr) <= tolerance, abs(Int(p[1]) - tg) <= tolerance, abs(Int(p[0]) - tb) <= tolerance {
+                if UInt(bitPattern: Int(p[2]) - r.lo) <= r.span, UInt(bitPattern: Int(p[1]) - g.lo) <= g.span,
+                   UInt(bitPattern: Int(p[0]) - b.lo) <= b.span {
                     count += 1
                     sumX += x
                     sumY += y

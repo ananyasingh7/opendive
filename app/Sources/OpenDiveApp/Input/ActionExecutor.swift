@@ -163,6 +163,8 @@ final class ActionExecutor: @unchecked Sendable {
         case openFailed(String, String)
         case target(TargetResolutionError)
         case keys(KeyMapError)
+        /// A system authentication dialog / login window is frontmost: no synthetic input, ever.
+        case protectedUI(String)
 
         var description: String {
             switch self {
@@ -173,6 +175,7 @@ final class ActionExecutor: @unchecked Sendable {
             case .openFailed(let n, let reason): return "could not open \(n): \(reason)"
             case .target(let e): return "target: \(e)"
             case .keys(let e): return "keys: \(e)"
+            case .protectedUI(let bundle): return "a system authentication dialog is frontmost (\(bundle)); input refused"
             }
         }
     }
@@ -427,10 +430,19 @@ final class ActionExecutor: @unchecked Sendable {
 
     // MARK: Reflex primitives (ReactiveTargetEngine)
 
+    /// The batch path checks this per action; reflex primitives bypass `execute`, so they check it themselves.
+    private func refuseIfProtectedFrontmost() throws {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        guard InputPolicy.isProtectedFrontmost(bundleId: front) else { return }
+        Flight.rec("action", "refused.protected_ui", ["frontmost": .of(front), "path": .string("reflex")])
+        throw ExecutorError.protectedUI(front ?? "?")
+    }
+
     /// Zero-glide click: one mouseMoved, mouse-down, 4 ms hold, mouse-up. Returns the mouse-down post time (ns).
     /// The caller owns abort checks; this never sleeps longer than the hold.
     @discardableResult
     func reflexClick(at point: CGPoint, button: String = "left") throws -> UInt64 {
+        try refuseIfProtectedFrontmost()
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
             switch button.lowercased() {
             case "right": return (.rightMouseDown, .rightMouseUp, .right)
@@ -449,6 +461,7 @@ final class ActionExecutor: @unchecked Sendable {
     /// One chord with a 5 ms hold. Returns the key-down post time (ns).
     @discardableResult
     func reflexKey(_ chord: KeyChord) throws -> UInt64 {
+        try refuseIfProtectedFrontmost()
         guard let keyCode = chord.keyCode,
               let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {

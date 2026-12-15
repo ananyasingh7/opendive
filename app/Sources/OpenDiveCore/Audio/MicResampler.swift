@@ -1,5 +1,6 @@
 // ABOUTME: Converts any mic tap format (AirPods HFP 16/24 kHz, 48 kHz stereo webcams, int16, VP multi-channel) to 16 kHz mono float.
 // ABOUTME: Two stages: format normalise → explicit mono mix (no converter downmix, which fails for >2ch without a layout) → stateful SRC.
+// ABOUTME: Working buffers are reused across tap callbacks (no per-buffer allocations on the audio thread).
 
 import AVFoundation
 
@@ -52,28 +53,59 @@ public final class MicResampler {
         return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.sampleRate, interleaved: false, channelLayout: layout)
     }
 
+    // Reused per-tap working buffers (audio thread only; one resampler per graph). Grown, never shrunk.
+    private var normalisedBuffer: AVAudioPCMBuffer?
+    /// Two mono buffers used alternately: Core Audio requires input handed to the converter to stay valid until its
+    /// input block is called again, which only happens inside the *next* convert call.
+    private var monoBuffers: [AVAudioPCMBuffer?] = [nil, nil]
+    private var monoIndex = 0
+    private var outputBuffer: AVAudioPCMBuffer?
+
     /// Converts one tap buffer. Sample-rate-converter state persists across calls, so streaming is seamless.
     public func convert(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        withConverted(buffer) { Array($0) } ?? []
+    }
+
+    /// Allocation-free variant: `body` sees the 16 kHz mono samples in reused storage, valid only during the call.
+    /// Returns nil (body not called) when the buffer produced no output.
+    public func withConverted<R>(_ buffer: AVAudioPCMBuffer, _ body: (UnsafeBufferPointer<Float>) -> R) -> R? {
         guard buffer.frameLength > 0, let floatBuffer = normalised(buffer),
-              let channels = floatBuffer.floatChannelData else { return [] }
+              let channels = floatBuffer.floatChannelData else { return nil }
         let frames = Int(floatBuffer.frameLength)
         let channelCount = Int(floatBuffer.format.channelCount)
 
+        // Mono, 16 kHz already: hand channel 0 over without any copy.
+        if rateConverter == nil, channelCount != 2 {
+            return body(UnsafeBufferPointer(start: channels[0], count: frames))
+        }
+        guard let mono = reusable(&monoBuffers[monoIndex], format: monoFormat, frames: frames),
+              let monoData = mono.floatChannelData?[0] else { return nil }
+        monoIndex ^= 1
+        mono.frameLength = AVAudioFrameCount(frames)
         // Mono mix: average a stereo pair; for ≥3 channels (VoiceProcessing aggregates) channel 0 is the processed voice.
-        var mono = [Float](repeating: 0, count: frames)
         if channelCount == 2 {
             let l = channels[0], r = channels[1]
-            for i in 0..<frames { mono[i] = (l[i] + r[i]) * 0.5 }
+            for i in 0..<frames { monoData[i] = (l[i] + r[i]) * 0.5 }
         } else {
-            mono.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: channels[0], count: frames) }
+            monoData.update(from: channels[0], count: frames)
         }
-        guard let rateConverter else { return mono }
-        return resample(mono, with: rateConverter)
+        guard let rateConverter else { return body(UnsafeBufferPointer(start: monoData, count: frames)) }
+        guard let out = resample(mono, with: rateConverter), let data = out.floatChannelData else { return nil }
+        return body(UnsafeBufferPointer(start: data[0], count: Int(out.frameLength)))
+    }
+
+    /// `slot` if it can hold `frames`, otherwise a new (larger) buffer stored back into `slot`.
+    private func reusable(_ slot: inout AVAudioPCMBuffer?, format: AVAudioFormat, frames: Int) -> AVAudioPCMBuffer? {
+        if let existing = slot, Int(existing.frameCapacity) >= frames { return existing }
+        let fresh = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(max(frames, 256)))
+        slot = fresh
+        return fresh
     }
 
     private func normalised(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let normaliser else { return buffer }
-        guard let out = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: buffer.frameLength) else { return nil }
+        guard let out = reusable(&normalisedBuffer, format: floatFormat, frames: Int(buffer.frameLength)) else { return nil }
+        out.frameLength = 0
         do {
             try normaliser.convert(to: out, from: buffer)
         } catch {
@@ -82,14 +114,11 @@ public final class MicResampler {
         return out
     }
 
-    private func resample(_ mono: [Float], with converter: AVAudioConverter) -> [Float] {
-        guard let input = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(mono.count)) else { return [] }
-        input.frameLength = AVAudioFrameCount(mono.count)
-        mono.withUnsafeBufferPointer { input.floatChannelData![0].update(from: $0.baseAddress!, count: mono.count) }
-
+    private func resample(_ input: AVAudioPCMBuffer, with converter: AVAudioConverter) -> AVAudioPCMBuffer? {
         let ratio = PCMCodec.micSampleRate / monoFormat.sampleRate
-        let capacity = AVAudioFrameCount(Double(mono.count) * ratio + 64)
-        guard let out = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) else { return [] }
+        let capacity = Int(Double(input.frameLength) * ratio + 64)
+        guard let out = reusable(&outputBuffer, format: Self.outputFormat, frames: capacity) else { return nil }
+        out.frameLength = 0
 
         var consumed = false
         var error: NSError?
@@ -103,7 +132,7 @@ public final class MicResampler {
             inputStatus.pointee = .haveData
             return input
         }
-        guard status != .error, let data = out.floatChannelData, out.frameLength > 0 else { return [] }
-        return Array(UnsafeBufferPointer(start: data[0], count: Int(out.frameLength)))
+        guard status != .error, out.frameLength > 0 else { return nil }
+        return out
     }
 }

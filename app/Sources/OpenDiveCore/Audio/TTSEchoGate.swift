@@ -4,13 +4,25 @@
 import Foundation
 
 public struct TTSEchoGate: Sendable {
-    /// Room/earbud echo still decaying after the last sample is rendered.
+    /// Room/earbud echo still decaying after the last sample is rendered. Also the floor of `effectiveTail`.
     public static let tail: TimeInterval = 0.3
+    /// Acoustic decay budget added on top of the measured output latency.
+    public static let acousticDecay: TimeInterval = 0.15
     /// If playback callbacks never arrive (device vanished), open the gate this long after the expected end.
     public static let lostCallbackGrace: TimeInterval = 1.5
 
     /// With working AEC the mic stays full-duplex so the user can barge in by voice.
     public var aecActive = false
+    /// Render → audible delay of the output route (AVAudioOutputNode.presentationLatency). `.dataPlayedBack` fires at
+    /// render time, so on high-latency routes (Bluetooth A2DP/HFP: often 0.15–0.25 s) the last samples are heard after
+    /// it. The tail is extended to cover that; it is never shortened below `tail`.
+    public var outputLatency: TimeInterval = 0
+
+    /// Silence kept after drain: `max(tail, outputLatency + acousticDecay)`.
+    public var effectiveTail: TimeInterval {
+        let latency = outputLatency.isFinite ? min(max(0, outputLatency), 1.0) : 0
+        return max(Self.tail, latency + Self.acousticDecay)
+    }
     public private(set) var epoch = 0
     private var pendingBuffers = 0
     private var expectedEnd: Date?
@@ -57,7 +69,7 @@ public struct TTSEchoGate: Sendable {
     public func isGating(at now: Date) -> Bool {
         guard !aecActive else { return false }
         if isPlaying(at: now) { return true }
-        if let drainedAt, now.timeIntervalSince(drainedAt) < Self.tail { return true }
+        if let drainedAt, now.timeIntervalSince(drainedAt) < effectiveTail { return true }
         return false
     }
 }
