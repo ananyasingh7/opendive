@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, create_model, model_validator
 
+CAPABILITIES = ["post_action_push", "roi_capture", "frame_timing"]
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 Mode = Literal["act", "guide"]
 Speed = Literal["normal", "fastest"]
@@ -109,13 +110,36 @@ Reason = schema("Reason", reason=str)
 Region = schema("Region", reason=str, bounds=Bounds)
 
 
+class Timing(Schema):
+    captured_at_ms: float | None = None
+    frame_age_ms: float | None = None
+    compose_ms: float | None = None
+    ax_ms: float | None = None
+    bytes: int | None = None
+
+
+class CaptureAfter(Schema):
+    observation_id: UID
+    max_edge: int
+    quality: int
+    include_ax: bool
+    settle_ms_max: int
+
+
 class FrameMeta(Schema):
     frame_id: UID
     mime_type: Literal["image/webp", "image/jpeg"]
     display_id: int
     width: int
     height: int
-    trigger: Literal["on_demand", "diff", "post_action"]
+    trigger: Literal["on_demand", "diff", "post_action", "roi", "reactive_end"]
+    batch_id: UID | None = None
+    observation_id: UID | None = None
+    basis_frame_id: UID | None = None
+    roi: Bounds | None = None
+    settled: bool | None = None
+    settle_ms: float | None = None
+    timing: Timing | None = None
     frontmost_app: App | None = None
     ax_elements: list[Element]
     redacted_regions: list[Region]
@@ -130,7 +154,12 @@ class FrameMeta(Schema):
 Incoming = {
     "ping": Empty,
     "session.start": schema(
-        "Start", mode=Mode, speed=Speed, display=Display, ptt_enabled=bool
+        "Start",
+        mode=Mode,
+        speed=Speed,
+        display=Display,
+        ptt_enabled=bool,
+        capabilities=(list[str], []),
     ),
     "session.stop": Reason,
     "session.pause": Reason,
@@ -207,7 +236,11 @@ Outgoing = {
     "state.changed": schema("Change", state=State, previous=State, reason=str),
     "perception.request_frame": schema(
         "Capture",
-        reason=Literal["turn_start", "observe", "post_action"],
+        reason=Literal["turn_start", "observe", "post_action", "roi"],
+        request_id=(UID | None, None),
+        include_ax=(bool, True),
+        roi=(Bounds | None, None),
+        basis_frame_id=(UID | None, None),
         max_edge=int,
         quality=int,
     ),
@@ -221,6 +254,7 @@ Outgoing = {
         batch_id=UID,
         speed=Speed,
         stop_on_ui_change=bool,
+        capture_after=(CaptureAfter | None, None),
         actions=Annotated[list[Action], Field(min_length=1, max_length=8)],
     ),
     "action.cancel_batch": schema(

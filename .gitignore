@@ -32,3 +32,9 @@ daemon/.ruff_cache/
 # Local logs & preview dumps
 *.log
 /tmp/
+
+# Raw benchmark outputs (keep benchmark scripts tracked)
+daemon/benchmarks/*.jsonl
+daemon/benchmarks/*.json
+daemon/benchmarks/*.png
+

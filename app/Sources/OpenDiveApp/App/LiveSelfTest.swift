@@ -136,6 +136,11 @@ enum LiveSelfTest {
             await run(actions, mapper: mapper, speed: speed)
         }
 
+        // 1c. Phase 2 pacing: clicks, double-clicks and repeated key_press on native controls, Normal and Fastest.
+        await clickChecks(check: check) { actions, mapper, speed in
+            await run(actions, mapper: mapper, speed: speed)
+        }
+
         // 2. focus_app through the real executor.
         let focus = await run([spec(.focusApp, ActionArgs(appName: "Calendar"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))
         try? await Task.sleep(nanoseconds: 600_000_000)
@@ -311,6 +316,91 @@ enum LiveSelfTest {
         }
         note(failures == 0 ? "RESULT: all checks passed" : "RESULT: \(failures) check(s) failed")
         return failures == 0
+    }
+}
+
+extension LiveSelfTest {
+    /// NSButton presses, NSView double-click recognition and `key_press` repeats into an NSTextField, each at Normal and
+    /// Fastest pacing: proves the shorter holds/hover (Phase 2) never drop a click or key on native controls.
+    fileprivate static func clickChecks(
+        check: (Bool, String) -> Void,
+        run: (_ actions: [ActionSpec], _ mapper: CoordinateMapper, _ speed: SpeedMode) async -> ActionResultPayload
+    ) async {
+        func spec(_ tool: ActionTool, _ args: ActionArgs) -> ActionSpec {
+            ActionSpec(actionId: UUID().uuidString.lowercased(), tool: tool, args: args)
+        }
+        let counter = ClickCounter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 220), styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "OpenDive click self-test"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        let button = NSButton(title: "Press", target: counter, action: #selector(ClickCounter.pressed(_:)))
+        button.frame = NSRect(x: 20, y: 150, width: 120, height: 32)
+        let pad = DoubleClickPad(frame: NSRect(x: 180, y: 120, width: 140, height: 80))
+        let field = NSTextField(frame: NSRect(x: 20, y: 30, width: 480, height: 28))
+        [button, pad, field].forEach { window.contentView?.addSubview($0) }
+        window.center()
+        defer { window.orderOut(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
+        guard let screen = window.screen, let displayID = DisplayCatalog.displayID(of: screen),
+              let display = DisplayCatalog.display(id: displayID) else {
+            check(false, "click checks: no screen for the scratch window")
+            return
+        }
+        let mapper = display.mapper
+        func norm(_ view: NSView) -> ActionArgs {
+            let cocoa = window.convertToScreen(view.convert(view.bounds, to: nil))
+            let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+            let q = CGPoint(x: cocoa.midX, y: primaryMaxY - cocoa.midY)
+            let b = mapper.displayBounds
+            return ActionArgs(x: Double((q.x - b.minX) / b.width * 1000), y: Double((q.y - b.minY) / b.height * 1000))
+        }
+        for speed in [SpeedMode.normal, .fastest] {
+            counter.presses = 0
+            let started = Date()
+            var ok = 0
+            for _ in 0..<15 where await run([spec(.mouseClick, norm(button))], mapper, speed).status == .ok { ok += 1 }
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            check(counter.presses == 15 && ok == 15, "NSButton \(speed.rawValue): \(counter.presses)/15 presses in \(ms) ms")
+
+            pad.doubleClicks = 0
+            pad.singleClicks = 0
+            var args = norm(pad)
+            args.clicks = 2
+            for _ in 0..<5 {
+                _ = await run([spec(.mouseClick, args)], mapper, speed)
+                try? await Task.sleep(nanoseconds: 600_000_000) // beyond the double-click interval between pairs
+            }
+            check(pad.doubleClicks == 5, "double-click \(speed.rawValue): \(pad.doubleClicks)/5 recognized (clickCount==2), singles=\(pad.singleClicks)")
+
+            field.stringValue = ""
+            window.makeFirstResponder(field)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let keys = await run([spec(.keyPress, ActionArgs(keys: ["x"], repeat: 20))], mapper, speed)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            check(keys.status == .ok && field.stringValue == String(repeating: "x", count: 20),
+                  "key_press repeat 20 \(speed.rawValue): got \(field.stringValue.count) chars in \(keys.elapsedMs) ms")
+            window.makeFirstResponder(nil)
+        }
+    }
+}
+
+@MainActor
+private final class ClickCounter: NSObject {
+    var presses = 0
+    @objc func pressed(_ sender: NSButton) { presses += 1 }
+}
+
+private final class DoubleClickPad: NSView {
+    var doubleClicks = 0
+    var singleClicks = 0
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { doubleClicks += 1 } else if event.clickCount == 1 { singleClicks += 1 }
     }
 }
 

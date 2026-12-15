@@ -21,6 +21,8 @@ public enum MessageType {
     public static let actionResult = "action.result"
     public static let modelsStatusRequest = "models.status_request"
     public static let modelsDownloadRequest = "models.download_request"
+    public static let reactiveEvent = "reactive.event"
+    public static let reactiveEnded = "reactive.ended"
 
     // Daemon → App
     public static let stateChanged = "state.changed"
@@ -35,6 +37,8 @@ public enum MessageType {
     public static let overlayCommand = "overlay.command"
     public static let safetyPrompt = "safety.prompt"
     public static let modelsStatus = "models.status"
+    public static let reactiveStart = "reactive.start"
+    public static let reactiveCancel = "reactive.cancel"
 }
 
 /// Strongly typed envelope.

@@ -27,11 +27,11 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 160/160 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 197/197 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
-  $ swift test                       → Executed 160 tests, with 0 failures (0 unexpected)
+  $ swift test                       → Executed 197 tests, with 0 failures (0 unexpected)
   $ ./scripts/bundle.sh release      → build/OpenDive.app assembled; signed with "Terminal Local Signing"; codesign --verify --strict OK
   $ swift format lint (4-space cfg)  → 0 import-order / naming / force-try findings (formatting-only rules not enforced; no repo lint config exists)
   $ open -n -W build/OpenDive.app --args --live-selftest <report>   → RESULT: all checks passed (see live-test section below)
@@ -323,6 +323,8 @@
       - ignore VAD triggers whose transcript closely matches recent `speech.public` text;
       - require a longer trigger (e.g. ≥400 ms) for barge-in during ACTING.
   15. **SPEC §4.3 AX budget.** The app now uses 45 ms (was 25 ms), ranks inputs first, and includes popover and sheet windows. Without this, Calendar popover fields and Messages' compose field were cut off. *Proposal:* update SPEC §4.3 to "≤50 ms" (the cap stays at 120 elements). `daemon/` and the wire format are unaffected.
+  16. **Performance hill-climb proposals P-A…P-E** (post-action frame piggyback, `include_ax`/ROI zoom, reactive reflex engine messages, settle de-duplication): see `## Performance Hill-Climb Baseline & Plan` → "IPC contract proposals" at the end of this file.
+  17. **IPC v1.1 app-side interpretations (Phase 2, implemented):** see `## Phase 2 Hill-Climb (IPC v1.1) — Before/After` → "Contract notes" at the end of this file (displayTime semantics, quiet-window definition, ROI AX bounds, `include_ax:false` masking, reactive reason mapping, SPEC §5 pacing change).
 
 - **Notes for Next Session / Integrator:**
   - **Layout.**
@@ -349,3 +351,328 @@
     - AX snapshot and secure-field masking cover the **frontmost** app only. Blocklisted apps are blacked out on any visible window regardless of z-order, including when partly occluded, which over-masks on purpose.
     - The Dock/Finder icon before launch is the generic one; the runtime icon is drawn in code. An `.icns` can be added to `bundle.sh` later.
     - The capture stream runs at logical resolution (not Retina pixels), since every frame is downscaled to ≤1440 px anyway.
+
+
+## Performance Hill-Climb Baseline & Plan
+
+*Phase 1, 2026-12-14. Baseline only: no production behaviour changed except two opt-in parameters (`ScreenCaptureEngine.start(fps:includeOwnWindows:)`, `FrameComposer.compose(codec:)`), both defaulting to the shipped values.*
+
+### How to reproduce
+- `cd app && ./scripts/bundle.sh release && open -n -W --env OPENDIVE_LOG_DIR=<tmp> build/OpenDive.app --args --perf-bench <out>.json [--perf-only capture,encode,ax,pipeline,actions,detect,ipc,recorder,audio,arena] [--perf-iterations 100]`
+- Writes `<out>.json` (machine-readable: env, every row with n/mean/p50/p95/min/max, the encode matrix, arena results) and `<out>.txt` (scoreboard table). About 130 s for everything.
+- The signed app is required (AX + Screen Recording TCC). The bench clicks and types **only into its own window** (1100×700 on the primary display, floating). It aborts on Esc or if the physical mouse moves. AX timings activate Calendar/Finder/Messages read-only, then restore the previous app and cursor.
+- Code: `OpenDiveApp/App/PerfBench.swift` (runner, bench window, direct clicker, loopback WebSocket); `OpenDiveCore/Perf/{PerfStats,ColorBlobFinder}.swift` (unit-tested in `PerfBenchTests`, 5 tests → **165/165**).
+- Machine: M4 Max (14 cores), 36 GB, macOS 27.2. Four displays, **all scale 1** (no Retina). Work display = ultrawide id 5 (5120×1440); frontmost Rex window → anchored viewport 2589×1440. Timing uses `DispatchTime.uptimeNanoseconds` (mach_absolute_time).
+
+### Baseline (p50 / p95, ms unless noted)
+
+**Capture (production stream: SCStream, 30 fps cap, BGRA, logical resolution)**
+
+| metric | p50 | p95 | note |
+|---|---|---|---|
+| hot ring grab `latestFrame` | <0.001 | <0.001 | already a hot SCStream ring (2 frames), no per-request spin-up |
+| stream start → first frame | 70.7 | 121 | only on display switch |
+| diff thumbnail 64×36 per stream frame | 0.04 | 0.06 | negligible |
+| one-shot `SCScreenshotManager` (not used) | 26.6 | 35.0 | why the hot stream matters |
+| bytes per stream frame | — | — | **29.5 MB** (5120×1440 BGRA) although only 2589×1440 is ever used |
+
+**Resize + encode (real ultrawide frame, 2589×1440 viewport of a text-dense terminal; ImageIO has no WebP encoder here, so production is JPEG)**
+
+| current path (CI crop → CGImage → CGContext .high draw → ImageIO JPEG) | q80 | q65 | q55 |
+|---|---|---|---|
+| 1440×801 | 13.8 ms / 346 KB | 13.3 / 276 KB | 13.0 / 226 KB |
+| 1024×570 | 11.0 / 188 KB | 11.0 / 149 KB | 10.6 / 121 KB |
+| 896×498 | 9.4 / 149 KB | 9.1 / 117 KB | 8.7 / 94 KB |
+| 768×427 | 8.4 / 107 KB | 8.3 / 84 KB | 8.2 / 67 KB |
+
+- Stage split at 1024/q65: CI crop→CGImage **2.2**, CGContext high-quality resize **5.6**, JPEG encode **2.2**. The resize is half the cost.
+- Candidates at q65 (p50):
+
+  | edge | CI GPU (Lanczos + `jpegRepresentation`) | vImage scale + ImageIO JPEG |
+  |---|---|---|
+  | 1440 | 2.9 ms / 313 KB | 5.7 ms / 272 KB |
+  | 1024 | 2.8 / 175 KB | **3.5 / 145 KB** (scale 1.5) |
+  | 896 | 2.7 / 140 KB | 3.1 / 114 KB |
+  | 768 | 2.5 / 104 KB | 2.4 / 81 KB |
+
+  CI GPU is fastest but its bytes are 18–20 % larger at the same quality setting; vImage gives the smallest files.
+- Daemon profiles today: normal 1280/q75 → **265 KB**, fastest 1024/q70 → **165 KB** per frame (before base64 to OpenRouter, +33 %).
+
+**AX snapshot (`AXSnapshotter`, already batched with `AXUIElementCopyMultipleAttributeValues`, 9 attributes per node, 45 ms budget)**
+
+| app (state at bench time) | p50 | p95 | elements |
+|---|---|---|---|
+| Rex (frontmost terminal) | 9.6 | 14.6 | 39 |
+| ChatGPT (Electron) | 1.1 | 8.0 | **3** (Chromium tree not enabled) |
+| Calendar / Messages with **no open window** | 14.4 / 16.3 | 17.9 / 19.6 | 0 after walking 244/269 menu-bar nodes (36–41 ms in the logged runs) |
+| earlier self-test with windows: Calendar / Messages | 27 / 31 (single) | — | 59 / 27 |
+
+- `frame_meta` JSON: 5.2 KB for 39 elements, 0.10 ms to encode.
+- Other per-frame / per-action costs: `WindowInventory.onScreenWindows` 0.6–0.7 (max 4.7); `DisplayCatalog.frontmostWindow` 0.23–0.30 (p95 up to 2.2); `ActionExecutor.windowOwner` (logged on every pointer action) 0.23–0.30 (max 3.1).
+
+**Frame pipeline (capture already in RAM)**
+
+| | normal 1280/q75 | fastest 1024/q70 |
+|---|---|---|
+| sequential as shipped (frontmostWindow + AX + windows + compose + meta) | 16.5 / 19.5 | 16.5 / 18.5 |
+| AX ∥ windows ∥ compose | 12.4 / 14.1 | 10.5 / 10.9 |
+
+**Post-action change detection**
+
+| metric | 30 fps (shipped) | 60 fps | 120 fps |
+|---|---|---|---|
+| UI commit → stream frame containing the change | 37.7 / 39.9 | **4.6 / 21.1** | 17.5 / 22.7 |
+| synthetic click post → frame with change | 37.1 / 40.4 | 21.4 / 38.1 | 20.2 / 27.1 |
+
+The primary panel is 60 Hz, so the 120 cap buys nothing.
+
+- **Shipped post-action path** (daemon `asyncio.sleep(settle)` → `request_frame` → app waits for a frame captured after request − 50 ms, timeout settle + 250 ms):
+  - **normal:** UI change → frame picked **160 p50 / 579 p95**. 2/10 waits hit the full **425 ms** timeout: the change frame arrived about 37 ms after the action, the daemon slept 150 ms, so the 50 ms look-back excluded it and a static screen never produced another frame.
+  - **fastest:** 52 / 53 ms. Its 50 ms settle happens to equal the look-back.
+
+**Actions (`ActionExecutor` → bench window)**
+
+| metric | normal | fastest |
+|---|---|---|
+| mouse_move execute | 208 / 218 | 53 / 58 |
+| mouse_click execute | 269 / 277 | 115 / 121 |
+| mouse_click start → mouseDown in app | 241 / 248 | **87 / 92** |
+| key_press execute | 29.6 / 30.4 | 29.7 / 30.2 |
+| key_press start → keyDown | 4.7 / 12.6 | 5.4 / 13.3 |
+| type_text 25 chars | 597 ms (23.9 ms/char) | 319 ms (12.8 ms/char), 25/25 delivered |
+| raw CGEvent click post → mouseDown | 16.3 / 16.6 | (OS floor in that context) |
+
+- Fixed sleeps account for most of this. Fastest click: glide 45 + pre-click hover 30 + hold 25 (plus up). key_press: hold 8 + a trailing **20 ms** that also runs after a single press.
+- *Something strange is afoot:* a raw click is 16.3 ms to mouseDown in the actions section but **1.0 ms** in the arena with the same code. That looks like a one-vsync event coalescing/delivery effect depending on run-loop state. To investigate in Phase 2.
+
+**IPC / overhead**
+- Loopback WebSocket (URLSessionWebSocketTask ↔ NWListener) RTT: tiny 0.10, 45 KB 0.17, 120 KB 0.22, 300 KB 0.42 ms. The socket is not a bottleneck; bytes matter for the OpenRouter upload, not for local IPC.
+- FlightRecorder: 22.8 µs p50 per `record` call when enabled (5000 lines drain in 0.3 ms), 0.12 µs when disabled. About 15 events per action ⇒ ≤0.4 ms per action.
+- Audio static device latency: input 13.8 ms, output 12.9 ms (48 kHz, 512-frame buffers). Mic tap 32 ms, mic chunk 32 ms.
+
+**Reaction arena (own window, 60 Hz primary display, stream at 120 fps cap incl. own windows; reaction = CA commit of target → mouseDown received)**
+
+| driver / mode | reaction p50 / p95 | detect (shown→frame) | act (frame→mouseDown) | hit % | clicks/min |
+|---|---|---|---|---|---|
+| executor_fastest / single 60 px | 102 / 108 | 15.8 | 84.6 | 100 | 585 bound |
+| executor_fastest / rapid sequential | 94.5 / 106 | 7.3 | 85.6 | 100 | **489 observed** |
+| executor_fastest / color-cued (4 distractors) | 106 / 116 | 19.7 | 87.6 | 100 | 558 bound |
+| executor_fastest / small 16 px | 103 / 111 | 18.2 | 86.8 | 100 | 577 bound |
+| reflex_direct / single | 21.9 / 27.3 | 20.0 | 1.0 | 100 | 2840 bound |
+| reflex_direct / rapid sequential | 22.9 / 29.3 | 16.6 | 5.1 | 98 | **2433 observed** |
+| reflex_direct / color-cued | 20.3 / 27.3 | 19.3 | 1.0 | 100 | 2879 bound |
+| reflex_direct / small 16 px | 15.3 / 26.9 | 14.3 | 1.0 | 100 | 3236 bound |
+
+- `reflex_direct` is a prototype of the native reflex path: colour-blob detection on the hot stream, then one immediate mouseMoved/down/up with no glide or holds.
+- The first arena run found **stale frames**: a frame captured just after a commit can still show the *previous* target (compositor lag). Reflex rapid-mode accuracy was 20 % until stale signatures were rejected; 17 stale frames were rejected in 40 trials. The reactive engine must check freshness, using `SCStreamFrameInfo.displayTime` and/or signature change.
+- *Comparison caveat:* these arena numbers are **local only (no LLM)**. Skydive's 276/178 ms include their model loop.
+  - Today, with the LLM in the loop, each model-driven click costs at least: post-action frame (fastest ≈ 52 + 16.5 pipeline; normal 160–579) + LLM latency (unmeasured here; daemon side) + execute (87 to mouseDown in fastest).
+  - **≤150 ms average / 350+ clicks/min is not reachable with one LLM call per click.** It is reachable, measured, with a native reflex engine that the LLM configures once: 15–23 ms p50, 98–100 % hits, 2400–3200 clicks/min.
+
+### Redesign plan (Phase 2, ordered by measured gain ÷ risk; re-run `--perf-bench` after each)
+
+1. **Change-triggered post-action frame (app only).**
+   - Replace "frame captured after request − 50 ms, else timeout" with "first frame after the batch's last event, or immediately if the screen has been quiet for one frame interval since then". Stamp `actionCompletedAt` in the executor.
+   - Expected: normal p95 **579 → ≤60 ms**, and no 425 ms timeouts.
+2. **One-pass encoder.**
+   - vImage scale straight from the locked `CVPixelBuffer` crop, then ImageIO JPEG: 1024 at **11.0 → 3.5 ms**, and the smallest bytes.
+   - Redaction is painted into the vImage buffer: solid fills, plus labels from a cached CGImage.
+   - Keep the CI GPU path as an option for 1440. Consider VideoToolbox hardware JPEG (`kCMVideoCodecType_JPEG`) for a further encode drop.
+3. **Parallel AX ∥ compose ∥ window inventory** in `dispatchFrame`: **16.5 → ~10.5 ms** now, ≈ AX-bound (~4–10 ms) after step 2.
+   - Redaction needs the AX secure rects. Encode first, then re-encode only when a secure field or blocklisted window intersects (rare).
+4. **Stream:**
+   - `minimumFrameInterval` 1/60: change visible in 4.6 p50 / 21 p95 ms instead of 37.7 / 39.9.
+   - `sourceRect` = viewport via `updateConfiguration`: 29.5 → 14.9 MB per frame, half the memory bandwidth and diff cost.
+   - Carry `SCStreamFrameInfo.displayTime` on `CapturedFrame` for freshness checks.
+5. **Executor Fastest:**
+   - Warp plus one mouseMoved instead of a 45 ms glide; hover 30 → 0–5 ms; hold 25 → 5–8 ms; no trailing 20 ms after a single key_press.
+   - Expected click → mouseDown **87 → ~8–12 ms**, key_press 30 → 9 ms.
+   - Normal keeps human-like timing. Must be re-verified live on Calendar/Catalyst, where zero-gap down/up was dropped before.
+   - Move `windowOwner` diagnostics off the hot path (after the click, async).
+   - Run the executor on a dedicated `.userInteractive` thread. It is already off the MainActor; no MainActor hops in the click path.
+6. **AX:**
+   - Don't walk the menu bar when an app has 0 windows: 36–41 ms → ~1 ms.
+   - Set `AXManualAccessibility` / `AXEnhancedUserInterface` on Electron/Chromium apps. ChatGPT exposed 3 elements; this is the biggest *intelligence* gap for browsers and Electron.
+   - Live element-ID re-resolution at click time already exists (`liveFrame`); add a cheap position re-read for moved elements.
+7. **Frame bytes:** recommend daemon profiles fastest **896/q60 (~105 KB)** and normal **1024/q65 (~149 KB)** instead of 1024/q70 (165 KB) and 1280/q75 (265 KB). Add ROI zoom (P-B) for dense UIs.
+8. **`ReactiveTargetEngine` (native reflex):**
+   - Hot 60 fps stream, ROI-restricted detectors: `diff_centroid`, `color_blob` (done: `ColorBlobFinder`), `template_match` (vImage/Metal), `text_match` (Vision, async), `ax_appear`.
+   - Stale-frame rejection; direct click path; rate/total caps.
+   - `HumanOverrideTap` stays armed: physical mouse or Esc×2 aborts within one event.
+   - Needs P-C.
+
+### IPC contract proposals (for Orchestrator → `docs/IPC_CONTRACT.md`, Codex → `daemon/`)
+
+- **P-A Post-action frame piggyback.**
+  - `action.execute` gains optional `capture_after: {max_edge, quality, include_ax, settle_ms_max}`.
+  - The app pushes `0x03` + `perception.frame_meta {trigger:"post_action", batch_id, settle_ms, settled}` as soon as the UI settles after the batch (change-triggered, capped at `settle_ms_max`), immediately **before** `action.result`.
+  - The daemon then skips its `asyncio.sleep(settle)` and the `request_frame` round trip.
+  - Saves 50–150 ms of daemon settle, the 425 ms timeout tail, and one RTT per step. Back-compatible: without `capture_after`, today's flow is unchanged.
+- **P-B `include_ax` and ROI zoom on `perception.request_frame`** (and on P-A's `capture_after`).
+  - `include_ax: false` skips the AX walk and sends `ax_elements: []` (pure visual/reactive steps).
+  - `roi: [x1,y1,x2,y2]` in 0..1000 of the current viewport returns a high-res crop at `max_edge`. `frame_meta.roi` echoes it, so the daemon maps 0..1000 inside the crop back to the viewport: `x = roi.x1 + nx·(roi.x2−roi.x1)/1000`.
+  - Lets default frames shrink to ~70–105 KB without losing dense-UI legibility.
+- **P-C Reactive engine messages.**
+  - `reactive.start {reactive_id, roi, mode: diff_centroid|color_blob|template_match|text_match|ax_appear, signature{…}, action{tool: mouse_click|key_press, button?, keys?, offset?}, max_actions, max_cpm, timeout_ms, stop_on{signature_absent_ms?, ax_appear?, count?}}`.
+  - App → `reactive.event {reactive_id, actions, last_reaction_ms}` at ≤4 Hz, and `reactive.ended {reactive_id, reason: done|timeout|user_override|esc_esc|cancelled|error, actions, reaction_p50_ms, reaction_p95_ms}`.
+  - `reactive.cancel {reactive_id}`.
+  - **ACT mode only** (refused in Guide like any input). The takeover tap stays armed. Hard caps on the app side: ≤60 s per run, configurable clicks/min.
+- **P-D Settle de-duplication.** Settle exists twice today: daemon `PROFILES.settle` 0.15/0.05 plus the app-side wait. Once P-A lands, daemon settle → 0.
+- **P-E `frame_meta` timing fields** (observability, optional):
+  - `captured_at_ms` (display time), `compose_ms`, `ax_ms`, `bytes`.
+  - Lets `daemon.jsonl` attribute every step's latency end to end (frame age when the LLM saw it, LLM TTFT, execution).
+
+### Metrics to track every iteration
+- Post-action frame-ready p50/p95 (normal, fastest).
+- Pipeline ms (sequential and parallel) and bytes at each profile.
+- Encode ms/bytes for 1024/q65 and 896/q60.
+- AX ms and element counts (Rex, Calendar with window, Messages with window, ChatGPT/Chrome).
+- click/key/type execute and → event-received.
+- Arena reaction p50/p95, hit %, clicks/min for both drivers.
+- Stale-frame count.
+
+
+## Phase 2 Hill-Climb (IPC v1.1) — Before/After
+
+*2026-12-14. All 8 improvements are implemented in `app/**` against `docs/IPC_CONTRACT.md` v1.1 (§1, §6.1–6.3), and the app stays fully v1-compatible (the daemon had no v1.1 code yet when this was written).*
+
+- `swift build`: 0 warnings. `swift test`: **197/197** (+32 new in `PhaseTwoTests`).
+- `./scripts/bundle.sh release`: signed with *Terminal Local Signing*.
+- `--live-selftest`: **all checks passed**, including new NSButton / double-click / key_press-repeat checks at both speeds.
+- `--perf-bench`: run in full; actions/detect/arena were re-run after a human-input interruption and after the `displayTime` fix below.
+- Not live-verified: anything that needs the real v1.1 daemon (wire round trips are unit-tested only).
+
+### Scoreboard: Phase 1 baseline → Phase 2 (p50 / p95, same machine, ultrawide viewport 2560–2589×1440)
+
+| Metric | Phase 1 | Phase 2 | Change |
+|---|---|---|---|
+| Resize + JPEG 1024 q65 (encoder alone) | 11.0 / 12.2 ms | **2.83 / 3.10 ms** | −74 % |
+| Resize + JPEG 1440 q80 | 13.8 / 14.9 ms | **4.58 / 5.02 ms** | −67 % |
+| Resize + JPEG 768 q55 | 8.2 / 8.5 ms | **2.21 / 2.43 ms** | −73 % |
+| Encode with 2 redaction blocks + labels (1024 q65) | n/a | 2.77 / 3.06 ms | painted before encode, no re-encode |
+| ROI crop: centre half → 1024 q65 | n/a | 1.45 ms / 65.9 KB | |
+| ROI crop: small button | n/a | 0.08 ms / 2.9 KB (native res) | |
+| Full frame pipeline, normal 1280/q75 | 16.5 / 19.5 ms | **4.78 / 9.12 ms** | −71 % |
+| Full frame pipeline, fastest 1024/q70 | 16.5 / 18.5 ms | **3.82 / 9.63 ms** | −77 % |
+| Full frame pipeline, proposed 896/q60 | n/a | 3.37 / 7.02 ms, 67.7 KB | |
+| Stream buffer per frame (ultrawide) | 29.5 MB (5120×1440) | **14.2 MB** (2589×1440 `sourceRect`) | −49 % |
+| `sourceRect` update → frame of the new geometry | n/a | 19.1 / 31.9 ms (works on a static screen) | |
+| Stream cap | 30 fps | 60 fps | |
+| UI commit → stream frame containing it | 37.7 / 39.9 ms | 6.3–17.8 / 32 ms (noisy) | ≈ −1 frame |
+| Post-action frame, normal (UI reacts) | 160 / **579 ms** (daemon 150 ms sleep + 425 ms timeouts) | **46–51 / 120 ms** (`post_action_push`; p95 = `settle_ms_max` cap while the screen still animates) | p95 −79 % |
+| Post-action frame, screen does not react | ≤579 ms | **35.0 / 35.6–77 ms** (quiet window) | |
+| Post-action frame, fastest (UI reacts) | 52 / 53 ms (incl. 50 ms blind sleep) | 57 / 70–105 ms (no blind sleep, no `request_frame` RTT; settles on evidence) | |
+| v1 daemon fallback: app wait after the daemon's sleep | up to 425 ms | normal 0.05 / 36 ms, fastest 19.6 / 56.7 ms; 0/10 unsettled | no blind timeout |
+| `mouse_click` Fastest execute | 115 / 121 ms | **9.8 / 10.4 ms** | −91 % |
+| `mouse_click` Fastest, frame → mouseDown (arena) | 86–89 ms | **7.4–11.6 ms** | target ≤12 ✓ |
+| `mouse_click` Normal execute | 269 / 277 ms | 173 / 181 ms | −36 % |
+| `key_press` execute (fastest / normal) | 29.7 / 29.6 ms | **6.6 / 8.8 ms** | target ≤10 ✓ |
+| `mouse_move` Fastest | 53 ms | 0.83 ms (warp, waits for arrival) | |
+| `type_text` 25 chars (normal / fastest) | 597 / 319 ms | 599 / 325 ms, 25/25 delivered | unchanged by design |
+| AX, app with **no windows** (Calendar/Messages/Safari windowless) | 36–41 ms walk for 0 elements | **0.2–1.4 ms** fast path | −97 % |
+| AX Spotify (CEF) | 3 elements | **120 elements** (`AXManualAccessibility`) | intelligence ↑ |
+| AX Chrome | 69 | 69 (Chrome already exposed its tree) | |
+| AX ChatGPT (`com.openai.chat`) | 3 | 3: native app, not Chromium (only Sparkle + "Codex Framework"); the attribute can't help | open gap |
+| AX Calendar (with window) | 27 ms / 59 elements | 24 / 31 ms, 59 elements; self-test round trip 59/59, 0 misses | |
+| Raw CGEvent → app mouseDown | 16.3 ms vs 1.0 ms (mystery) | **solved:** 16.2 ms with no capture stream; 0.88 / 2.4 ms with the 60/120 fps stream running | |
+| Reactive arena: production `ReactiveTargetEngine`, single / colour-cued / 16 px | n/a (prototype 15–23 ms) | **18.9–19.5 / 27–28 ms**, 100 % hits, 3030–3163 clicks/min bound | |
+| Reactive arena: production engine, rapid sequential (40 targets) | n/a | **20.2 / 29.6 ms**, 100 % (40/40), **2405 clicks/min observed**; 20 stale frames rejected | goal ≤150 ms / 350+ cpm ✓✓ |
+| Reactive engine internal: frame content → input posted | n/a | 1.2–1.5 ms p50 | |
+| `executor_fastest` arena reaction (detect on stream + executor click) | 102 / 108 ms, 489 cpm | **28 / 34 ms**, 2125 cpm | −73 % |
+
+Notes on the table:
+- *Encode bytes:* vImage output equals the legacy path's at the same quality (±1 %); CI-GPU was 11 % larger. Phase 1 bytes (149 KB at 1024 q65) came from a denser Rex terminal frame; this run's content was Messages (95 KB). Compare bytes within one run only.
+- *Audio:* the static device latency changed between runs (24 kHz input / 171 ms output: Bluetooth headset connected). That's environment, not code.
+
+### What changed (by improvement)
+
+1. **Stream.**
+   - `ScreenCaptureEngine` runs at 60 fps (queueDepth 5).
+   - `setCoverage(_:)` applies the viewport as `sourceRect` via `updateConfiguration` on ultrawide displays, and the whole display elsewhere.
+   - `CapturedFrame` carries `displayNs` (`SCStreamFrameInfo.displayTime`), `receivedNs`, `coveredRect` and `seq`. Coverage tagging uses display time plus an exact buffer-size check; buffers of unknown geometry are dropped and logged (`capture/buffer.unknown_geometry`; none seen live).
+   - Frame listeners feed the reactive engine.
+   - *Live finding:* `displayTime` is the **scheduled presentation vsync**, not the composition time. It lands 6–15 ms *after* delivery at 60/120 fps. Freshness therefore uses `contentNs = min(displayTime, receive time)`. Without this, pre-input frames counted as post-input changes and engine reaction times came out negative.
+2. **Encoder.**
+   - `FrameComposer.prepare` does a vImage crop + scale straight from the locked `CVPixelBuffer` (`OpenDiveCore/Capture/VImageComposer`).
+   - `finish` paints vImage redaction fills plus cached label CGImages, then a zero-copy CGImage → ImageIO JPEG.
+   - The Phase 1 path is kept as `composeLegacy` for the bench only.
+3. **Parallel pipeline.**
+   - `dispatchFrame` runs AX ∥ `WindowInventory` ∥ vImage `prepare`; redaction planning, painting and the **single** encode follow.
+   - Unredacted pixels are never encoded, so no re-encode path is needed.
+4. **`post_action_push`.**
+   - `action.result` is sent the moment the executor returns; `elapsed_ms` is pure execution time.
+   - Then, for `status: ok` + `capture_after`, `ScreenCaptureEngine.settledFrame(afterInputNs:cap:)` (Core `SettleTracker`) waits from `ActionExecutor.lastInputNs`:
+     - push after **2 frame intervals of quiet** (33 ms at 60 fps) when nothing changes;
+     - otherwise keep absorbing an animation until it is quiet;
+     - never later than `settle_ms_max`.
+   - Then `0x03` + `frame_meta {trigger: post_action, batch_id, observation_id, settle_ms, settled, timing}`.
+   - Core `PostActionPush.plan` encodes the ordering and is unit-tested.
+   - v1 daemons, which still send `request_frame{reason:post_action}`, get the same evidence-based settle instead of the 425 ms blind timeout.
+5. **Executor** (`ExecutionPacing` gained `clickHover`, `clickHold`, `multiClickGap`, `chordHold` and `keyRepeatGap`):
+   - **Fastest** warps with one real `mouseMoved` (and a bare `mouse_move` waits ≤10 ms for the cursor to arrive). Then hover 2 ms, hold 6 ms; key chords hold 5 ms; gaps run only *between* repeats.
+   - **Normal** glides 180 → 120 ms, hover 30 → 15, hold 25 → 18, inter-action delay 60 → 40.
+   - **Live proof:** NSButton 15/15 presses, double-click 5/5 recognised (`clickCount == 2`), and 20× key_press repeat exact into an NSTextField, at both speeds. type_text is unchanged and still exact.
+   - **Other:**
+     - `windowOwner` diagnostics run on a utility queue.
+     - The batch task runs at `.high` priority.
+     - For `element_id` clicks, the element is re-read live after the glide; if it moved by more than 2 px, the pointer lands on its new centre.
+6. **AX.**
+   - **0-window fast path.**
+   - **`AXManualAccessibility` (fallback `AXEnhancedUserInterface`) once per pid** for Chromium browsers, PWA shims (`<browser>.app.<hash>`) and Electron/CEF apps. Electron/CEF is detected by bundle-id list or by a `Contents/Frameworks` scan (`OpenDiveCore/Capture/ChromiumAccessibility`).
+   - **Pushback (implemented as a fallback only):** you asked for both attributes. `AXEnhancedUserInterface` makes Chromium animate window frames, which window managers (and our own viewport anchoring) see as lagging bounds, so it is set only if `AXManualAccessibility` is refused.
+   - **Live re-read and secure rects:** `liveFrame` re-reads position/size at click time. `recentSecureRects(maxAge:)` serves `include_ax: false` frames.
+   - **`findElement(role:label:in:)`** is used by `ax_appear`.
+7. **`ReactiveTargetEngine`** (`OpenDiveApp/Input/ReactiveTargetEngine.swift`, pure logic in Core `Reactive/`).
+   - **Detectors**, run on the hot stream (latest-frame-wins hand-off to a `.userInteractive` queue): `color_blob` (with area bounds), `diff_centroid` (re-baselined after each action), `template_match` (coarse SAD with early exit, template from `template_roi` at start), `text_match` (Vision `.fast`, ≤15 Hz) and `ax_appear` (20 Hz AX poll).
+   - **Safety:**
+     - ACT only; Guide → `reactive.ended{blocked_guide_mode}`.
+     - Hard caps: `max_actions ≤ 300` and `timeout_ms ≤ 60 000`, plus `cooldown_ms`/`max_cpm`.
+     - Takeover armed for the whole run (`reactiveArmed`, independent of daemon state). The tap's takeover/Esc×2 callbacks abort the engine synchronously on the tap thread.
+     - Ends with `window_changed` on a frontmost-app, display or coverage change, and `redacted` when a blocklisted window or a secure field intersects the ROI (checked every 250 ms).
+   - **Stale frames:** a match at the spot just clicked is rejected for 6 frame intervals; key actions reject for the whole window. A static screen is re-examined after the window, because SCStream sends nothing new.
+   - **Messages:**
+     - `reactive.event` at ≤4 Hz.
+     - `reactive.ended` once, followed by a `reactive_end` verification frame unless the end was `user_override`/`esc_esc` or a session stop.
+     - `reactive.cancel` is handled on the IPC queue.
+8. **IPC v1.1 types (Core):**
+   - `session.start.capabilities` = all four.
+   - `ReadyInfo.capabilities`.
+   - `request_frame {request_id, include_ax, roi, basis_frame_id}`.
+   - `frame_meta {batch_id, observation_id, roi, basis_frame_id, settle_ms, settled, timing}`, omitted when nil.
+   - Triggers `roi` and `reactive_end`.
+   - `action.execute.capture_after`.
+   - `reactive.start/cancel/event/ended`, with `ended.error` always on the wire.
+   - `NormalizedROI` with the contract's mapping-back formula.
+
+### Contract notes (app-side interpretations; for Orchestrator/Codex)
+
+- **`timing.captured_at_ms` / `frame_age_ms`.** These use `min(displayTime, receive time)` on the host monotonic clock in ms. `displayTime` alone can be in the future (scheduled vsync).
+- **"Quiet for one frame interval".** Implemented as 2 intervals after the last input or last change: one to render, one for the compositor/stream to deliver. That is 33 ms at 60 fps. A single interval pushed before slow-ish apps repaint.
+- **`settled`.**
+  - `true` means quiet was observed.
+  - `false` means `settle_ms_max` was reached while the screen was still changing, which is what bounds p95 at the cap.
+  - The debug log also records whether any change happened after the input.
+- **ROI frames.**
+  - They are cut from the viewport of the last full frame and never replace the app's action-mapping geometry; the daemon maps ROI coordinates back to the viewport.
+  - `ax_elements` bounds in an ROI frame are relative to the ROI crop, like the image.
+  - ROI crops are never upscaled: a crop smaller than `max_edge` is sent at native resolution.
+- **`include_ax: false`.**
+  - Secure fields are still masked, using secure rects from a snapshot of the same frontmost app ≤1 s old.
+  - Failing that, a secure-only snapshot runs that keeps the previous `element_id` handles, so ids the daemon holds stay valid.
+- **Reactive mapping.**
+  - `done` = `max_actions` reached; `count_reached` = `stop_on.count`.
+  - A refused `reactive.start` gets an immediate `reactive.ended` (reason + error) and no verification frame.
+  - `offset_x/offset_y` are in points (Quartz global).
+  - `reaction_*_ms` = frame content time → input posted, so it excludes display and HID delivery. The arena's end-to-end reaction is ~19–20 ms.
+- **Unsolicited (`diff`) frames** now default to 1280/q70 (normal) and 1024/q65 (fastest). Daemon-requested frames use the daemon's `max_edge`/`quality` as before.
+- **SPEC §5 pacing.** The SPEC's 180/45 ms glide is superseded (Normal 120 ms, Fastest warp); proposal: update the SPEC table.
+- **Daemon recommendations.**
+  - Use `capture_after {max_edge: 896, quality: 60, settle_ms_max: 80–120}`: pipeline 3.4 ms, ~68 KB per frame.
+  - Use `include_ax: false` for pure visual or reactive steps.
+  - Use ROI frames for dense UIs.
+
+### Still open / not verified
+- End-to-end with the real daemon: no v1.1 daemon code existed at the time of writing, so the round trips are unit-tested only.
+- Reactive engine against third-party apps (arena only). `text_match`, `template_match` and `ax_appear` are unit-tested or partially exercised, not arena-measured.
+- ChatGPT desktop's tiny AX tree (native app; not fixable via Chromium attributes).
+- Display 4 (portrait DELL) dropped out of the display list during the session (environment), so its two `mouse_move` checks were not generated in the final self-test.

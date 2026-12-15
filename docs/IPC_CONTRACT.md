@@ -18,8 +18,9 @@
    ```
 3. Once bound on `127.0.0.1`, the daemon prints **one line** to `stdout` and flushes:
    ```text
-   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1}
+   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1,"capabilities":["post_action_push","roi_capture","frame_timing","reactive_reflex"]}
    ```
+   *(Optional `capabilities` array is additive and backward-compatible with v1 peers.)*
 4. `OpenDive.app` connects to:
    ```text
    ws://127.0.0.1:<port>/ws
@@ -102,9 +103,11 @@ AWAITING_CONFIRMATION
   "mode": "act",
   "speed": "normal",
   "display": { "id": 1, "name": "Studio Display", "width": 2560, "height": 1440, "scale": 2.0 },
-  "ptt_enabled": false
+  "ptt_enabled": false,
+  "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
 }
 ```
+*(Optional `capabilities`: Daemon only sends v1.1 extensions that App advertised in `session.start`.)*
 
 #### `session.stop` / `session.pause` / `session.resume`
 ```json
@@ -159,11 +162,24 @@ Paired with binary channel `0x03`:
 ```json
 {
   "frame_id": "<uuid>",
-  "mime_type": "image/webp",
+  "mime_type": "image/jpeg",
   "display_id": 1,
-  "width": 1440,
-  "height": 900,
-  "trigger": "on_demand | diff | post_action",
+  "width": 1024,
+  "height": 576,
+  "trigger": "on_demand | diff | post_action | roi | reactive_end",
+  "batch_id": "<optional-uuid>",
+  "observation_id": "<optional-uuid>",
+  "roi": [0, 0, 1000, 1000],
+  "basis_frame_id": "<optional-uuid>",
+  "settle_ms": 21.4,
+  "settled": true,
+  "timing": {
+    "captured_at_ms": 123456.7,
+    "frame_age_ms": 4.2,
+    "compose_ms": 3.1,
+    "ax_ms": 6.4,
+    "bytes": 74210
+  },
   "frontmost_app": { "name": "Mail", "bundle_id": "com.apple.mail", "window_title": "New Message" },
   "ax_elements": [
     { "id": "e1", "role": "AXButton", "label": "Send", "value": null, "bounds": [820, 410, 895, 448], "secure": false }
@@ -173,6 +189,7 @@ Paired with binary channel `0x03`:
   ]
 }
 ```
+*(All fields `batch_id`, `observation_id`, `roi`, `basis_frame_id`, `settle_ms`, `settled`, `timing` are optional for backward compatibility. Omit `roi` for full-viewport captures; when `roi` is present, image coordinates `0..1000` are relative to that ROI crop and mapped back to viewport via `x = round(x1 + nx * (x2 - x1) / 1000)`.)*
 
 #### `action.result`
 ```json
@@ -203,8 +220,17 @@ Paired with binary channel `0x03`:
 #### `perception.request_frame`
 Daemon requests a fresh frame + AX snapshot immediately:
 ```json
-{ "reason": "turn_start | post_action | observe", "max_edge": 1440, "quality": 80 }
+{
+  "reason": "turn_start | post_action | observe | roi",
+  "request_id": "<optional-uuid>",
+  "max_edge": 1024,
+  "quality": 65,
+  "include_ax": true,
+  "roi": [0, 0, 1000, 1000],
+  "basis_frame_id": "<optional-uuid>"
+}
 ```
+*(Optional: `request_id` echoed as `observation_id`; `include_ax` defaults to `true`, when `false` App skips AX extraction and returns `ax_elements: []`; `roi` when present crops the live full-res buffer to `[x1, y1, x2, y2]` in viewport `0..1000` and encodes at `max_edge`/`quality`.)*
 
 #### `audio.level`
 Throttled to ~20–30 Hz for floating pill waveform:
@@ -247,6 +273,13 @@ Dispatches either a single action or an ordered batch (`actions.length` 1..8):
   "batch_id": "<uuid>",
   "speed": "normal | fastest",
   "stop_on_ui_change": true,
+  "capture_after": {
+    "observation_id": "<uuid>",
+    "max_edge": 896,
+    "quality": 65,
+    "include_ax": true,
+    "settle_ms_max": 120
+  },
   "actions": [
     {
       "action_id": "<uuid>",
@@ -256,6 +289,7 @@ Dispatches either a single action or an ordered batch (`actions.length` 1..8):
   ]
 }
 ```
+*(When `capture_after` is present and capability `post_action_push` was negotiated: App emits `action.result` immediately after the batch's last input finishes, then—unless the batch was aborted/blocked/errored—waits for the first compositor-fresh changed frame after `last_input_at` capped at `settle_ms_max` and pushes `0x03` + `perception.frame_meta` with `trigger: "post_action"`, `batch_id`, `observation_id`, `settle_ms`, and `settled`. Daemon skips blind `asyncio.sleep(settle)` and `perception.request_frame`, falling back to `perception.request_frame` only if no correlated frame arrives within `settle_ms_max + 80 ms`.)*
 
 #### `action.cancel_batch`
 ```json
@@ -305,5 +339,76 @@ Supported `data` payloads by `kind`:
   "downloading": false,
   "progress": 1.0,
   "detail": "Ready"
+}
+```
+
+---
+
+### 6.3 Bounded Native Reactive Reflex (`reactive_reflex` capability, ACT Mode Only)
+
+#### `reactive.start` (Daemon → App)
+Configures a declarative, bounded 60 Hz local perception-action loop in `OpenDive.app` directly on the hot `SCStream` buffer. **ACT mode only** (refused in Guide mode with `reason: "blocked_guide_mode"`). `HumanOverrideTap` remains armed at all times (physical mouse/click/`Esc`×2 aborts within one event). Window/display switches or redacted/secure intersections abort immediately. Hard app-side safety caps: `max_actions <= 300`, `timeout_ms <= 60000`.
+```json
+{
+  "reactive_id": "<uuid>",
+  "basis_frame_id": "<optional-uuid>",
+  "display_id": 1,
+  "roi": [0, 0, 1000, 1000],
+  "mode": "color_blob | diff_centroid | template_match | text_match | ax_appear",
+  "signature": {
+    "rgb": [0, 122, 255],
+    "tolerance": 45,
+    "min_area_px": 100,
+    "max_area_px": 50000,
+    "template_roi": [450, 450, 550, 550],
+    "text": "Continue",
+    "ax_role": "AXButton",
+    "ax_label": "Allow",
+    "diff_threshold": 28
+  },
+  "action": {
+    "tool": "mouse_click | key_press",
+    "button": "left",
+    "keys": null,
+    "offset_x": 0,
+    "offset_y": 0
+  },
+  "cooldown_ms": 30,
+  "stable_frames": 1,
+  "max_actions": 50,
+  "max_cpm": 600,
+  "timeout_ms": 15000,
+  "stop_on": {
+    "signature_absent_ms": 2500,
+    "count": 50
+  }
+}
+```
+
+#### `reactive.cancel` (Daemon → App)
+```json
+{ "reactive_id": "<uuid>", "reason": "barge_in | user_override | session_stop | daemon_cancel" }
+```
+
+#### `reactive.event` (App → Daemon, throttled ≤4 Hz)
+```json
+{ "reactive_id": "<uuid>", "actions": 12, "last_reaction_ms": 21.4, "stale_rejected": 2 }
+```
+
+#### `reactive.ended` (App → Daemon)
+Emitted once when the loop terminates; unless `reason` is `session_stop` or `user_override`/`esc_esc`, App follows immediately with a fresh `0x03` + `perception.frame_meta` (`trigger: "reactive_end"`) so DeepSeek has fresh verification evidence.
+```json
+{
+  "reactive_id": "<uuid>",
+  "reason": "done | count_reached | absent_timeout | timeout | user_override | esc_esc | window_changed | redacted | blocked_guide_mode | cancelled | error",
+  "actions": 30,
+  "misses": 0,
+  "stale_rejected": 4,
+  "elapsed_ms": 4820.5,
+  "clicks_per_min": 373.4,
+  "reaction_mean_ms": 22.1,
+  "reaction_p50_ms": 21.3,
+  "reaction_p95_ms": 28.9,
+  "error": null
 }
 ```

@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -14,6 +14,22 @@ from .diagnostics import preview
 from .protocol import Telemetry
 from .recorder import FrameURL
 from .tools import catalog
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
+
+def serialize(body):
+    if orjson is not None:
+        return orjson.dumps(body)
+    return json.dumps(
+        body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+DRAIN_TIMEOUT = 0.25
 
 API = "https://openrouter.ai/api/v1"
 LOG = logging.getLogger(__name__)
@@ -29,7 +45,10 @@ before the next decision. Verify the actual goal, including the frontmost app, b
 On error or stopped_on_ui_change, check error and completed_count. Recover without duplicating effects.
 Stay strictly inside the target app's window. If focus changes unexpectedly, refocus first.
 Prefer a current AX element_id over guessing pixels. Use key_press for ONE chord (modifiers and
-one key). Use repeat or separate actions for sequences. Batch only predictable steps.
+one key). Use repeat or separate actions for sequences. Batch predictable edits with batch_actions (Normal 2-3, Fastest 2-6).
+Verify focus, recipient and fields before submitting or sending. Stop a batch before modal transitions.
+AX lines group exact IDs by role. Repeated labels include bounds. Use inspect_region if offered for
+tiny details, alone. On cropped views use crop-local normalized coordinates for every point.
 NEVER press cmd+m, cmd+option+m, cmd+h, cmd+option+h, cmd+q or cmd+option+w or click red/yellow
 window traffic-light buttons unless the user explicitly requests that window operation.
 Give a short action reason. Launch apps via focus_app with the requested name, then try Spotlight (cmd+space,
@@ -58,12 +77,13 @@ class Profile:
     quality: int
     limit: int
     settle: float
+    settle_ms_max: int
     style: str
 
 
 PROFILES = {
-    "normal": Profile(768, 1280, 75, 3, 0.15, "Concise answers. No play-by-play."),
-    "fastest": Profile(1024, 1024, 70, 8, 0.05, "Ultra-brief. Skip play-by-play."),
+    "normal": Profile(768, 1024, 65, 3, 0.15, 140, "Concise answers. No play-by-play."),
+    "fastest": Profile(1024, 768, 65, 8, 0.05, 70, "Ultra-brief. Skip play-by-play."),
 }
 
 
@@ -102,6 +122,28 @@ def summarize(previous, turns):
     return list(history)
 
 
+def grouped_ax(elements):
+    labels = Counter((e.label or "").strip().casefold() for e in elements)
+    groups = {}
+    for e in elements:
+        label = (e.label or "")[:160]
+        value = [label]
+        if e.value:
+            value.append(e.value[:200])
+        if not label.strip() or labels[label.strip().casefold()] != 1:
+            value.append(e.bounds)
+        groups.setdefault(e.role, []).append(
+            e.id
+            + "="
+            + json.dumps(
+                value[0] if len(value) == 1 else value,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
+    return "\n".join(role + " " + " ".join(rows) for role, rows in groups.items())
+
+
 class Context:
     def __init__(self):
         self.goal = ""
@@ -134,10 +176,6 @@ class Context:
             image.frame_id = meta.frame_id
             # IDs are reused as windows change. Give the model a self-contained
             # current snapshot, without stale AX references from older frames.
-            elements = {
-                e.id: [e.role, (e.label or "")[:160], (e.value or "")[:200], e.bounds]
-                for e in meta.ax_elements
-            }
             text += "\nAX:" + json.dumps(
                 {
                     "app": app.model_dump(),
@@ -145,15 +183,16 @@ class Context:
                     "width": meta.width,
                     "height": meta.height,
                     "pixels": f"x 0..{meta.width}, y 0..{meta.height}",
-                    "columns": ["role", "label", "value", "bounds_0_to_1000"],
-                    "elements": elements,
+                    **({"view": "CROP. Use crop-local 0..1000"} if meta.roi else {}),
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
+            text += "\n" + grouped_ax(meta.ax_elements)
+        if self.turns:
+            self.turns[-1].image = None
+            self.turns[-1].text = self.turns[-1].text.split("\nAX:")[0]
         self.turns.append(Turn(text, placeholder, image))
-        if len(self.turns) > 3:
-            self.turns[-4].image = None
         if len(self.turns) > 20:
             summary = await asyncio.to_thread(summarize, self.summary, self.turns[:-12])
             self.summary = summary
@@ -182,9 +221,7 @@ class Context:
                 }
             )
         for turn in self.turns:
-            messages.extend(
-                turn.messages(current=turn is self.turns[-1] or cfg.mode == "guide")
-            )
+            messages.extend(turn.messages(current=turn is self.turns[-1]))
         latest = next(m for m in reversed(messages) if m["role"] == "user")
         latest["content"].append(
             {
@@ -216,7 +253,7 @@ def calendar_grid(cfg, goal, meta):
     )
 
 
-def request(cfg, messages, *, minimal=False):
+def request(cfg, messages, *, minimal=False, capabilities=frozenset()):
     provider = {"require_parameters": True}
     if cfg.sort_latency:
         provider["sort"] = "latency"
@@ -230,7 +267,7 @@ def request(cfg, messages, *, minimal=False):
         "stream_options": {"include_usage": True},
         "reasoning": {"effort": "minimal"} if minimal else {"enabled": False},
         "max_tokens": 1536 if cfg.mode == "guide" else PROFILES[cfg.speed].max_tokens,
-        "tools": catalog(cfg.mode == "guide"),
+        "tools": catalog(cfg.mode == "guide", capabilities),
         "parallel_tool_calls": True,
     }
 
@@ -272,11 +309,29 @@ class Call:
 
 class Router:
     def __init__(self, client=None):
-        self.client = client or httpx.AsyncClient(timeout=60, trust_env=False)
+        self.client = client or httpx.AsyncClient(
+            timeout=60, trust_env=False, limits=httpx.Limits(keepalive_expiry=30.0)
+        )
+        self.warmup = None
+        self.network_client = client is None
+        self.capabilities = frozenset()
         self.totals = Telemetry()
         self.recorder = None
 
+    def warm(self):
+        if self.network_client and (not self.warmup or self.warmup.done()):
+            self.warmup = asyncio.create_task(self.preconnect())
+
+    async def preconnect(self):
+        try:
+            await self.client.head(API + "/models", timeout=3)
+        except (httpx.HTTPError, OSError):
+            LOG.debug("connection warmup unavailable")
+
     async def close(self):
+        if self.warmup:
+            self.warmup.cancel()
+            await asyncio.gather(self.warmup, return_exceptions=True)
         await self.client.aclose()
 
     async def stream(self, cfg, messages, *, minimal=False):
@@ -289,7 +344,16 @@ class Router:
         calls = {}
         usage = {}
         generation = None
-        first = True
+
+        def elapsed():
+            return round(1000 * (time.monotonic() - start), 3)
+
+        async def timing(name, info):
+            if name == "connection.connect_tcp.started":
+                trace["http_reused"] = False
+            if name.endswith(".send_request_headers.started"):
+                trace.setdefault("http_reused", True)
+
         ignored = set()
         self.totals.ttft_ms = 0
         LOG.info(
@@ -302,7 +366,7 @@ class Router:
             cfg.speed,
             "minimal" if minimal else "off",
         )
-        body = request(cfg, messages, minimal=minimal)
+        body = request(cfg, messages, minimal=minimal, capabilities=self.capabilities)
         recorder = self.recorder if self.recorder and self.recorder.enabled else None
         trace = {
             "http_status": None,
@@ -312,9 +376,12 @@ class Router:
             "reasoning_details": [],
             "other_deltas": [],
         }
+        data = serialize(body)
+        headers["Content-Type"] = "application/json"
         if recorder:
             recorder.event(
                 "llm.request",
+                request_bytes=len(data),
                 profile=cfg.speed,
                 mode=cfg.mode,
                 message_count=len(messages),
@@ -324,7 +391,8 @@ class Router:
             async with self.client.stream(
                 "POST",
                 API + "/chat/completions",
-                json=body,
+                content=data,
+                extensions={"trace": timing},
                 headers=headers,
             ) as response:
                 trace["http_status"] = response.status_code
@@ -335,15 +403,26 @@ class Router:
                     except ValueError:
                         trace["http_error"] = response.text
                 response.raise_for_status()
-                async for line in response.aiter_lines():
+                trace["http_version"] = response.http_version
+                lines = response.aiter_lines()
+                async for line in lines:
                     if not line.startswith("data:"):
                         continue
                     raw = line[5:].strip()
                     if raw == "[DONE]":
+                        # The producer runs concurrently with native tool execution.
+                        # HTTP/1.1 is reusable only after consuming the response body.
+                        try:
+                            async with asyncio.timeout(DRAIN_TIMEOUT):
+                                async for _ in lines:
+                                    pass
+                            trace["drained"] = True
+                        except (TimeoutError, httpx.HTTPError, OSError):
+                            trace["drained"] = False
                         break
                     if not raw:
                         continue
-                    obj = json.loads(raw)
+                    obj = (orjson or json).loads(raw)
                     if recorder:
                         for key in ("provider", "model", "created"):
                             if key in obj:
@@ -382,12 +461,23 @@ class Router:
                             for k in ("content", "reasoning", "reasoning_details")
                             if d.get(k)
                         )
-                        if first and d.get("tool_calls"):
-                            first = False
-                            self.totals.ttft_ms = int(1000 * (time.monotonic() - start))
+                        if "ttft_ms" not in trace and any(
+                            d.get(k)
+                            for k in (
+                                "content",
+                                "reasoning",
+                                "reasoning_details",
+                                "tool_calls",
+                            )
+                        ):
+                            trace["ttft_ms"] = elapsed()
+                            self.totals.ttft_ms = int(trace["ttft_ms"])
+                        if d.get("tool_calls"):
+                            trace.setdefault("tool_start_ms", elapsed())
                         for chunk in d.get("tool_calls") or []:
                             call = calls.setdefault(chunk.get("index", 0), Call())
                             if call.merge(chunk):
+                                trace.setdefault("tool_ms", elapsed())
                                 yield "tool", call
             if any(not c.sent for c in calls.values()):
                 raise ValueError("incomplete tool")
@@ -436,9 +526,9 @@ class Router:
                 recorder.event(
                     "llm.response",
                     **trace,
-                    elapsed_ms=int(1000 * (time.monotonic() - start)),
+                    elapsed_ms=elapsed(),
                     generation_id=generation,
-                    first_tool_ms=self.totals.ttft_ms,
+                    first_tool_ms=trace.get("tool_start_ms", 0),
                     tool_calls=[
                         {
                             "id": c.id,

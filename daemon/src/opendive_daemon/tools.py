@@ -14,6 +14,57 @@ from .protocol import Color, Coord, Edge, Name, Point, Schema, Stroke, schema
 Risk = SkipJsonSchema[Literal["low", "medium", "high"]]
 
 
+class Inspect(Schema):
+    x1: Coord
+    y1: Coord
+    x2: Coord
+    y2: Coord
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def rectangle(self):
+        if self.x1 >= self.x2 or self.y1 >= self.y2:
+            raise ValueError("empty region")
+        return self
+
+
+def viewport(args, roi):
+    """Transform validated crop coordinates once, before local dispatch."""
+
+    def scale(x, i):
+        return round(roi[i] + x * (roi[i + 2] - roi[i]) / 1000)
+
+    def convert(obj):
+        if isinstance(obj, list):
+            return [convert(item) for item in obj]
+        if not isinstance(obj, dict):
+            return obj
+        out = {}
+        for k, v in obj.items():
+            if v is not None and k in (
+                "x",
+                "x1",
+                "x2",
+                "from_x",
+                "to_x",
+                "y",
+                "y1",
+                "y2",
+                "from_y",
+                "to_y",
+            ):
+                out[k] = scale(v, int("y" in k))
+            elif k == "pos" and v:
+                out[k] = [scale(v[0], 0), scale(v[1], 1)]
+            elif k == "points":
+                out[k] = [[scale(x, 0), scale(y, 1)] for x, y in v]
+            else:
+                out[k] = convert(v)
+        return out
+
+    return type(args).model_validate(convert(args.model_dump()))
+
+
 class Intent(Schema):
     reason: Name
     risk_level: Risk = "low"
@@ -276,7 +327,10 @@ def compact_schema(value):
 
 
 @cache
-def catalog(guide):
+def catalog(guide, capabilities=frozenset()):
+    available = TOOLS.copy()
+    if "roi_capture" in capabilities:
+        available["inspect_region"] = Inspect
     return [
         {
             "type": "function",
@@ -285,7 +339,7 @@ def catalog(guide):
                 "parameters": compact_schema(cls.model_json_schema()),
             },
         }
-        for name, cls in TOOLS.items()
+        for name, cls in available.items()
         if not guide or name not in (*ACTIONS, "batch_actions")
     ]
 

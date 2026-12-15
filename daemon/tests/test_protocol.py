@@ -168,7 +168,7 @@ async def test_process():
         )
         line = await asyncio.wait_for(proc.stdout.readline(), 5)
         match = re.fullmatch(
-            rb'OPENDIVE_READY {"host":"127\.0\.0\.1","port":(\d+),"protocol_version":1}\n',
+            rb'OPENDIVE_READY {"host":"127\.0\.0\.1","port":(\d+),"protocol_version":1,"capabilities":\["post_action_push","roi_capture","frame_timing"\]}\n',
             line,
         )
         assert match
@@ -269,8 +269,8 @@ def test_socket_autonomous_turn_and_fresh_capture():
         def capture(reason):
             assert until("perception.request_frame") == {
                 "reason": reason,
-                "max_edge": 1024,
-                "quality": 70,
+                "max_edge": 768,
+                "quality": 65,
             }
             meta = frame(
                 trigger="post_action" if reason == "post_action" else "on_demand"

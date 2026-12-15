@@ -64,6 +64,9 @@ final class AppModel: ObservableObject {
     private let ax = AXSnapshotter()
     private let executor = ActionExecutor()
     private let tap = HumanOverrideTap()
+    private lazy var reactive = ReactiveTargetEngine(capture: capture, executor: executor, ax: ax)
+    /// A reflex run arms mouse takeover regardless of the daemon's state (§6.3: HumanOverrideTap always armed).
+    private var reactiveArmed = false
     private let audio = AudioEngine()
     private lazy var overlay = OverlayController(model: overlayModel)
     private let takeoverChip = TakeoverChipController()
@@ -103,6 +106,7 @@ final class AppModel: ObservableObject {
         wireTap()
         wireAudio()
         wireCapture()
+        wireReactive()
         wireHUD()
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.refreshDisplays() }
@@ -182,7 +186,7 @@ final class AppModel: ObservableObject {
         pendingStart = false
         client.send(MessageType.sessionConfigUpdate, settings.configPayload(apiKey: KeychainStore.loadAPIKey()))
         client.send(MessageType.sessionStart, SessionStartPayload(mode: mode, speed: speed, display: display.descriptor,
-                                                                  pttEnabled: settings.pttEnabled))
+                                                                  pttEnabled: settings.pttEnabled, capabilities: Capability.all))
     }
 
     func stopSession(reason: String, notifyDaemon: Bool = true) {
@@ -191,6 +195,7 @@ final class AppModel: ObservableObject {
         Flight.rec("session", "stop", ["reason": .string(reason), "from_state": .string(sessionState.rawValue),
                                        "notify_daemon": .bool(notifyDaemon)])
         executor.abortCurrentBatch()
+        reactive.abort(reason == "esc_esc" ? .escEsc : .cancelled, error: "session_stop")
         audio.stopPlayback()
         if notifyDaemon { client.send(MessageType.sessionStop, SessionReasonPayload(reason: reason)) }
         pendingStart = false
@@ -304,6 +309,7 @@ final class AppModel: ObservableObject {
         Flight.rec("display", "select", ["display_id": .of(id), "name": .string(display.name), "bounds": Flight.rect(display.quartzBounds),
                                          "by_user": .bool(byUser), "pinned": .bool(displayPinnedByUser),
                                          "previous_display_id": .of(selectedDisplayID), "session_active": .bool(sessionState.isActive)])
+        if selectedDisplayID != id { reactive.abort(.windowChanged, error: "display switched") }
         selectedDisplayID = id
         frameGeometry = nil
         overlayModel.setDisplay(display)
@@ -377,7 +383,8 @@ final class AppModel: ObservableObject {
     }
 
     private func updateTapArming() {
-        tap.setArming(mouseTakeover: sessionState.armsMouseTakeover && mode == .act, kill: sessionState.isActive)
+        tap.setArming(mouseTakeover: (sessionState.armsMouseTakeover || reactiveArmed) && mode == .act,
+                      kill: sessionState.isActive || reactiveArmed)
     }
 
     private func flash(_ message: String) {
@@ -433,6 +440,9 @@ final class AppModel: ObservableObject {
             case MessageType.actionCancelBatch:
                 let batch = try? EnvelopeCodec.payload(CancelBatchPayload.self, from: text)
                 self.executor.abortCurrentBatch(matching: batch?.batchId)
+            case MessageType.reactiveCancel:
+                let cancel = try? EnvelopeCodec.payload(ReactiveCancelPayload.self, from: text)
+                self.reactive.cancel(reactiveId: cancel?.reactiveId)
             default:
                 break
             }
@@ -453,8 +463,17 @@ final class AppModel: ObservableObject {
 
             case MessageType.perceptionRequestFrame:
                 let p = try EnvelopeCodec.payload(RequestFramePayload.self, from: text)
-                let trigger: FrameTrigger = p.reason == "post_action" ? .postAction : .onDemand
-                dispatchFrame(trigger: trigger, maxEdge: p.maxEdge, quality: p.quality)
+                let roi = NormalizedROI(p.roi).flatMap { $0.isFull ? nil : $0 }
+                let trigger: FrameTrigger = roi != nil || p.reason == "roi" ? .roi : (p.reason == "post_action" ? .postAction : .onDemand)
+                var request = FrameRequest(trigger: trigger, maxEdge: p.maxEdge, quality: p.quality)
+                request.includeAx = p.includeAx ?? true
+                request.observationId = p.requestId
+                request.roi = roi
+                request.basisFrameId = p.basisFrameId
+                dispatchFrame(request)
+
+            case MessageType.reactiveStart:
+                startReactive(try EnvelopeCodec.payload(ReactiveStartPayload.self, from: text))
 
             case MessageType.audioLevel:
                 let p = try EnvelopeCodec.payload(AudioLevelPayload.self, from: text)
@@ -506,7 +525,7 @@ final class AppModel: ObservableObject {
                 captionTracker.models = modelsStatus
                 refreshCaption()
 
-            case MessageType.audioStopPlayback, MessageType.actionCancelBatch:
+            case MessageType.audioStopPlayback, MessageType.actionCancelBatch, MessageType.reactiveCancel:
                 break // handled on the IPC queue
 
             default:
@@ -611,19 +630,38 @@ final class AppModel: ObservableObject {
             action.execute batch=\(payload.batchId, privacy: .public) mode=\(currentMode.rawValue, privacy: .public) \
             n=\(payload.actions.count, privacy: .public): \(ActionLogFormatter.summary(payload), privacy: .public)
             """)
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .high) {
             let result = await executor.execute(payload, mode: currentMode, mapper: mapper, hooks: hooks)
+            let lastInputNs = executor.lastInputNs
+            var displayMoved = false
             if result.status == .ok, payload.actions.contains(where: { $0.tool == .focusApp }) {
                 // The app may have come up on another monitor: move capture there *before* the result, so the
                 // display-only config_update precedes the daemon's post_action frame request.
-                await MainActor.run { [weak self] in _ = self?.followFrontmostDisplayNow(.afterFocusApp) }
+                displayMoved = await MainActor.run { [weak self] in self?.followFrontmostDisplayNow(.afterFocusApp) ?? false }
             }
             log.notice("""
                 action.result batch=\(result.batchId ?? "-", privacy: .public) status=\(result.status.rawValue, privacy: .public) \
                 completed=\(result.completedCount, privacy: .public)/\(payload.actions.count, privacy: .public) \
                 elapsed=\(result.elapsedMs, privacy: .public)ms error=\(result.error ?? "null", privacy: .public)
                 """)
-            client.send(MessageType.actionResult, result)
+            // v1.1 post_action_push: the result goes out the moment the last input lands; the settled frame follows.
+            let plan = PostActionPush.plan(status: result.status, captureAfter: payload.captureAfter)
+            client.send(MessageType.actionResult, result) // plan[0] is always .sendResult
+            guard plan.count > 1, let after = payload.captureAfter else { return }
+            var request = FrameRequest(trigger: .postAction, maxEdge: after.maxEdge, quality: after.quality)
+            request.includeAx = after.includeAx ?? true
+            request.observationId = after.observationId
+            request.batchId = payload.batchId
+            if displayMoved {
+                // Capture is restarting on another display: the settle evidence of the old stream does not apply.
+                request.settle = (ms: 0, settled: false)
+            } else {
+                let settled = await capture.settledFrame(afterInputNs: lastInputNs, cap: after.settleCap)
+                request.settle = (ms: settled.settleMs, settled: settled.settled)
+                request.preferredFrame = settled.frame
+            }
+            let finalRequest = request
+            await MainActor.run { [weak self] in self?.dispatchFrame(finalRequest) }
         }
     }
 
@@ -644,6 +682,7 @@ final class AppModel: ObservableObject {
         // These run on the tap thread: abort synchronously, notify the daemon, then update UI on main.
         tap.onTakeover = { [weak self] kind in
             guard let self else { return }
+            self.reactive.abort(.userOverride)
             let aborted = self.executor.abortCurrentBatch()
             self.client.send(MessageType.userOverride, UserOverridePayload(kind: kind, abortedBatchId: aborted?.batchId,
                                                                            lastCompletedIndex: aborted?.lastCompletedIndex))
@@ -651,6 +690,7 @@ final class AppModel: ObservableObject {
         }
         tap.onEmergencyKill = { [weak self] in
             guard let self else { return }
+            self.reactive.abort(.escEsc)
             let aborted = self.executor.abortCurrentBatch()
             self.audio.stopPlayback()
             self.client.send(MessageType.userOverride, UserOverridePayload(kind: .escEsc, abortedBatchId: aborted?.batchId,
@@ -854,116 +894,246 @@ final class AppModel: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, Date().timeIntervalSince(self.lastDiffDispatch) >= 1.0,
                   Date().timeIntervalSince(self.capture.lastVisualChange) >= settle else { return }
-            self.dispatchFrame(trigger: .diff, maxEdge: nil, quality: nil)
+            self.dispatchFrame(FrameRequest(trigger: .diff, maxEdge: nil, quality: nil))
         }
         diffDispatchWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + settle, execute: work)
     }
 
-    private func dispatchFrame(trigger: FrameTrigger, maxEdge: Int?, quality: Int?) {
-        if trigger == .postAction { followFrontmostDisplayNow(.postActionFrame) }
+    /// One frame to send: daemon request (v1 / v1.1 `request_id`, `include_ax`, `roi`), diff, pushed post-action
+    /// (`post_action_push`) or reactive verification.
+    struct FrameRequest: @unchecked Sendable {
+        var trigger: FrameTrigger
+        var maxEdge: Int?
+        var quality: Int?
+        var includeAx = true
+        var observationId: String?
+        var roi: NormalizedROI?
+        var basisFrameId: String?
+        var batchId: String?
+        var settle: (ms: Double, settled: Bool)?
+        /// Frame already chosen by the settle tracker.
+        var preferredFrame: CapturedFrame?
+
+        init(trigger: FrameTrigger, maxEdge: Int?, quality: Int?) {
+            self.trigger = trigger
+            self.maxEdge = maxEdge
+            self.quality = quality
+        }
+    }
+
+    private func dispatchFrame(_ incoming: FrameRequest) {
+        var request = incoming
+        let trigger = request.trigger
+        if trigger == .postAction, followFrontmostDisplayNow(.postActionFrame) { request.preferredFrame = nil }
         guard let display = selectedDisplay else { return }
         let pendingRestart = perceptionTask
-        let restartedAt = captureRestartedAt
+        let restartedNs = MachClock.ns(for: captureRestartedAt)
         // Ultrawide (e.g. 5120×1440 → 1440×405 at max_edge 1440) is unreadable: send a 16:9 viewport around the
         // frontmost window instead. Normal displays are captured whole.
         let front = DisplayCatalog.frontmostWindow()
         let previousRegion = frameGeometry.flatMap { $0.displayID == display.id ? $0.mapper.displayBounds : nil }
-        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [],
-                                            previous: previousRegion)
-        let mapper = CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds)
-        let frameRequestId = UUID().uuidString.lowercased().prefix(8)
+        // ROI frames are cut from the viewport the daemon is looking at and never move it.
+        let viewport = request.roi != nil && previousRegion != nil
+            ? previousRegion!
+            : CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [],
+                                     previous: previousRegion)
+        let captureRegion = request.roi?.globalRect(in: viewport) ?? viewport
+        let mapper = CoordinateMapper(displayBounds: viewport, surfaceBounds: display.quartzBounds)
+        let imageMapper = CoordinateMapper(displayBounds: captureRegion, surfaceBounds: display.quartzBounds)
+        let frameRequestId = request.observationId ?? String(UUID().uuidString.lowercased().prefix(8))
         Flight.rec("capture", "viewport", [
-            "request": .string(String(frameRequestId)), "trigger": .string(trigger.rawValue), "display_id": .of(display.id),
+            "request": .string(frameRequestId), "trigger": .string(trigger.rawValue), "display_id": .of(display.id),
             "display_bounds": Flight.rect(display.quartzBounds), "frontmost": .of(front?.owner), "frontmost_pid": .of(front?.pid),
             "main_window": Flight.rect(front?.bounds), "attached": .array((front?.attached ?? []).map { Flight.rect($0) }),
-            "previous_region": Flight.rect(previousRegion), "region": Flight.rect(region), "changed": .bool(region != previousRegion),
-            "max_edge": .of(maxEdge), "quality": .of(quality),
+            "previous_region": Flight.rect(previousRegion), "region": Flight.rect(viewport), "changed": .bool(viewport != previousRegion),
+            "roi": request.roi.map { .array($0.array.map { .number(Double($0)) }) } ?? .null, "capture_region": Flight.rect(captureRegion),
+            "max_edge": .of(request.maxEdge), "quality": .of(request.quality), "include_ax": .bool(request.includeAx),
+            "batch_id": .of(request.batchId), "settle_ms": .of(request.settle?.ms), "settled": .of(request.settle?.settled),
         ])
-        if region != previousRegion {
+        if viewport != previousRegion {
             log.notice("""
                 capture region display_id=\(display.id, privacy: .public) display_bounds=\(Self.describe(display.quartzBounds), privacy: .public) \
-                region=\(Self.describe(region), privacy: .public) frontmost=\(front?.owner ?? "-", privacy: .public) \
+                region=\(Self.describe(viewport), privacy: .public) frontmost=\(front?.owner ?? "-", privacy: .public) \
                 window=\(front.map { Self.describe($0.bounds) } ?? "-", privacy: .public) \
                 attached=\(front.map { $0.attached.map(Self.describe).joined(separator: ",") } ?? "-", privacy: .public)
                 """)
         }
         if trigger == .diff { lastDiffDispatch = Date() }
-        let defaults: (edge: Int, quality: Int) = speed == .fastest ? (1024, 70) : (1440, 80)
-        let edge = maxEdge ?? defaults.edge
-        let q = quality ?? defaults.quality
+        let defaults: (edge: Int, quality: Int) = speed == .fastest ? (1024, 65) : (1280, 70)
+        let edge = request.maxEdge ?? defaults.edge
+        let q = request.quality ?? defaults.quality
         let blocklist = settings.sensitiveBlocklist
         let maskSecure = settings.maskSecureFields
-        let settle = ExecutionPacing.forSpeed(speed).settle
+        let legacySettle = ExecutionPacing.forSpeed(speed).settle + 0.25
+        let lastInputNs = executor.lastInputNs
+        // sourceRect follows the viewport only where it is smaller than the display (ultrawide).
+        let coverageTarget: CGRect? = viewport.size == display.quartzBounds.size ? nil : viewport
         let capture = self.capture, ax = self.ax, client = self.client, log = self.log
 
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .high) {
             // A display switch may be restarting the stream: wait so the frame really comes from `display`.
             await pendingRestart?.value
             guard capture.displayID == display.id else {
                 log.error("capture not on display \(display.id, privacy: .public); dropping \(trigger.rawValue, privacy: .public) frame")
-                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "capture_display_mismatch",
+                Flight.rec("capture", "frame.dropped", ["request": .string(frameRequestId), "reason": "capture_display_mismatch",
                                                         "capture_display_id": .of(capture.displayID), "display_id": .of(display.id)])
                 return
             }
-            let requestedAt = Date()
-            let frame: CapturedFrame?
-            if trigger == .postAction {
-                let after = max(requestedAt.addingTimeInterval(-0.05), restartedAt)
-                frame = await capture.frame(capturedAfter: after, timeout: settle + 0.25)
-            } else {
-                if let latest = capture.latestFrame {
-                    frame = latest
-                } else {
-                    frame = await capture.frame(capturedAfter: .distantPast, timeout: 1.0)
-                }
+            let requestedNs = MachClock.nowNs()
+            let coverageChanged = capture.currentCoverage != (coverageTarget ?? display.quartzBounds)
+            if coverageChanged { await capture.setCoverage(coverageTarget) }
+
+            var frame = request.preferredFrame
+            var settle = request.settle
+            if let f = frame, !f.coveredRect.insetBy(dx: -1, dy: -1).contains(captureRegion) { frame = nil }
+            if frame == nil, trigger == .postAction, settle == nil, lastInputNs > 0, requestedNs &- lastInputNs < 3_000_000_000 {
+                // v1 daemon request after its own sleep: settle on our input time instead of a blind timeout.
+                let settled = await capture.settledFrame(afterInputNs: max(lastInputNs, restartedNs), cap: legacySettle)
+                frame = settled.frame
+                settle = (settled.settleMs, settled.settled)
             }
-            let captureMs = Date().timeIntervalSince(requestedAt) * 1000
+            if frame == nil || !(frame!.coveredRect.insetBy(dx: -1, dy: -1).contains(captureRegion)) {
+                frame = await capture.coveringFrame(captureRegion, timeout: coverageChanged ? 0.25 : 1.0)
+            }
+            if frame == nil, coverageTarget != nil {
+                // Fallback: whole display (sourceRect could not be applied or produced no frame).
+                await capture.setCoverage(nil)
+                frame = await capture.coveringFrame(captureRegion, timeout: 0.3)
+            }
+            let waitedMs = MachClock.ms(from: requestedNs, to: MachClock.nowNs())
             guard let frame else {
                 log.error("no frame available for \(trigger.rawValue, privacy: .public)")
-                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "no_frame",
-                                                        "trigger": .string(trigger.rawValue), "waited_ms": .of(captureMs)])
+                Flight.rec("capture", "frame.dropped", ["request": .string(frameRequestId), "reason": "no_frame",
+                                                        "trigger": .string(trigger.rawValue), "waited_ms": .of(waitedMs)])
                 return
             }
-            let composeStarted = Date()
-            let snapshot = ax.snapshot(display: mapper, blocklist: blocklist)
-            let windows = WindowInventory.onScreenWindows()
-            guard let (encoded, regions) = FrameComposer.compose(
-                pixelBuffer: frame.pixelBuffer, region: region, display: display.quartzBounds, maxEdge: edge, quality: q,
-                planRegions: { size in
-                    RedactionPlanner.plan(displayBounds: region, imageSize: size, windows: windows,
-                                          secureFieldRects: snapshot.secureFieldRects, blocklist: blocklist,
-                                          maskSecureFields: maskSecure)
-                }) else {
+
+            // AX ∥ window inventory ∥ crop+scale; redaction is painted before the single JPEG encode.
+            let includeAx = request.includeAx
+            async let axTask: (AXSnapshot, Double) = Task.detached(priority: .high) {
+                let t0 = MachClock.nowNs()
+                if includeAx {
+                    let snap = ax.snapshot(display: imageMapper, blocklist: blocklist)
+                    return (snap, MachClock.ms(from: t0, to: MachClock.nowNs()))
+                }
+                // include_ax false: secure fields must still be masked; reuse a fresh snapshot's rects when possible.
+                let app = NSWorkspace.shared.frontmostApplication
+                let info = app.map { FrontmostAppInfo(name: $0.localizedName ?? "Unknown", bundleId: $0.bundleIdentifier, windowTitle: nil) }
+                if !maskSecure || ax.recentSecureRects(maxAge: 1.0) != nil {
+                    let rects = maskSecure ? (ax.recentSecureRects(maxAge: 1.0) ?? []) : []
+                    return (AXSnapshot(frontmost: info, elements: [], secureFieldRects: rects, withheld: false, elapsedMs: 0),
+                            MachClock.ms(from: t0, to: MachClock.nowNs()))
+                }
+                var snap = ax.snapshot(display: imageMapper, blocklist: blocklist, retainHandles: true)
+                snap.elements = []
+                return (snap, MachClock.ms(from: t0, to: MachClock.nowNs()))
+            }.value
+            async let windowsTask: [WindowSnapshot] = Task.detached(priority: .high) { WindowInventory.onScreenWindows() }.value
+            let prepareStart = MachClock.nowNs()
+            let prepared = FrameComposer.prepare(frame: frame, region: captureRegion, maxEdge: edge)
+            let prepareMs = MachClock.ms(from: prepareStart, to: MachClock.nowNs())
+            let (snapshot, axMs) = await axTask
+            let windows = await windowsTask
+            let finishStart = MachClock.nowNs()
+            guard let prepared,
+                  case let regions = RedactionPlanner.plan(displayBounds: prepared.region, imageSize: prepared.size, windows: windows,
+                                                           secureFieldRects: snapshot.secureFieldRects, blocklist: blocklist,
+                                                           maskSecureFields: maskSecure),
+                  let encoded = FrameComposer.finish(prepared, regions: regions, quality: q) else {
                 log.error("frame compose failed")
-                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "compose_failed"])
+                Flight.rec("capture", "frame.dropped", ["request": .string(frameRequestId), "reason": "compose_failed"])
                 return
             }
+            let composeMs = prepareMs + MachClock.ms(from: finishStart, to: MachClock.nowNs())
+            let timing = FrameTiming(capturedAtMs: MachClock.ms(frame.contentNs),
+                                     frameAgeMs: MachClock.ms(from: frame.contentNs, to: MachClock.nowNs()),
+                                     composeMs: composeMs, axMs: axMs, bytes: encoded.data.count)
             let meta = FrameMetaPayload(
                 frameId: UUID().uuidString.lowercased(), mimeType: encoded.mimeType, displayId: display.id,
                 width: Int(encoded.pixelSize.width), height: Int(encoded.pixelSize.height), trigger: trigger,
-                frontmostApp: snapshot.frontmost, axElements: snapshot.elements,
-                redactedRegions: regions.map(\.contractInfo))
-            // Record the geometry before the frame leaves, so any action referring to it is mapped with it.
-            await MainActor.run { [weak self] in
-                guard let self, self.selectedDisplayID == display.id else { return }
-                self.frameGeometry = (display.id, mapper, encoded.pixelSize)
-                self.overlayModel.mapper = mapper
+                frontmostApp: snapshot.frontmost, axElements: includeAx ? snapshot.elements : [],
+                redactedRegions: regions.map(\.contractInfo), batchId: request.batchId, observationId: request.observationId,
+                roi: request.roi?.array, basisFrameId: request.basisFrameId, settleMs: settle.map { ($0.ms * 10).rounded() / 10 },
+                settled: settle?.settled, timing: timing)
+            // Record the geometry before the frame leaves, so any action referring to it is mapped with it. ROI crops
+            // never replace it: their coordinates are mapped back to the viewport by the daemon.
+            if request.roi == nil {
+                await MainActor.run { [weak self] in
+                    guard let self, self.selectedDisplayID == display.id else { return }
+                    self.frameGeometry = (display.id, mapper, encoded.pixelSize)
+                    self.overlayModel.mapper = mapper
+                }
             }
             client.sendScreenFrame(imageBytes: encoded.data, meta: meta)
-            let sourceSize = CGSize(width: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
             Flight.rec("capture", "frame.sent", [
-                "request": .string(String(frameRequestId)), "frame_id": .string(meta.frameId), "trigger": .string(trigger.rawValue),
-                "display_id": .of(display.id), "region": Flight.rect(region), "source_pixels": Flight.size(sourceSize),
-                "pixel_crop": Flight.rect(CaptureViewport.pixelCrop(region: region, display: display.quartzBounds, pixelSize: sourceSize)),
+                "request": .string(frameRequestId), "frame_id": .string(meta.frameId), "trigger": .string(trigger.rawValue),
+                "display_id": .of(display.id), "region": Flight.rect(viewport), "capture_region": Flight.rect(captureRegion),
+                "covered": Flight.rect(frame.coveredRect), "source_pixels": Flight.size(frame.pixelSize),
                 "size": Flight.size(encoded.pixelSize), "mime": .string(encoded.mimeType), "bytes": .of(encoded.data.count),
-                "quality": .of(q), "max_edge": .of(edge), "capture_ms": .of(captureMs),
-                "compose_ms": .of(Date().timeIntervalSince(composeStarted) * 1000), "ax_elements": .of(snapshot.elements.count),
+                "quality": .of(q), "max_edge": .of(edge), "wait_ms": .of(waitedMs), "prepare_ms": .of(prepareMs),
+                "compose_ms": .of(composeMs), "ax_ms": .of(axMs), "frame_age_ms": .of(timing.frameAgeMs),
+                "ax_elements": .of(meta.axElements.count), "include_ax": .bool(includeAx), "batch_id": .of(request.batchId),
+                "observation_id": .of(request.observationId), "settle_ms": .of(settle?.ms), "settled": .of(settle?.settled),
                 "frontmost": .of(snapshot.frontmost?.name), "window_title": .of(snapshot.frontmost?.windowTitle),
                 "redactions": .array(regions.map { ["reason": .string($0.reason), "pixel_rect": Flight.rect($0.pixelRect)] }),
             ])
-            log.info("frame sent \(trigger.rawValue, privacy: .public) \(Int(encoded.pixelSize.width))x\(Int(encoded.pixelSize.height)) ax=\(snapshot.elements.count)")
+            log.info("frame sent \(trigger.rawValue, privacy: .public) \(Int(encoded.pixelSize.width))x\(Int(encoded.pixelSize.height)) ax=\(meta.axElements.count) compose=\(composeMs, format: .fixed(precision: 1))ms")
         }
+    }
+
+    // MARK: Reactive reflex (§6.3)
+
+    private func wireReactive() {
+        let tap = self.tap, client = self.client
+        reactive.onSyntheticCursor = { point in tap.noteSyntheticCursor(at: point) }
+        reactive.onEvent = { event in client.send(MessageType.reactiveEvent, event) }
+        reactive.onEnded = { [weak self] ended in
+            client.send(MessageType.reactiveEnded, ended)
+            Task { @MainActor in
+                guard let self else { return }
+                self.reactiveArmed = false
+                self.updateTapArming()
+                // Fresh verification evidence unless the user took over or the session is ending.
+                if ended.reason.wantsVerificationFrame, ended.error != "session_stop", self.sessionState.isActive {
+                    self.dispatchFrame(FrameRequest(trigger: .reactiveEnd, maxEdge: nil, quality: nil))
+                }
+            }
+        }
+    }
+
+    private func startReactive(_ start: ReactiveStartPayload) {
+        func reject(_ reason: ReactiveEndReason, _ error: String?) {
+            log.notice("reactive.start \(start.reactiveId, privacy: .public) refused: \(reason.rawValue, privacy: .public) \(error ?? "", privacy: .public)")
+            Flight.rec("reactive", "refused", ["reactive_id": .string(start.reactiveId), "reason": .string(reason.rawValue), "error": .of(error)])
+            client.send(MessageType.reactiveEnded, ReactiveEndedPayload(
+                reactiveId: start.reactiveId, reason: reason, actions: 0, misses: 0, staleRejected: 0, elapsedMs: 0, clicksPerMin: 0,
+                reactionMeanMs: nil, reactionP50Ms: nil, reactionP95Ms: nil, error: error))
+        }
+        let limits: ReactiveLimits
+        switch ReactiveLimits.validate(start, mode: mode) {
+        case .success(let l): limits = l
+        case .failure(let rejection):
+            reject(rejection.reason, rejection.message)
+            return
+        }
+        guard sessionState.isActive, let display = selectedDisplay, capture.isRunning else {
+            reject(.error, "no active capture")
+            return
+        }
+        if let id = start.displayId, id != display.id {
+            reject(.windowChanged, "display \(id) is not the captured display \(display.id)")
+            return
+        }
+        guard let viewport = frameGeometry.flatMap({ $0.displayID == display.id ? $0.mapper.displayBounds : nil }) else {
+            reject(.error, "no frame has been sent for this display yet")
+            return
+        }
+        reactiveArmed = true
+        updateTapArming()
+        reactive.start(ReactiveTargetEngine.Context(
+            start: start, limits: limits, viewport: viewport, displayID: display.id, blocklist: settings.sensitiveBlocklist,
+            maskSecureFields: settings.maskSecureFields, secureRects: ax.recentSecureRects(maxAge: 5) ?? []))
     }
 }
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
  "fastapi>=0.115", "pydantic>=2.11", "uvicorn>=0.35", "websockets>=15,<16", "wsproto>=1.2",
- "httpx>=0.28", "python-dotenv>=1", "numpy>=2",
+ "httpx>=0.28", "orjson>=3.10", "python-dotenv>=1", "numpy>=2",
  "silero-vad>=6; sys_platform == 'darwin' and platform_machine == 'arm64'",
  "mlx-whisper>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
  "mlx-audio>=0.3; sys_platform == 'darwin' and platform_machine == 'arm64'",

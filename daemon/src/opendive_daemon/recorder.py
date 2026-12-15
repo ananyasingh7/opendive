@@ -365,7 +365,16 @@ class Recorder:
         path = base + (".jpg" if meta.mime_type == "image/jpeg" else ".webp")
         self.submit(
             "frame.saved",
-            {"frame_id": meta.frame_id, "path": path, "meta_path": base + ".meta.json"},
+            {
+                "frame_id": meta.frame_id,
+                "path": path,
+                "meta_path": base + ".meta.json",
+                "settle_ms": meta.settle_ms,
+                "settled": meta.settled,
+                "timing": meta.timing,
+                "batch_id": meta.batch_id,
+                "observation_id": meta.observation_id,
+            },
             (meta, raw),
         )
 

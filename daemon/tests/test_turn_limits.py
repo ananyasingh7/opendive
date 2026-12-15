@@ -166,7 +166,8 @@ async def test_repeat_does_not_bypass_remaining_budget():
 
 
 @pytest.mark.parametrize(
-    "target,other", [("Calendar", "Google Chrome"), ("Messages", "Rex")]
+    "target,other",
+    [("Calendar", "Google Chrome"), ("Messages", "Rex"), ("Finder", "Safari")],
 )
 async def test_focus_loss_injects_recovery(target, other):
     router, requests = scripted(

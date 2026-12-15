@@ -14,7 +14,7 @@ from dotenv import dotenv_values
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import Field
 
-from .protocol import Schema, Settings, parse, unpack
+from .protocol import CAPABILITIES, Schema, Settings, parse, unpack
 from .state import Session
 
 HOST = "127.0.0.1"
@@ -113,7 +113,12 @@ async def run(port, launch):
             await asyncio.sleep(0.005)
         if task.done():
             return await task
-        info = {"host": HOST, "port": sock.getsockname()[1], "protocol_version": 1}
+        info = {
+            "host": HOST,
+            "port": sock.getsockname()[1],
+            "protocol_version": 1,
+            "capabilities": CAPABILITIES,
+        }
         print("OPENDIVE_READY " + json.dumps(info, separators=(",", ":")), flush=True)
         app.state.deadline = loop.time() + TIMEOUT
         while not task.done() and loop.time() < app.state.deadline:

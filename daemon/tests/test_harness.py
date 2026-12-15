@@ -18,12 +18,13 @@ async def test_context():
             "goal" if not n else f"instruction {n}", (frame(), b"image"), "clicked"
         )
         if n == 11:
-            assert sum(bool(t.image) for t in c.turns) == 3
+            assert sum(bool(t.image) for t in c.turns) == 1
             assert "Frame #1 omitted" in c.turns[0].placeholder
     assert len(c.turns) == 12 and len(c.summary) == 9
     assert c.goal == "instruction 20" and c.turns[0].text.startswith("instruction 9")
     msg = c.messages(Settings(mode="guide"), {"key": "button"})
-    assert str(msg).count("data:image") == 3
+    assert str(msg).count("data:image") == 1
+    assert str(msg).count("AX:") == 1
     tail = msg[-1]["content"][-1]["text"]
     assert tail.startswith("<session_state>") and tail.endswith("</session_state>")
     assert '"active_goal": "instruction 20"' in tail
@@ -121,8 +122,8 @@ async def test_dispatch_before_stream_end_and_followup():
     await emit(s, "user.text_input", text="open")
     assert await s.ws.wait("perception.request_frame") == {
         "reason": "turn_start",
-        "max_edge": 1280,
-        "quality": 75,
+        "max_edge": 1024,
+        "quality": 65,
     }
     await supply(s)
     batch = await s.ws.wait("action.execute")

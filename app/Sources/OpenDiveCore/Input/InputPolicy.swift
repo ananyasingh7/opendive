@@ -33,6 +33,7 @@ public enum InputPolicy {
 
 /// Speed-dependent pacing (SPEC §3.2).
 public struct ExecutionPacing: Equatable, Sendable {
+    /// Pointer glide duration; 0 = warp with a single mouseMoved (Fastest).
     public var cursorAnimation: TimeInterval
     public var settle: TimeInterval
     public var interActionDelay: TimeInterval
@@ -43,15 +44,29 @@ public struct ExecutionPacing: Equatable, Sendable {
     public var keyHold: TimeInterval
     /// Pause before the `submit` Return so the app has processed the last character.
     public var preSubmitDelay: TimeInterval
+    /// Pause after arriving at the target before mouse-down (hover state).
+    public var clickHover: TimeInterval = 0.015
+    /// Mouse button hold between down and up.
+    public var clickHold: TimeInterval = 0.018
+    /// Gap between the clicks of a double/triple click (well inside the system double-click interval).
+    public var multiClickGap: TimeInterval = 0.060
+    /// key_press chord hold.
+    public var chordHold: TimeInterval = 0.008
+    /// Gap between `repeat`ed key_press chords (never after the last one).
+    public var keyRepeatGap: TimeInterval = 0.020
 
+    /// Phase 2 (perf bench): Fastest drops the glide (warp + one mouseMoved) and keeps only the holds that native
+    /// controls need; Normal stays human-paced but without the 30 ms hover / 25 ms hold / 180 ms glide of Phase 1.
     public static func forSpeed(_ speed: SpeedMode) -> ExecutionPacing {
         switch speed {
         case .normal:
-            return ExecutionPacing(cursorAnimation: 0.180, settle: 0.150, interActionDelay: 0.060,
-                                   keystrokeDelay: 0.013, keyHold: 0.010, preSubmitDelay: 0.040)
+            return ExecutionPacing(cursorAnimation: 0.120, settle: 0.150, interActionDelay: 0.040,
+                                   keystrokeDelay: 0.013, keyHold: 0.010, preSubmitDelay: 0.040,
+                                   clickHover: 0.015, clickHold: 0.018, multiClickGap: 0.060, chordHold: 0.008, keyRepeatGap: 0.020)
         case .fastest:
-            return ExecutionPacing(cursorAnimation: 0.045, settle: 0.050, interActionDelay: 0.015,
-                                   keystrokeDelay: 0.007, keyHold: 0.005, preSubmitDelay: 0.040)
+            return ExecutionPacing(cursorAnimation: 0, settle: 0.050, interActionDelay: 0.010,
+                                   keystrokeDelay: 0.007, keyHold: 0.005, preSubmitDelay: 0.040,
+                                   clickHover: 0.002, clickHold: 0.006, multiClickGap: 0.035, chordHold: 0.005, keyRepeatGap: 0.008)
         }
     }
 }

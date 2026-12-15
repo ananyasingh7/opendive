@@ -29,6 +29,9 @@ final class ActionExecutor: @unchecked Sendable {
 
     private let log = Logger(subsystem: "com.opendive.app", category: "executor")
     private let state = OSAllocatedUnfairLock(initialState: RunState())
+    /// Monotonic ns of the most recent synthetic input event posted (post_action_push `last_input_at`).
+    private let lastInput = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private static let diagnostics = DispatchQueue(label: "com.opendive.executor.diagnostics", qos: .utility)
     private let source: CGEventSource?
     /// A major UI transition (new window/sheet) during a stop_on_ui_change batch.
     private let majorChangeFraction = 0.35
@@ -44,6 +47,7 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     var currentBatchId: String? { state.withLock { $0.batchId } }
+    var lastInputNs: UInt64 { lastInput.withLock { $0 } }
 
     /// Called from the event-tap thread on takeover/kill, or on `action.cancel_batch`. Returns the aborted batch and
     /// the zero-based index of the last completed action (nil if none completed).
@@ -164,15 +168,25 @@ final class ActionExecutor: @unchecked Sendable {
         let a = action.args
         switch action.tool {
         case .mouseClick:
-            let target = try resolve(a.x, a.y, a.elementId, mapper: mapper, hooks: hooks)
+            var target = try resolve(a.x, a.y, a.elementId, mapper: mapper, hooks: hooks)
             logPointer(action, target: target, mapper: mapper, hooks: hooks)
             try glide(to: target, duration: pacing.cursorAnimation, hooks: hooks)
-            try click(at: target, button: a.button ?? "left", clicks: min(max(a.clicks ?? 1, 1), 3), modifiers: a.modifiers ?? [], hooks: hooks)
+            // Live element re-read at click time: if the element moved during the glide, land on where it is now.
+            if let id = a.elementId, let frame = hooks.elementFrame(id) {
+                let now = CGPoint(x: frame.midX, y: frame.midY)
+                if hypot(now.x - target.x, now.y - target.y) > 2 {
+                    target = now
+                    try post(mouseType: .mouseMoved, at: target, button: .left)
+                    hooks.cursorMoved(target)
+                }
+            }
+            try click(at: target, button: a.button ?? "left", clicks: min(max(a.clicks ?? 1, 1), 3), modifiers: a.modifiers ?? [],
+                      pacing: pacing, hooks: hooks)
 
         case .mouseMove:
             let target = try resolve(a.x, a.y, a.elementId, mapper: mapper, hooks: hooks)
             logPointer(action, target: target, mapper: mapper, hooks: hooks)
-            try glide(to: target, duration: pacing.cursorAnimation, hooks: hooks)
+            try glide(to: target, duration: pacing.cursorAnimation, hooks: hooks, waitForArrival: true)
 
         case .mouseDrag:
             guard let fx = a.fromX, let fy = a.fromY, let tx = a.toX, let ty = a.toY else {
@@ -212,10 +226,11 @@ final class ActionExecutor: @unchecked Sendable {
             guard let keys = a.keys else { throw ExecutorError.missingArgument("keys") }
             let chord: KeyChord
             do { chord = try KeyMap.chord(keys) } catch let e as KeyMapError { throw ExecutorError.keys(e) }
-            for _ in 0..<min(max(a.repeat ?? 1, 1), 50) {
+            let repeats = min(max(a.repeat ?? 1, 1), 50)
+            for n in 0..<repeats {
                 try checkAbort()
-                try keyChord(chord)
-                try interruptibleSleep(0.02)
+                try keyChord(chord, hold: pacing.chordHold)
+                if n < repeats - 1 { try interruptibleSleep(pacing.keyRepeatGap) }
             }
 
         case .focusApp:
@@ -247,18 +262,23 @@ final class ActionExecutor: @unchecked Sendable {
             input = "norm (\(Int(a.x ?? -1)),\(Int(a.y ?? -1)))"
         }
         let region = mapper.displayBounds
-        let under = Self.windowOwner(at: target)
-        Flight.rec("action", "pointer", [
-            "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId),
-            "norm": a.elementId == nil ? .array([.of(a.x), .of(a.y)]) : .null, "element_id": .of(a.elementId),
-            "element_frame": Flight.rect(a.elementId.flatMap(hooks.elementFrame)), "capture_region": Flight.rect(region),
-            "global": Flight.point(target), "window_under": .string(under),
-        ])
-        log.notice("""
-            \(action.tool.rawValue, privacy: .public) \(input, privacy: .public) region=(\(Int(region.minX)),\(Int(region.minY)) \
-            \(Int(region.width))x\(Int(region.height))) → global (\(Int(target.x)),\(Int(target.y))) \
-            under=\(under, privacy: .public)
-            """)
+        let elementFrame = a.elementId.flatMap(hooks.elementFrame)
+        let log = self.log
+        // Diagnostics only: the CGWindowList walk (0.2–3 ms) runs off the input path.
+        Self.diagnostics.async {
+            let under = Self.windowOwner(at: target)
+            Flight.rec("action", "pointer", [
+                "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId),
+                "norm": a.elementId == nil ? .array([.of(a.x), .of(a.y)]) : .null, "element_id": .of(a.elementId),
+                "element_frame": Flight.rect(elementFrame), "capture_region": Flight.rect(region),
+                "global": Flight.point(target), "window_under": .string(under),
+            ])
+            log.notice("""
+                \(action.tool.rawValue, privacy: .public) \(input, privacy: .public) region=(\(Int(region.minX)),\(Int(region.minY)) \
+                \(Int(region.width))x\(Int(region.height))) → global (\(Int(target.x)),\(Int(target.y))) \
+                under=\(under, privacy: .public)
+                """)
+        }
     }
 
     /// Owner and bounds of the topmost normal window under a global point (diagnostics only).
@@ -285,7 +305,24 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     /// Eased glide of the real pointer, emitting tagged mouseMoved events (also drives the overlay cursor).
-    private func glide(to target: CGPoint, duration: TimeInterval, hooks: ExecutorHooks) throws {
+    /// - Parameter waitForArrival: For a bare `mouse_move` in Fastest: return only once the WindowServer reports the
+    ///   cursor at the target (≤10 ms). Clicks don't need it: their down/up are ordered after the move anyway.
+    private func glide(to target: CGPoint, duration: TimeInterval, hooks: ExecutorHooks, waitForArrival: Bool = false) throws {
+        guard duration > 0 else {
+            // Fastest: warp with one real mouseMoved so hover/tracking areas still see the pointer arrive.
+            try checkAbort()
+            try post(mouseType: .mouseMoved, at: target, button: .left)
+            hooks.cursorMoved(target)
+            if waitForArrival {
+                let deadline = MachClock.nowNs() + 10_000_000
+                while MachClock.nowNs() < deadline {
+                    let now = currentCursor()
+                    if abs(now.x - target.x) <= 1.5, abs(now.y - target.y) <= 1.5 { break }
+                    Thread.sleep(forTimeInterval: 0.0005)
+                }
+            }
+            return
+        }
         let start = currentCursor()
         let steps = max(2, Int(duration / 0.008))
         let stepDelay = duration / Double(steps)
@@ -297,7 +334,8 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
-    private func click(at point: CGPoint, button: String, clicks: Int, modifiers: [String], hooks: ExecutorHooks) throws {
+    private func click(at point: CGPoint, button: String, clicks: Int, modifiers: [String], pacing: ExecutionPacing,
+                       hooks: ExecutorHooks) throws {
         let flags = Self.cgFlags(modifiers.compactMap(KeyMap.modifier(named:)).reduce(into: KeyModifiers()) { $0.insert($1) })
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
             switch button.lowercased() {
@@ -307,15 +345,15 @@ final class ActionExecutor: @unchecked Sendable {
             }
         }()
         hooks.clicked(point, button, clicks)
-        // Human-like timing: let the hover settle, hold the button briefly, and space multi-clicks well inside the
-        // double-click interval. Zero-gap down/up pairs were occasionally dropped or not seen as a double-click.
-        Thread.sleep(forTimeInterval: 0.03)
+        // Hover settle, a short button hold and multi-click spacing well inside the double-click interval. Zero-gap
+        // down/up pairs were occasionally dropped or not seen as a double-click; the holds come from ExecutionPacing.
+        if pacing.clickHover > 0 { Thread.sleep(forTimeInterval: pacing.clickHover) }
         for n in 1...clicks {
             try checkAbort()
             try post(mouseType: down, at: point, button: cgButton, clickState: n, flags: flags)
-            Thread.sleep(forTimeInterval: 0.025)
+            Thread.sleep(forTimeInterval: pacing.clickHold)
             try post(mouseType: up, at: point, button: cgButton, clickState: n, flags: flags)
-            if n < clicks { Thread.sleep(forTimeInterval: 0.06) }
+            if n < clicks { Thread.sleep(forTimeInterval: pacing.multiClickGap) }
         }
     }
 
@@ -370,6 +408,47 @@ final class ActionExecutor: @unchecked Sendable {
     private func tagAndPost(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: SyntheticEventTag.magic)
         event.post(tap: .cghidEventTap)
+        let now = MachClock.nowNs()
+        lastInput.withLock { $0 = now }
+    }
+
+    // MARK: Reflex primitives (ReactiveTargetEngine)
+
+    /// Zero-glide click: one mouseMoved, mouse-down, 4 ms hold, mouse-up. Returns the mouse-down post time (ns).
+    /// The caller owns abort checks; this never sleeps longer than the hold.
+    @discardableResult
+    func reflexClick(at point: CGPoint, button: String = "left") throws -> UInt64 {
+        let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
+            switch button.lowercased() {
+            case "right": return (.rightMouseDown, .rightMouseUp, .right)
+            case "middle": return (.otherMouseDown, .otherMouseUp, .center)
+            default: return (.leftMouseDown, .leftMouseUp, .left)
+            }
+        }()
+        try post(mouseType: .mouseMoved, at: point, button: .left)
+        try post(mouseType: down, at: point, button: cgButton, clickState: 1)
+        let postedNs = lastInputNs
+        Thread.sleep(forTimeInterval: 0.004)
+        try post(mouseType: up, at: point, button: cgButton, clickState: 1)
+        return postedNs
+    }
+
+    /// One chord with a 5 ms hold. Returns the key-down post time (ns).
+    @discardableResult
+    func reflexKey(_ chord: KeyChord) throws -> UInt64 {
+        guard let keyCode = chord.keyCode,
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            throw ExecutorError.eventCreationFailed
+        }
+        let flags = Self.cgFlags(chord.modifiers)
+        down.flags = flags
+        up.flags = flags
+        tagAndPost(down)
+        let postedNs = lastInputNs
+        Thread.sleep(forTimeInterval: 0.005)
+        tagAndPost(up)
+        return postedNs
     }
 
     // MARK: Keyboard primitives

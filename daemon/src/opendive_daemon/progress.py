@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from math import dist
 
 MAX_ACTIONS = 18
-TARGETS = {"calendar": "Calendar", "messages": "Messages", "imessage": "Messages"}
 
 
 def action_cost(steps):
@@ -56,7 +55,7 @@ class Progress:
         old, old_image = before
         new, new_image = after
         app = new.frontmost_app.name
-        target = TARGETS.get(old.frontmost_app.name.casefold())
+        target = old.frontmost_app.name
         if target and target != app and any(t == "mouse_click" for t, _ in steps):
             self.focus_lost = target
         if app == self.focus_lost:
@@ -88,6 +87,19 @@ class Progress:
                 "Change strategy. Use a different AX element or keyboard shortcut, or ask the user. Do not repeat."
             )
         return " ".join(hints)
+
+    def delta(self, before, after):
+        if not before or not after:
+            return ""
+        old, new = before[0], after[0]
+        a, b = old.frontmost_app, new.frontmost_app
+        left = {e.id: e for e in old.ax_elements}
+        right = {e.id: e for e in new.ax_elements}
+        changed = sum(left[k] != right[k] for k in left.keys() & right.keys())
+        return (
+            f"Window {a.name} {a.window_title[:80]!r} → {b.name} {b.window_title[:80]!r}. "
+            f"Image {'unchanged' if before[1] == after[1] else 'changed'}. AX +{len(right.keys() - left.keys())} -{len(left.keys() - right.keys())} changed {changed}."
+        )
 
     def summary(self, frame):
         location = f" in {frame[0].frontmost_app.name[:50]}" if frame else ""

@@ -115,6 +115,12 @@ FileHandle.standardOutput.write(try JSONEncoder().encode(commands))
     with tempfile.TemporaryDirectory(dir=DAEMON) as directory:
         work = Path(directory)
         main = work / "main.swift"
+        # v1.1 peers may declare optional payload types outside Messages.swift.
+        # This test exercises the original nine v1 actions without extensions.
+        source = MESSAGES.read_text()
+        for name in ("FrameTiming", "CaptureAfterSpec"):
+            if name in source and f"struct {name}" not in source:
+                harness = f"public typealias {name} = String\n" + harness
         main.write_text(harness)
         binary = work / "decode"
         subprocess.run(

@@ -16,6 +16,14 @@ MainActor.assumeIsolated {
         }
         app.run()
     }
+    if let request = PerfBench.request() {
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let ok = await PerfBench.run(request)
+            exit(ok ? 0 : 1)
+        }
+        app.run()
+    }
     #if DEBUG
     if PreviewRenderer.runIfRequested() { exit(0) }
     #endif

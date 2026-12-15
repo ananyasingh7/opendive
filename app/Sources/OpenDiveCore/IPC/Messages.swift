@@ -38,17 +38,20 @@ public struct SessionStartPayload: Codable, Equatable, Sendable {
     public var speed: SpeedMode
     public var display: DisplayDescriptor
     public var pttEnabled: Bool
+    /// v1.1 (§6.1): extensions this app supports; the daemon only sends what is advertised here.
+    public var capabilities: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case mode, speed, display
+        case mode, speed, display, capabilities
         case pttEnabled = "ptt_enabled"
     }
 
-    public init(mode: SessionMode, speed: SpeedMode, display: DisplayDescriptor, pttEnabled: Bool) {
+    public init(mode: SessionMode, speed: SpeedMode, display: DisplayDescriptor, pttEnabled: Bool, capabilities: [String]? = nil) {
         self.mode = mode
         self.speed = speed
         self.display = display
         self.pttEnabled = pttEnabled
+        self.capabilities = capabilities
     }
 }
 
@@ -230,6 +233,8 @@ public enum FrameTrigger: String, Codable, Sendable {
     case onDemand = "on_demand"
     case diff
     case postAction = "post_action"
+    case roi
+    case reactiveEnd = "reactive_end"
 }
 
 public struct FrameMetaPayload: Codable, Equatable, Sendable {
@@ -242,6 +247,14 @@ public struct FrameMetaPayload: Codable, Equatable, Sendable {
     public var frontmostApp: FrontmostAppInfo?
     public var axElements: [AXElementInfo]
     public var redactedRegions: [RedactedRegionInfo]
+    // v1.1 optional fields (§6.1); nil fields are omitted from the wire.
+    public var batchId: String?
+    public var observationId: String?
+    public var roi: [Int]?
+    public var basisFrameId: String?
+    public var settleMs: Double?
+    public var settled: Bool?
+    public var timing: FrameTiming?
 
     enum CodingKeys: String, CodingKey {
         case frameId = "frame_id"
@@ -251,13 +264,27 @@ public struct FrameMetaPayload: Codable, Equatable, Sendable {
         case frontmostApp = "frontmost_app"
         case axElements = "ax_elements"
         case redactedRegions = "redacted_regions"
+        case batchId = "batch_id"
+        case observationId = "observation_id"
+        case roi
+        case basisFrameId = "basis_frame_id"
+        case settleMs = "settle_ms"
+        case settled, timing
     }
 
     public init(
         frameId: String, mimeType: String, displayId: UInt32, width: Int, height: Int,
         trigger: FrameTrigger, frontmostApp: FrontmostAppInfo?, axElements: [AXElementInfo],
-        redactedRegions: [RedactedRegionInfo]
+        redactedRegions: [RedactedRegionInfo], batchId: String? = nil, observationId: String? = nil, roi: [Int]? = nil,
+        basisFrameId: String? = nil, settleMs: Double? = nil, settled: Bool? = nil, timing: FrameTiming? = nil
     ) {
+        self.batchId = batchId
+        self.observationId = observationId
+        self.roi = roi
+        self.basisFrameId = basisFrameId
+        self.settleMs = settleMs
+        self.settled = settled
+        self.timing = timing
         self.frameId = frameId
         self.mimeType = mimeType
         self.displayId = displayId
@@ -324,17 +351,33 @@ public struct RequestFramePayload: Codable, Equatable, Sendable {
     public var reason: String
     public var maxEdge: Int?
     public var quality: Int?
+    // v1.1 (§6.2)
+    public var requestId: String?
+    /// Defaults to true; false skips AX extraction and sends `ax_elements: []`.
+    public var includeAx: Bool?
+    /// `[x1, y1, x2, y2]` in viewport 0..1000.
+    public var roi: [Int]?
+    public var basisFrameId: String?
 
     enum CodingKeys: String, CodingKey {
         case reason
         case maxEdge = "max_edge"
         case quality
+        case requestId = "request_id"
+        case includeAx = "include_ax"
+        case roi
+        case basisFrameId = "basis_frame_id"
     }
 
-    public init(reason: String, maxEdge: Int?, quality: Int?) {
+    public init(reason: String, maxEdge: Int?, quality: Int?, requestId: String? = nil, includeAx: Bool? = nil,
+                roi: [Int]? = nil, basisFrameId: String? = nil) {
         self.reason = reason
         self.maxEdge = maxEdge
         self.quality = quality
+        self.requestId = requestId
+        self.includeAx = includeAx
+        self.roi = roi
+        self.basisFrameId = basisFrameId
     }
 }
 
@@ -507,19 +550,23 @@ public struct ActionExecutePayload: Codable, Equatable, Sendable {
     public var batchId: String
     public var speed: SpeedMode?
     public var stopOnUiChange: Bool?
+    /// v1.1 `post_action_push` (§6.2).
+    public var captureAfter: CaptureAfterSpec?
     public var actions: [ActionSpec]
 
     enum CodingKeys: String, CodingKey {
         case batchId = "batch_id"
         case speed
         case stopOnUiChange = "stop_on_ui_change"
+        case captureAfter = "capture_after"
         case actions
     }
 
-    public init(batchId: String, speed: SpeedMode?, stopOnUiChange: Bool?, actions: [ActionSpec]) {
+    public init(batchId: String, speed: SpeedMode?, stopOnUiChange: Bool?, actions: [ActionSpec], captureAfter: CaptureAfterSpec? = nil) {
         self.batchId = batchId
         self.speed = speed
         self.stopOnUiChange = stopOnUiChange
+        self.captureAfter = captureAfter
         self.actions = actions
     }
 }

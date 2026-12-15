@@ -29,10 +29,13 @@
 ---
 
 ## Status Updates (Append Here As You Work)
+- **Performance Phase 1 complete.** See [Performance Hill-Climb Baseline & Plan](#performance-hill-climb-baseline--plan). Benchmarks and proposals only. Production behavior is unchanged.
 - **Status:** `IMPLEMENTED_AND_TESTED`
-- **Last Verified Command:** `uv run --project daemon pytest` passed all 167 tests in 13.50s on Apple Silicon, Python 3.12.14. Ruff lint and formatting passed for 26 files. Offline Silero, Whisper and Kokoro recording smoke test passed.
+- **Last Verified Command:** `uv run --project daemon pytest` passed all 167 tests in 13.57s on Apple Silicon, Python 3.12.14. Ruff lint and formatting passed for 32 files. Offline Silero, Whisper and Kokoro recording smoke test passed.
 
 ## Contract Proposals / Blockers for Orchestrator
+
+- Phase 1 proposes negotiated post-action push, AX compression, region captures and bounded native watch-and-act. See [IPC proposals](#ipc-proposals-for-orchestrator-and-swift) below. No extension is active in v1.
 
 - The user's flight recorder request supersedes the opt-in, text-only logging policy in SPEC and the previous example default in IPC v1. Keep the existing `local_text_log` boolean. Swift should describe the full screen, audio and model data it controls and send an explicit false before session start when disabled. The daemon owns `latest-daemon` and folders with a `daemon.jsonl` marker. No IPC schema change. Neither reference file was edited.
 
@@ -161,3 +164,284 @@
 - Authentication headers are excluded. The writer filters private keys, known IPC and OpenRouter secrets including rotations, and common credential patterns before JSON encoding. It reassembles streamed text before filtering and rejects media containing literal credential bytes. Secure AX values stay masked even when logging incoming envelopes. Files are sensitive plaintext. Exact screenshot and voice recording relies on upstream screen masking and does not identify secrets rendered as pixels or spoken aloud. Do not share complete recordings without review.
 - Verification ran `(cd daemon && uv run ruff format src tests && uv run ruff check src tests && uv run ruff format --check src tests) && export PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache' && uv run --project daemon pytest`. All 167 passed in 13.50s and Ruff passed on all 26 files. Pytest redirects all recordings to tmp_path. Eleven recorder tests cover real authenticated socket envelopes, rotated credentials, split SSE, media bytes, WAV samples, permissions, pruning, toggling, multiple sessions, cancellation, policy errors, symlinks, slow/failing writes and overload. An existing voice test observed cancellation before the speed command finished. It now waits for recognition to complete before checking the setting.
 - `cd daemon && uv run --offline --with pillow python -u -` ran an in-memory smoke script in a temporary recording root with cached Kokoro speech, Silero, Whisper, simulated OpenRouter and a synthetic screen. Verified 53 rows, “Is Calendar visible?”, a 43,520-frame 16 kHz user WAV, “Calendar is visible.”, a 45,600-frame 24 kHz TTS WAV and a referenced 1280×720 WebP. No real desktop capture, AirPods, live provider or Swift Settings UI was used for this recorder check.
+
+## Performance Hill-Climb Baseline & Plan
+
+**Phase 1 completed 2026-12-14 on Apple M4 Max, 36 GiB, Python 3.12.14.** All experiments are isolated under `daemon/benchmarks/`. Production daemon, Swift and IPC v1 are unchanged.
+
+### Decision
+
+**Keep DeepSeek for planning. Put repeated target recognition and input next to the captured pixel buffer in Swift.** The requested 1440×810 Q80 reference averaged 621.882 ms to the first complete tool and 642.025 ms through stream close across six identical requests. Even the fastest valid tool in the entire run took 354.142 ms. On the isolated blue circle the model hit 45/45 with 590.091 ms mean, equivalent to at most 101.7 serialized decisions/min before capture, effects or verification. The user's 150 ms / 350+ clicks/min and the supplied comparison video timings are targets. No native reaction or sustained click rate has been demonstrated here.
+
+1. **First speed experiment** should drain the HTTP stream after the terminal sentinel with a bounded deadline. Median complete-tool latency went from 642.086 to 534.589 ms. HTTP/2 also preserved connections, but had a higher median than drained HTTP/1.1 here. Test both under realistic gaps and cancellation. Keep the current model and latency sort pending a larger routing experiment.
+2. **First accuracy experiment** should select an unambiguous current AX ID and keep geometry local. In 45 matched screenshot settings the tiny April 17 scored 3/45 visually and 41/45 with the same full AX fixture. In a separate pinned experiment a grouped ID table, three tools and no image scored 6/6 at 5,744 bytes and 407.368 ms median versus 5/6 at 162,305 bytes and 515.487 ms with the full payload. This narrow task justifies testing a specialized path. It does not establish reliability across apps or justify removing screenshot verification.
+3. **First capture experiment** should replace the unconditional settle with a compositor-fresh observation correlated to the last input. The normal settle alone consumed 150.850 ms. Sending the frame request to a simulated client took just 0.560 ms.
+4. **First visual experiment** should test a cheap overview with escalation to original-detail crops or a fresh AX snapshot. The measured frontier across mean tool latency, mean body bytes and success was 768 Q75, 768 Q55, 640 Q65 and 640 Q55. The 640 Q65 setting reduced mean body size by 67.2% versus 1440 Q80 but still missed the tiny date 3/3. Keep current defaults until trials include varied content, Retina and wide displays, and complete tasks.
+
+### What was measured
+
+- Client-side timings use a monotonic clock starting immediately before HTTPX builds the request. TTFT is the first nonempty content, reasoning or tool delta. Tool is the first named call with ID and complete dictionary arguments accepted by production `Call.merge`. Total ends after stream close. Tail is total minus tool per sample. HTTP headers, first SSE, first tool delta, TCP, TLS and request-body completion are separate cumulative timestamps in the raw rows. The provider does not expose exact internal queue, inference or network splits. Payload bytes exclude HTTP headers, TLS and TCP. Response bytes are HTTPX downloaded body bytes. No billing lookup was required for successful calls.
+- Tables show medians in ms unless labelled mean, min or p95. Byte and token medians can be fractional. In, Out and Cached come from actual provider usage. A missing measurement is shown as a dash. Each hit requires exactly one valid plain left click on the correct current AX ID or inside an independently specified normalized hit region. No actions were executed. The control with tools removed cannot score a click. First token and tool completion are distinct from an observed native reaction.
+- The fixtures use Apple's public [Calendar guide](https://support.apple.com/guide/calendar/welcome/mac) [week screenshot](https://ipcdn-web.apple.com/assets/v2/web/6a4d41b2-7616-4411-8b4f-6d8edb0c2352) and [Messages guide](https://support.apple.com/guide/messages/welcome/mac) [conversation screenshot](https://ipcdn-web.apple.com/assets/v2/web/8140b25d-aee5-400a-9003-2004e156d3d3), SHA-256 checked, fit and padded to 16:9. Source windows are 814×522 and 814×612, so larger settings include upsampling. G is a dense Friday event cell, T the small sidebar date, M a named thread, H a heart Tapback, D an isolated synthetic dot and A the same date with accessibility data. Only A uses the full 46-element hand-labelled AX fixture. Public screenshots have no OS accessibility dump. No personal screen, microphone data or credential was used as model content.
+- Three shuffled passes covered all six cases at each of 15 JPEG settings. All 270 went to InferenceNet, 180 hits in total. These are six fixed tasks with repeat sampling, not 270 independent UI designs. The matrix holds Normal prompt, full tools, reasoning off and cap 768 fixed. The separate tuning trials include actual Fastest profile and WebP variants. Hit boxes approximate clickable regions. Full vs ROI tests used the corresponding fixed bottom-left or top-right quadrant of the 1440×810 canvas at 720×405, scored in crop-local coordinates. Quadrant selection was supplied. No extra model step or automatic region selection was included.
+- Test traffic was sequential per script. Some independent sweeps overlapped. Random order uses seed 1729 plus repetition. These samples include network variance, changing upstream loads and implicit caches. Single endpoint samples and low-count wins are diagnostic. The run recorded 51,206,783 request body bytes, 1,177,506 downloaded bytes, 2,929,745 prompt tokens, 2,670,208 cached and 35,101 completion tokens. The total below covers only recorded responses. Six additional provider-policy probes returned HTTP 404 and one interrupted TLS attempt had no usage record. No key was printed or saved.
+
+### Daemon cost breakdown
+
+| Path | Observed cost | Interpretation |
+| --- | --- | --- |
+| HTTPX 0.29.0, httpcore 1.0.9 | Six-request median milestones in ms were build 0.520, TCP 19.102, TLS 44.239, sent 87.693, headers 490.619, TTFT 493.118, tool 579.678, close 601.007 | Same AsyncClient, 60 s timeout in production, HTTP/1.1, 5 s default idle expiry, 20 idle connections, no warmup. Client-side send completion does not imply remote receipt. Median download was 2,373 B. |
+| Input and image | JPEG 106,950 B, IPC binary 106,991 B, JSON metadata 5,342 B, base64 142,600 B | Base64 adds 35,650 B. UUID-framed binary adds 41 B including the 4-byte header. HTTP JSON was 162,249 B. |
+| Prompt and tools | System 3,147 B, schemas 12,506 B, AX text 2,703 B, state tail 321 B before outer JSON escaping | Pinned InferenceNet differences from 7,346 tokens were 684 for system vs a period, 4,632 for tools plus parallel flag, 1,191 for AX including display metadata, 1,116 for elements alone, and 723 for image. Differences include provider formatting effects. |
+| AX prototype | IPC array 4,979 B became 862 B zlib level 1, 1,152 B with base64. Encode/decode 0.009917/0.003333 ms | Verified byte-for-byte round trip. Grouped role, repeated label pattern and exact ID mapping consumed 239 incremental tokens vs 1,191, a 4.98× reduction. Original bounds stayed local. The geometry and metadata removed from model context can matter for other tasks. |
+| protocol.py, main.py | Pydantic metadata parse 0.059625 ms, unpack plus second screen extraction 0.006375 ms, frame request encode 0.004458 ms | The binary validator slices the image, then Session slices it again. Consider memoryview only after larger bottlenecks. The wsproto reader serializes sends. Its 50 ms watchdog waits independently of dispatch. |
+| harness.py, tools.py | Context add and messages 0.160958 ms including base64 0.106334 and AX-only dump 0.020666. Schema build 3.575 ms cold and 0.000083 cached. Body object 0.000292 ms | Medians, different sample populations. HTTPX request build 0.331958 ms. Standard compact JSON 0.338833 ms vs byte-identical orjson 0.019167 ms. Three fixture SSE deltas plus validation 0.006375 vs 0.003458 ms. The largest serializer win is about 0.32 ms. |
+| recorder.py | Enqueue median 0.003166 ms and p95 0.019298, average through drain 1.382 ms and 137,646 B per inbound metadata, saved frame and model request triplet | 40 triplets in a temporary root. No dropped jobs. Background JSON/redaction still competes for the GIL. Keep high-frequency reflex buffers native and log summaries, never 120 full frames per second. |
+| state.py | An action payload was 348/349 B, result 249 B, perception request 162 B | Complete desktop calls are already dispatched while the 128-item SSE queue drains. Public speech and completion wait for the response. A missing cost can add a separate lookup with 4 s timeout. Capture retries two 650 ms waits after settle. The action timeout is 60 s. |
+
+**Context regression to address.** Act already sends one image and one AX table at turns 1, 3, 10 and 20. Request bytes were 162,249 / 163,384 / 167,395 / 173,155. Three image strings stay resident. Guide sends 1 / 3 / 3 / 3 images and 1 / 3 / 10 / 20 AX tables, growing from 154,359 to 509,493 B. On turn 21 both modes compact to 12 turns plus extractive summary. The image eviction itself already has constant cost. Replace per-turn media with one latest frame slot, snapshot a text stub at insertion, index IDs once per frame and bound history by bytes and tokens. Preserve tool-result pairing, goal, pin and current annotation IDs. Offer older images only for explicit comparison.
+
+### Actual loopback and offline workers
+
+A real authenticated localhost WebSocket with uvicorn, wsproto, Session, HTTPX mock SSE and a Python client returned pre-encoded JPEG plus current metadata immediately. Each row has 10 post-action cycles. ACK to frame includes sending the simulated result. It excludes Swift input, AX extraction, capture and JPEG encoding. Timings are medians except p95.
+
+| Mode and recorder | Settle | Request to client | Request to paired frame | Capture incl settle | ACK to frame | ACK to frame p95 | Frame to mock ACK |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Normal off | 151.082 | 0.347 | 1.569 | 152.558 | 152.807 | 153.588 | 2.071 |
+| Normal on | 150.850 | 0.560 | 3.145 | 154.081 | 155.062 | 158.750 | 3.484 |
+| Fastest off | 50.941 | 0.333 | 1.412 | 52.247 | 52.803 | 53.463 | 2.704 |
+| Fastest on | 51.082 | 0.370 | 1.627 | 52.687 | 53.140 | 54.599 | 2.456 |
+
+**Local voice.** Three offline worker processes loaded concurrently. Silero ready in 723.344 ms, Whisper in 3,102.753 ms and Kokoro including warmup in 3,625.217 ms. Kokoro generated five phrases which were resampled to 16 kHz and passed through real VAD and Whisper. All five preserved the intended words and dates. Normal endpoints fed Whisper. Both endpoint profiles were evaluated on the same probabilities. Times below are ms from PCM start for onset and end, inference duration for the others.
+
+| Phrase | TTS | PCM duration | VAD p50 per packet | Onset | Normal end | Fastest end | Whisper |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Open Calendar | 78.057 | 1775 | 0.169 | 576 | 2624 | 2112 | 683.459 |
+| Create an event on Thursday the seventeenth | 239.473 | 3100 | 0.181 | 480 | 3648 | 3456 | 501.932 |
+| Send a message to Alex | 56.770 | 1975 | 0.179 | 480 | 2912 | 2400 | 494.993 |
+| Calendar is open | 51.896 | 1875 | 0.1775 | 576 | 2752 | 2240 | 490.782 |
+| Set an event for December twenty fifth | 84.771 | 2700 | 0.178 | 480 | 3136 | 2944 | 503.949 |
+
+First Silero inference took 46.252 ms. Mic is 1,024+4 B every 32 ms, 32,125 B/s. TTS is 9,600+4 B per full 100 ms, 96,040 B/s. Worker pipes add a 4-byte length in each direction. Kokoro collects the sentence before IPC. The voice budget is dominated by endpointing and recognition. Retain 1,216 ms pre-roll, 192/352 ms onset and rounded 768/960/1,280 ms silence rules. Test silent worker warmup and speculative partial STT during silence with generation cancellation, never dispatch a partial transcript. These were offline timing probes without Bluetooth, AEC, speaker playback or real-time microphone scheduling.
+
+### Reading the live tables
+
+- `h1` and `h2` reuse clients and break at SSE DONE, as production does on HTTP/1.1. `fresh` constructs a new HTTP/1.1 client outside each timed request. `keep1` and `keep2` drain through end of body. New TCP counts actual HTTPX trace events. Mean tool ms were 656.378 / 766.428 / 648.873 / 530.611 / 574.105 respectively. The baseline six repeats went from 5,248 cached tokens to 7,296 of 7,346. The first request already had a cached prefix.
+- `base` uses production request() and 17 tools. `prompt` substitutes a short benchmark-only prompt, `tools` selects six functions, `rows` retains role, label, value and bounds, `ids` omits bounds, `short` combines those reductions. `grouped` keeps each ID and groups labels, `lookup` also omits image, `focused` additionally narrows to click, speak and completion. `minimal` requests minimal reasoning. These variants are controlled experiments with reduced capabilities.
+- The [OpenRouter endpoint list](https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints) returned 26 tags. Each was probed with `only`, disabled fallbacks and required parameters. Five accepted the current payload, 23 accepted it after omitting `parallel_tool_calls`. Alibaba, Chutes and DeepSeek direct were excluded by account policy. HTTP 404 is unavailable for that request, not a time. Do not relax policy, ZDR or required parameter checks. Omitting the flag can also open very slow routes. Latency sort selected InferenceNet in all three routing comparisons, throughput selected PrimeIntellect and default mixed PrimeIntellect with Cohere.
+- JPEG matrix uses 16:9 height. AX JPEG B and AX body B are exact for case A. Mean B and Mean tool cover all six tasks. Frontier means no other setting had equal or better accuracy, bytes and mean tool latency with a strict gain in at least one. The 270-case mean complete-tool time was 635.707 ms. Timings, costs, completion reasons and per-call usage are retained in JSONL.
+496 recorded calls, 472 HTTP 200. Reported cost $0.083939921.
+
+#### Repeated 1440×810 Q80 requests
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1/1 | 722.58 | 822.079 | 843.538 | 162249 | 7346 | 63 | 5248 | 21.459 | 1 |
+| 2 | 1/1 | 492.79 | 565.7 | 582.532 | 162249 | 7346 | 68 | 7296 | 16.832 | 1 |
+| 3 | 1/1 | 494.011 | 593.656 | 619.483 | 162249 | 7346 | 65 | 7296 | 25.827 | 1 |
+| 4 | 0/1 | 493.445 | 635.869 | 654.306 | 162249 | 7346 | 78 | 7296 | 18.437 | 1 |
+| 5 | 1/1 | 451.295 | 557.967 | 580.179 | 162249 | 7346 | 64 | 7296 | 22.212 | 1 |
+| 6 | 1/1 | 444.596 | 556.022 | 572.112 | 162249 | 7346 | 65 | 7296 | 16.09 | 1 |
+| Median | 5/6 | 493.118 | 579.678 | 601.007 | 162249 | 7346 | 65 | 7296 | 19.948 | 6 |
+
+#### Connection reuse
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fresh | 6/8 | 505.526 | 616.817 | 627.879 | 162249 | 7346 | 65 | 7296 | 18.627 | 8 |
+| h1 | 6/8 | 516.296 | 642.086 | 660.38 | 162249 | 7346 | 65 | 7296 | 18.294 | 8 |
+| h2 | 8/8 | 464.733 | 575.768 | 592.935 | 162249 | 7346 | 65 | 7296 | 13.72 | 1 |
+| keep1 | 5/8 | 407.75 | 534.589 | 554.025 | 162249 | 7346 | 65 | 7296 | 16.353 | 2 |
+| keep2 | 5/8 | 435.044 | 589.02 | 606.221 | 162249 | 7346 | 72.5 | 7296 | 20.643 | 1 |
+
+#### Prompt ablations with latency routing
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| base | 1/1 | 516.123 | 614.248 | 633.633 | 162249 | 7346 | 64 | 7296 | 19.385 | 1 |
+| ids | 0/1 | 644.344 | 770.439 | 831.648 | 160798 | 6725 | 78 | 5248 | 61.209 | 1 |
+| minimal | 1/1 | 545.562 | 1866.785 | 1867.723 | 162252 | 7371 | 274 | 0 | 0.938 | 1 |
+| no_ax | 0/1 | 495.087 | 706.759 | 724.688 | 159137 | 6155 | 93 | 5248 | 17.929 | 1 |
+| no_elements | 0/1 | 595.449 | 781.352 | 814.269 | 159388 | 6230 | 81 | 5376 | 32.917 | 1 |
+| no_image | 1/1 | 443.548 | 571.376 | 599.962 | 19582 | 6623 | 68 | 6528 | 28.586 | 1 |
+| no_system | 0/1 | 504.995 | 625.834 | 641.629 | 159064 | 6662 | 83 | 0 | 15.795 | 1 |
+| no_tools | 0/1 | 368.025 | — | 415.386 | 149707 | 2714 | 39 | 0 | — | 1 |
+| prompt | 1/1 | 531.827 | 654.761 | 673.886 | 159473 | 6752 | 68 | 0 | 19.125 | 1 |
+| rows | 1/1 | 555.558 | 646.07 | 676.247 | 161599 | 7093 | 65 | 5248 | 30.177 | 1 |
+| short | 0/1 | 497.086 | 856.024 | 933.683 | 147576 | 2363 | 79 | 512 | 77.659 | 1 |
+| tools | 1/1 | 489.798 | 617.948 | 637.07 | 151803 | 3578 | 63 | 1024 | 19.122 | 1 |
+
+#### Prompt ablations pinned to InferenceNet US
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| base | 1/1 | 462.299 | 607.035 | 612.217 | 162305 | 7346 | 65 | 7296 | 5.182 | 1 |
+| ids | 0/1 | 554.517 | 732.52 | 779.267 | 160854 | 6725 | 78 | 6656 | 46.747 | 1 |
+| minimal | 1/1 | 416.955 | 667.343 | 689.44 | 162308 | 7371 | 79 | 7296 | 22.097 | 1 |
+| no_ax | 0/1 | 478.099 | 604.354 | 622.778 | 159193 | 6155 | 79 | 6144 | 18.424 | 1 |
+| no_elements | 0/1 | 656.973 | 778.964 | 802.289 | 159444 | 6230 | 79 | 6144 | 23.325 | 1 |
+| no_image | 1/1 | 396.236 | 475.668 | 506.709 | 19638 | 6623 | 65 | 6528 | 31.041 | 1 |
+| no_system | 1/1 | 449.288 | 696.823 | 725.18 | 159120 | 6662 | 120 | 6656 | 28.357 | 1 |
+| no_tools | 0/1 | 388.749 | — | 547.839 | 149763 | 2714 | 17 | 640 | — | 1 |
+| prompt | 1/1 | 544.642 | 664.604 | 679.825 | 159529 | 6752 | 70 | 6656 | 15.221 | 1 |
+| rows | 1/1 | 463.26 | 553.689 | 573.352 | 161655 | 7093 | 65 | 7040 | 19.663 | 1 |
+| short | 0/1 | 468.307 | 606.354 | 631.542 | 147632 | 2363 | 79 | 2304 | 25.188 | 1 |
+| tools | 0/1 | 464.271 | 637.721 | 664.429 | 151859 | 3578 | 78 | 3456 | 26.708 | 1 |
+
+#### April 17 grounding with persistent HTTP/1.1
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| base | 5/6 | 389.704 | 515.487 | 534.321 | 162305 | 7346 | 64.5 | 7296 | 18.898 | 0 |
+| focused | 6/6 | 296.429 | 407.368 | 437.183 | 5744 | 1630 | 64 | 1536 | 18.948 | 0 |
+| grouped | 6/6 | 401.543 | 504.621 | 521.062 | 159756 | 6394 | 63.5 | 6272 | 16.739 | 0 |
+| lookup | 6/6 | 330.247 | 450.413 | 467.259 | 17089 | 5671 | 64 | 5632 | 21.17 | 1 |
+| no_ax | 0/6 | 383.034 | 520.749 | 564.695 | 159193 | 6155 | 78 | 6144 | 20.728 | 0 |
+| no_image | 6/6 | 322.861 | 448.344 | 461.184 | 19638 | 6623 | 65 | 6528 | 16.488 | 0 |
+
+#### Full screen versus fixed quadrant
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| target base | 1/5 | 394.872 | 534.219 | 555.488 | 168170 | 6221 | 82 | 6144 | 17.275 | 0 |
+| target roi | 3/5 | 329.536 | 470.351 | 493.324 | 65264 | 5689 | 80 | 5632 | 21.94 | 0 |
+| tiny base | 0/5 | 436.162 | 567.285 | 590.463 | 159444 | 6230 | 78 | 6144 | 23.458 | 0 |
+| tiny roi | 2/5 | 355.358 | 515.288 | 555.965 | 49018 | 5698 | 78 | 5632 | 26.641 | 1 |
+
+#### Routing, cap and payload trials
+
+| Condition | Hits | TTFT | Tool | Total | Bytes | In | Out | Cached | Tail | New TCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| default base 1440 JPEG 768 | 2/3 | 1018.496 | 1018.563 | 1019.997 | 162232 | 7431 | 64 | 7424 | 2.154 | 3 |
+| latency base 1024 JPEG 1024 | 3/3 | 437.65 | 552.769 | 559.174 | 97313 | 6992 | 65 | 6912 | 6.405 | 3 |
+| latency base 1024 WEBP 1024 | 3/3 | 577.982 | 670.918 | 703.371 | 62929 | 6992 | 65 | 6912 | 25.491 | 3 |
+| latency base 1280 JPEG 768 | 2/3 | 531.021 | 662.704 | 688.341 | 131029 | 7202 | 70 | 7168 | 16.055 | 3 |
+| latency base 1280 WEBP 768 | 2/3 | 461.08 | 599.07 | 619.528 | 75741 | 7202 | 80 | 7168 | 22.549 | 3 |
+| latency base 1440 JPEG 128 | 2/3 | 493.652 | 668.273 | 685.318 | 162249 | 7346 | 78 | 7296 | 23.962 | 3 |
+| latency base 1440 JPEG 256 | 1/3 | 465.21 | 582.576 | 601.474 | 162249 | 7346 | 78 | 7296 | 18.898 | 3 |
+| latency base 1440 JPEG 64 | 1/3 | 503.482 | 626.893 | 630.368 | 162248 | 7346 | 64 | 7296 | 3.475 | 3 |
+| latency base 1440 JPEG 768 | 3/3 | 510.611 | 649.92 | 654.871 | 162249 | 7346 | 64 | 7296 | 19.651 | 3 |
+| latency ids 1440 JPEG 768 | 2/3 | 561.939 | 689.766 | 707.916 | 160798 | 6725 | 65 | 6656 | 18.15 | 3 |
+| latency prompt 1440 JPEG 768 | 3/3 | 599.177 | 706.298 | 736.05 | 159473 | 6752 | 67 | 6656 | 19.627 | 3 |
+| latency rows 1440 JPEG 768 | 3/3 | 474.98 | 586.427 | 611.24 | 161599 | 7093 | 65 | 7040 | 19.629 | 3 |
+| latency short 1440 JPEG 768 | 1/3 | 442.822 | 590.247 | 600.443 | 147576 | 2363 | 81 | 2304 | 19.159 | 3 |
+| latency short 768 JPEG 128 | 1/3 | 385.276 | 521.966 | 536.608 | 52924 | 1863 | 81 | 1792 | 16.751 | 3 |
+| latency tools 1440 JPEG 768 | 2/3 | 439.479 | 574.751 | 595.489 | 151803 | 3578 | 79 | 3456 | 19.231 | 3 |
+| throughput base 1440 JPEG 768 | 3/3 | 640.997 | 642.008 | 644.161 | 162252 | 7431 | 65 | 7424 | 5.913 | 3 |
+
+#### Endpoint probes with fallback disabled
+
+| Endpoint | Parallel TTFT | Tool | Total | Flag omitted TTFT | Tool | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| alibaba | HTTP 404 | — | — | HTTP 404 | — | — |
+| chutes/fp8 | HTTP 404 | — | — | HTTP 404 | — | — |
+| cloudflare | HTTP 404 | — | — | 1320.978 | 1434.776 | 1443.627 |
+| cohere/fp8 | 1010.881 | 1062.839 | 1089.117 | 885.242 | 885.272 | 895.828 |
+| crusoe/fp8 | HTTP 404 | — | — | 525.64 | 584.355 | 584.713 |
+| deepinfra/fp8 | HTTP 404 | — | — | 2281.676 | 2281.89 | 2320 |
+| deepseek | HTTP 404 | — | — | HTTP 404 | — | — |
+| featherless/fp8 | HTTP 404 | — | — | 1431.522 | 1432.426 | 1433.534 |
+| fireworks | HTTP 404 | — | — | 1183.9 | 1381.052 | 1388.292 |
+| fireworks/ultrafast | HTTP 404 | — | — | 632.986 | 722.826 | 723.597 |
+| fireworks/us | HTTP 404 | — | — | 559.328 | 699.481 | 701.209 |
+| inferact-vllm | HTTP 404 | — | — | 857.647 | 949.967 | 951.179 |
+| inference-net/fp8 | 434.652 | 542.775 | 568.841 | 505.436 | 634.333 | 659.239 |
+| inference-net/fp8/us | 376.823 | 492.536 | 526.384 | 420.783 | 554.531 | 570.309 |
+| makora/fp8 | HTTP 404 | — | — | 12915.98 | 12916.552 | 12917.102 |
+| modal | HTTP 404 | — | — | 647.28 | 647.311 | 648.268 |
+| modal/fast | HTTP 404 | — | — | 3023.09 | 3023.195 | 3070.477 |
+| morph/fp8 | HTTP 404 | — | — | 960.58 | 1135.551 | 1136.357 |
+| parasail/fp8 | HTTP 404 | — | — | 905.577 | 972.881 | 973.212 |
+| pareto-inference/fp8 | 1587.679 | 1684.583 | 1703.407 | 1354.747 | 1411.748 | 1418.818 |
+| particle-ai/us | HTTP 404 | — | — | 666.431 | 666.465 | 671.456 |
+| particle-ai/us/fast | HTTP 404 | — | — | 625.493 | 629.927 | 630.195 |
+| primeintellect | 615.438 | 676.983 | 680.36 | 449.015 | 506.301 | 512.723 |
+| relace/fp4 | HTTP 404 | — | — | 847.758 | 847.894 | 855.803 |
+| relace/prime | HTTP 404 | — | — | 846.903 | 846.918 | 847.279 |
+| tenstorrent/fp8 | HTTP 404 | — | — | 14901.301 | 14901.919 | 14911.664 |
+
+#### JPEG accuracy and cost
+
+| Width Q | Hits | G T M H D A | AX JPEG B | AX body B | Mean B | Mean tool | TTFT | Tool | Total | In | Out | Cached | Frontier |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1440 Q80 | 13/18 | 3 0 3 1 3 3 | 106950 | 162249 | 143377.167 | 665.407 | 491.869 | 634.721 | 655.066 | 6219.5 | 77.5 | 6144 |   |
+| 1280 Q75 | 10/18 | 3 0 3 1 3 0 | 83534 | 131029 | 114561.833 | 654.925 | 473.232 | 647.544 | 666.678 | 6075.5 | 78 | 6016 |   |
+| 1024 Q75 | 10/18 | 2 0 1 1 3 3 | 63006 | 103657 | 89121.833 | 681.949 | 499.453 | 637.543 | 657.264 | 5863.5 | 79 | 5760 |   |
+| 1024 Q70 | 12/18 | 2 0 1 3 3 3 | 58248 | 97313 | 83805.833 | 636.501 | 476.356 | 614.829 | 630.615 | 5863.5 | 77.5 | 5760 |   |
+| 1024 Q65 | 11/18 | 3 0 0 3 3 2 | 53936 | 91565 | 79016.5 | 762.214 | 464.184 | 611.473 | 624.331 | 5863.5 | 78 | 5760 |   |
+| 1024 Q55 | 12/18 | 2 0 1 3 3 3 | 47660 | 83197 | 71892.5 | 616.944 | 455.382 | 594.251 | 623.03 | 5863.5 | 76.5 | 5760 |   |
+| 896 Q75 | 10/18 | 1 0 3 0 3 3 | 53117 | 90471 | 77070.5 | 625.022 | 484.267 | 617.726 | 632.725 | 5773.5 | 77 | 5760 |   |
+| 896 Q65 | 11/18 | 1 1 3 0 3 3 | 45152 | 79851 | 68355.833 | 664.181 | 446.558 | 592.607 | 610.493 | 5773.5 | 77.5 | 5760 |   |
+| 896 Q55 | 10/18 | 0 1 3 0 3 3 | 39901 | 72851 | 62544.5 | 584.933 | 438.475 | 585.401 | 605.118 | 5773.5 | 77.5 | 5760 |   |
+| 768 Q75 | 14/18 | 3 0 3 2 3 3 | 42789 | 76699 | 64537.167 | 587.375 | 437.945 | 579.468 | 592.741 | 5717.5 | 78 | 5632 | yes |
+| 768 Q65 | 14/18 | 2 1 3 2 3 3 | 35961 | 67595 | 57297.167 | 616.648 | 472.767 | 597.995 | 615.954 | 5717.5 | 76 | 5632 |   |
+| 768 Q55 | 12/18 | 1 0 3 2 3 3 | 31563 | 61731 | 52466.5 | 584.328 | 428.235 | 570.559 | 609.802 | 5717.5 | 78 | 5632 | yes |
+| 640 Q75 | 14/18 | 3 0 3 2 3 3 | 31455 | 61587 | 52345.167 | 655.81 | 453.578 | 624.939 | 649.308 | 5687.5 | 78 | 5632 |   |
+| 640 Q65 | 14/18 | 3 0 3 2 3 3 | 26590 | 55103 | 47057.167 | 612.882 | 434.316 | 581.704 | 606.072 | 5687.5 | 78 | 5632 | yes |
+| 640 Q55 | 13/18 | 2 0 3 2 3 3 | 23202 | 50583 | 43422.5 | 586.489 | 428.495 | 541.407 | 562.884 | 5687.5 | 77 | 5632 | yes |
+
+#### Visual tasks across all JPEG settings
+
+| Task | Hits | Tool mean | Tool p95 | Tool min | TTFT | Tool | Total | Bytes | In | Out | Cached |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| grid | 31/45 | 635.795 | 725.994 | 518.924 | 442.647 | 588.477 | 612.425 | 76966 | 5772 | 79 | 5632 |
+| tiny | 3/45 | 610.198 | 725.174 | 496.49 | 456.204 | 597.704 | 621.824 | 76990 | 5784 | 79 | 5632 |
+| messages | 36/45 | 636.834 | 777.727 | 515.157 | 476.618 | 619.922 | 643.216 | 74394 | 5767 | 76 | 5632 |
+| target | 24/45 | 648.675 | 865.936 | 515.953 | 469.719 | 621.764 | 646.063 | 74408 | 5775 | 82 | 5632 |
+| dot | 45/45 | 590.091 | 688.937 | 499.56 | 460.779 | 578.041 | 604.769 | 27526 | 5757 | 75 | 5632 |
+| ax | 41/45 | 692.651 | 1162.34 | 491.61 | 466.036 | 576.181 | 599.584 | 79851 | 6900 | 65 | 6784 |
+
+### IPC proposals for Orchestrator and Swift
+
+**All names and fields below are proposals.** Keep v1 exact until both owners agree. Use the next protocol version in the ready handshake plus explicit capability negotiation before enabling extensions. Old peers continue with v1 pull, full metadata and ordinary action tools. Unknown fields currently fail strict validation.
+
+1. **Push the first relevant post-input frame.** Negotiate `post_action_push`. Carry `observation_id`, display generation, source frame ID and requested max edge/quality on `action.execute`. Swift should timestamp the last completed input and emit the normal `action.result` immediately. Pair the next compositor-presented frame after that input with fresh AX, the same observation and batch IDs, display generation and presentation time. Use the existing frame metadata plus binary pair. Permit a terminal unchanged observation after a bounded quiet period. Store one matching pair even if it arrives before SSE completion. Consume only after successful result correlation or a partial/error result needing inspection. Ignore unrelated diff, stale, duplicate, aborted or pre-input frames. On display handoff require the new display generation. Cancel on user override. If no correlated frame arrives within a trial 80 ms, request one on demand with the same ID and deduplicate the race. Keep the current no-success-on-missing-frame rule. Measure actual capture, AX, encode and present-to-delivery latencies before choosing final deadlines.
+2. **Compact AX with lossless reconstruction.** Negotiate `ax_snapshot_v2` with snapshot ID, optional base ID, display/window generation, stable element keys, role dictionary, integer normalized bounds, secure flag, label and value. Encode full rows or add/update/remove deltas. On any base mismatch request a full snapshot. Keep original secure-field masking ahead of all encoding. Test bounded zlib plus base64 of the exact array as the simplest 4.32× wire reduction, with size limits before and during inflate. Decode and validate into the existing Pydantic representation. Maintain an exact local ID map. Provide role-grouped model rows and expose geometry on ambiguity. Require byte-equivalent reconstructed fields and identical ID hit tests across the complete fixture suite before promotion. The six successful lookup probes do not prove universal accuracy.
+3. **Original-detail ROI.** Negotiate `region_capture`. Extend `perception.request_frame` with request ID, basis frame ID, display generation, normalized bounds and requested output size. Return actual clipped bounds, parent ID, scale, pixel dimensions and redaction metadata. A model `inspect_region` is read-only. Return local coordinates on the crop and have the daemon map once via `x = round(left + x_local * (right-left)/1000)` and similarly for y. Reject stale geometry instead of clamping a click into another window. Request the full fresh frame for effect verification. The fixed-quadrant experiment improved tiny-date hits from 0/5 to 2/5 and heart hits from 1/5 to 3/5. Prefer a unique AX match when possible.
+4. **Bounded native reflex.** Negotiate `watch_and_act` for explicit repeated target tasks in Act only. DeepSeek chooses the target once. The daemon validates the plan against the user's instruction, current app, window, display, frame generation and remaining budget. Proposed start fields are `watch_id, turn_id, basis_frame_id, display_id, window_id, roi, matcher, click_anchor, min_confidence, stable_frames, cooldown_ms, max_hits, timeout_ms`. Matchers are declarative color and size ranges, an in-frame template rectangle, a bounded visual change against a reference, or text via AX/Vision. No executable code. Allow one left click per unique match with an in-window hit test. Exclude secure and redacted regions, overlay pixels, ambiguous targets, app switching and unverified external actions.
+   - Swift owns a latest-only 60–120 Hz pixel buffer and native event injection. Use vImage or Metal for ROI downsampling, color masks, connected components, template matching and diffs. Run AX or OCR on changed regions off the critical path. Recheck the exact window, generation and physical-input ownership immediately before clicking. Require stable evidence, disappearance or motion before rearming, and no second click on an unchanged target.
+   - Keep the 18-action budget including every local hit. A 400/min sustained run over a minute needs an explicitly scoped benchmark budget or a separately agreed bounded product policy. No silent cap bypass. Return `watch.progress` with cumulative hits and timing counters at low frequency, then `watch.result` with reason, counts, last observation, misses, ambiguity, and mean/p50/p95 timings. Follow with a correlated frame for verification. Use idempotent `watch.cancel`. Swift must synchronously revoke on mouse/keyboard takeover, Esc+Esc, window or display change, Guide, disconnect, timeout, redaction, or no progress. Daemon also cancels on barge-in, spend cap and stop. Return control to DeepSeek only with a valid new observation and live ownership.
+   - **Feasibility only.** The `reflex.py` CPU probe inspected every fourth pixel per axis on generated 1440×810 RGB buffers. A stable blue circle after ambiguous distractors was detected once in 200/200 trials at each simulated cadence, zero false detections on this fixture. Measured CPU mean/p95 was 0.224/0.249 ms over 2,000 frames and 0.225/0.240 over 4,000. Uniform phase plus two-frame confirmation modeled 25.753 ms at 60 Hz and 12.989 ms at 120 Hz. These numbers exclude actual scheduling, capture, input injection, app response and target respawn. Do not present these as device reaction times.
+
+### Daemon rollout and acceptance gates
+
+1. Add timing spans for source presentation, capture, AX, encoding, IPC arrival, HTTP connection reuse, first token, complete validated call, dispatch, OS input and visible effect. Use monotonic clocks with a measured cross-process offset. Track click reaction from first eligible **visible** frame to native input, and completion separately. Count successful clicks/min over the full wall-clock interval including initial planning, misses, retries and pauses. Also report steady-state separately. Trial 350+ valid hits/min, mean ≤150 ms and native goal under 50 ms on a controlled target with known respawn delay. Track p50/p95/p99, false clicks, lost frames, stop latency, bytes, live token cost and recorder drops.
+2. Keep early desktop dispatch on complete validated JSON. Drain the terminal SSE tail concurrently with native input and correlated observation. Avoid interpreting data after DONE. Bound drain time, close on malformed streams and propagate cancellation immediately. Keep cost accounting and duplicate prevention. Try 30 s idle reuse and a non-billable same-origin connection warmup on session start. Compare HTTP/2 versus drained HTTP/1.1 again. Canonicalize a fixed system/tool prefix per mode and capability set, keep volatile state last, and compare byte-identical orjson serialization with HTTPX. Cache hits depend on upstream token prefixes. Do not pad prompts just for cache hits.
+3. Batch 2–3 predictable actions in Normal and 2–6 in Fastest under existing 3/8 limits. Use current `batch_actions` with stop-on-change, e.g. focus an already verified editable field and type a draft. Require a fresh observation across app changes, modal transitions, recipient selection, submission or an unknown outcome. Charge every expanded repeat. Preserve shortcut checks and Guide exclusion. Reconcile completed prefixes on errors. Never replay a send on missing feedback.
+4. Generalize focus tracking from Calendar and Messages to the source window identity for Finder, native, web and Electron apps. Detect expected versus unexpected navigation, changed titles, changed AX rows, newly focused controls, changed regions and error dialogs. Return compact structured deltas and explicit failed preconditions. Reject stale IDs and out-of-window coordinates. Force a different strategy or stop after unchanged repeats, budget every reasoning-only retry and retain the 18-action ceiling. Verify final effects using fresh evidence, including dates, recipients and delivery. Compare semantic-only, screenshot and ROI strategies on unseen dashboards, dialogs, file lists, tables, scrolling and cross-display moves. Measure end-to-end task success alongside latency.
+5. Repeat the same shuffled conditions before and after **each** change. Preserve row-level samples, commit, model, route, profile, versions, network and hardware. Compare paired hit-rate changes and confidence intervals across different screens, cold versus warm caches and actual inter-action gaps. Test degraded links, replayed/late frames, blank surfaces, negative examples, sleep/wake, physical takeover and recorder on/off. Reject throughput wins that introduce erroneous input, duplicate effects or privacy regressions.
+
+### Reproduction and verification
+
+Commands were run from `daemon/` unless specified. Live diagnostics use Keychain service `com.opendive.openrouter` in memory, never serialize headers and never execute the returned action. The diagnostic client uses a 20 s timeout and stops after the reported cost reaches the per-invocation threshold (default $0.15, evaluated after each response). The scripts refuse to overwrite samples. Use new run names for subsequent rounds. Dependencies from `uv run --with` were Pillow 13.0.0, h2 4.4.1 and orjson 3.13.0. The JSONL names below correspond to the raw series. The second matrix script stopped after 55 rows on a TLS record error. The resume invocation completed its remaining 125 rows. No verification was disabled.
+
+```sh
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name baseline cache ablate providers
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name vision matrix
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name endpoints matched serial
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name tuning --reps 3 tune
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name transport --reps 8 connections
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name repeat --offset 1 --reps 2 matrix
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name resume --skip 55 --offset 1 --reps 2 matrix
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name grounding --reps 6 grounding
+uv run --with h2 --with pillow --with orjson python -m benchmarks.live --live --name zoom --reps 5 zoom
+uv run --with h2 --with pillow --with orjson python -m benchmarks.local > benchmarks/cpu.json
+uv run --offline python -m benchmarks.voice > benchmarks/speech.json
+uv run --offline python -m benchmarks.reflex > benchmarks/reflex.json
+uv run python -m benchmarks.report
+uv run ruff format benchmarks
+uv run ruff check src tests benchmarks
+uv run ruff format --check src tests benchmarks
+```
+
+- The report reads the recorded files offline. Pass alternate JSONL paths for future rounds. Raw byte counts reflect the run date, exact prompt, fixture and HTTPX version. A separate in-memory validation checked 496 recorded calls, 270 unique resolution/task/repetition tuples, ordering of TTFT, tool and total, hit-box and ID scoring, and absence of the Keychain credential in every benchmark file.
+- Ruff passed for 32 files. From the root, after exporting `PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache'`, `uv run --project daemon pytest` passed 167 tests in 13.57 s. No live desktop input, native Swift benchmark, AirPods trial or new protocol implementation was performed in Phase 1.
+
+## Phase 2 Scoreboard (Before vs After)
+
+- Transport checkpoint. Added orjson with stdlib fallback, 30 s idle reuse, anonymous background HEAD warmup and a 250 ms terminal drain in the SSE producer. Timing spans include connection reuse, first delta, first complete arguments and bytes. `uv lock` added orjson 3.13.0. Ruff passed and 171 tests passed in 13.43 s. `cd daemon && uv run --with pillow python -m benchmarks.checkpoint --live` recorded 4/4 reused TCP connections including the first POST after HEAD, versus 0/6 reused at baseline. Same 162,249 B reference, 7,346 tokens, tool 819.780 and 480.550 ms vs previous 579.678 ms median across six. Small samples cannot establish a latency gain. Four calls cost $0.000477904.
+- IPC checkpoint. Added v1.1 capability intersection on every start, optional timing and capture schemas, post-action correlation and deadline-based fallback. v1 retains legacy pull and settle. Normal changed from 1280 Q75 to 1024 Q65 (131,029 → 91,565 B with the Phase 1 AX fixture), Fastest 1024 Q70 to 768 Q65 (97,313 → 67,595 B before context changes). Push waits at most 140+80 / 70+80 ms after ACK before a correlated pull. `cd daemon && uv run --with pillow python -m benchmarks.local > benchmarks/push_after.json` measured median ACK to paired frame Normal 155.062 → 0.768 ms and Fastest 53.140 → 0.897 ms, n=10 per mode, recorder on, simulated immediate Swift peer. Native settle, AX and compositor timing remain unmeasured.
+- IPC checkpoint passed 175 tests in 13.80 s. The existing standalone Swift v1 decoder test now supplies placeholder aliases for two optional Swift types when defined outside Messages.swift. It verifies the unchanged nine v1 action payloads only. Python tests exercise negotiated payloads, invalid IDs, fallback and the late push race.
+- Context checkpoint passed 178 tests in 14.27 s with Ruff lint and format clean. Latest-only media and AX apply to Guide and Act. Role grouping retains exact IDs and bounds on blank or duplicated labels. New read-only inspect_region requires negotiated roi_capture, a basis frame, matching request ID and rectangle. It requests 1024 Q75 without AX, then maps validated crop-relative coordinates back into viewport coordinates. Added cross-app focus and window, AX and image deltas plus batching guidance.
+- Repeated `cd daemon && uv run --with pillow python -m benchmarks.local > benchmarks/context_after.json` and `uv run --with pillow python -m benchmarks.checkpoint --live` (context_after.jsonl). Guide turn 20 at fixed 1440 Q80 went from three images and 20 AX tables, 509,493 B to one each, 163,629 B. AX text 2,703 → 1,013 B. Reference prompt 7,346 → 6,707 tokens. Full Normal 131,029 B / 7,202 tokens → 89,929 B / 6,351 tokens. Fastest 97,313 B / 6,992 tokens → 65,959 B / 6,207 tokens. Normal tool 600.415 → 659.570 ms and Fastest 544.194 → 499.646 ms (single samples). Four more calls reused connections. Combined 8-call spend $0.001586458. No native click rate or universal accuracy claim.
+- **Paused at 7% five-hour capacity before priority 4**, reset scheduled Dec 15 at 02:39 Eastern. Advertise only post_action_push, roi_capture and frame_timing until reactive_reflex is implemented. Remaining work is priority 4 including reactive protocol and tool, cancellation, metrics and verification frame, then priority 5 full tests and final scoreboard. Checkpoint command from root with PYTEST_ADDOPTS='-o cache_dir=daemon/.pytest_cache' was `uv run --project daemon pytest -q --tb=short` and from daemon `uv run ruff check src tests benchmarks` and `uv run ruff format --check src tests benchmarks`.

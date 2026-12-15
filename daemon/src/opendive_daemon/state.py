@@ -14,10 +14,18 @@ from pydantic import ValidationError
 from .diagnostics import preview
 from .harness import PROFILES, Context, Router, calendar_grid
 from .progress import MAX_ACTIONS, Progress, action_cost
-from .protocol import MIC, SCREEN, State, Telemetry, encode, screen_parts
+from .protocol import CAPABILITIES, MIC, SCREEN, State, Telemetry, encode, screen_parts
 from .recorder import Recorder
 from .safety import desktop_block
-from .tools import ACTIONS, KEY_ERROR, TOOLS, annotation, public_speech
+from .tools import (
+    ACTIONS,
+    KEY_ERROR,
+    TOOLS,
+    Inspect,
+    annotation,
+    public_speech,
+    viewport,
+)
 from .voice import Voice
 
 LOG = logging.getLogger(__name__)
@@ -31,6 +39,39 @@ def uid():
 
 class Halt(Exception):
     pass
+
+
+class Observation:
+    """Latch one correlated frame even if the stream producer is still draining."""
+
+    def __init__(self, batch_id, profile):
+        self.batch_id = batch_id
+        self.options = {
+            "observation_id": uid(),
+            "max_edge": profile.edge,
+            "quality": profile.quality,
+            "include_ax": True,
+            "settle_ms_max": profile.settle_ms_max,
+        }
+        self.deadline = None
+        self.fallback = False
+        self.ready = asyncio.Event()
+        self.frame = None
+
+    def accept(self, meta, raw):
+        if (
+            self.deadline is None
+            or self.frame
+            or (meta.observation_id or "").lower() != self.options["observation_id"]
+        ):
+            return
+        if meta.batch_id:
+            if meta.batch_id.lower() != self.batch_id or meta.trigger != "post_action":
+                return
+        elif not self.fallback or meta.trigger not in ("post_action", "on_demand"):
+            return
+        self.frame = (meta, raw)
+        self.ready.set()
 
 
 class Session:
@@ -50,6 +91,10 @@ class Session:
         self.context = Context()
         self.annotations = {}
         self.frame = self.meta = self.image = None
+        self.roi_wait = self.crop = None
+        self.inspections = 0
+        self.capabilities = frozenset()
+        self.push = None
         self.fresh = asyncio.Event()
         self.awaiting_frame = False
         self.seen_frames = deque(maxlen=64)
@@ -206,6 +251,23 @@ class Session:
                 self.meta = self.image = None
                 return
             self.seen_frames.append(frame_id)
+            if self.roi_wait and self.meta.trigger == "roi":
+                request_id, basis, roi, future = self.roi_wait
+                if (
+                    not future.done()
+                    and self.meta.roi == roi
+                    and (self.meta.observation_id or "").lower() == request_id
+                    and (self.meta.basis_frame_id or "").lower() == basis.lower()
+                ):
+                    future.set_result((self.meta, self.image[1]))
+            if self.meta.roi or self.meta.trigger in ("roi", "reactive_end"):
+                self.meta = self.image = None
+                return
+            if self.meta.observation_id or self.meta.batch_id:
+                if self.push:
+                    self.push.accept(self.meta, self.image[1])
+                self.meta = self.image = None
+                return
             self.frame = (self.meta, self.image[1])
             self.fresh.set()
         self.meta = self.image = None
@@ -227,8 +289,14 @@ class Session:
             if self.state != State.IDLE:
                 self.voice.reset()
                 await self.interrupt(State.IDLE, "restart")
-            self.cfg = self.cfg.model_copy(update=dict(p))
+            self.capabilities = frozenset(CAPABILITIES).intersection(p.capabilities)
+            self.router.capabilities = self.capabilities
+            self.cfg = self.cfg.model_copy(
+                update={k: v for k, v in p if k != "capabilities"}
+            )
             self.router.totals = Telemetry()
+            if self.cfg.openrouter_api_key:
+                self.router.warm()
             self.unknown_cost = False
             self.session_id = uid()
             self.recorder.start(self.session_id, self.cfg.local_text_log)
@@ -253,6 +321,10 @@ class Session:
                     # Ignore the remaining binary half of an old-display frame.
                     self.seen_frames.append(self.meta.frame_id.lower())
                 self.frame = self.image = self.meta = self.observed = None
+                self.crop = None
+                if self.push:
+                    self.push.frame = None
+                    self.push.ready.clear()
                 self.fresh.clear()
             if self.state != State.IDLE and (
                 old.mode != self.cfg.mode
@@ -331,6 +403,11 @@ class Session:
                     or p.completed_count >= len(ids)
                     or done == ids
                 ):
+                    if self.push:
+                        self.push.deadline = (
+                            monotonic()
+                            + (self.push.options["settle_ms_max"] + 80) / 1000
+                        )
                     future.set_result(p)
         self.recorder.event("action.result", matched=matched, **dict(p))
         error = self.safe(p.error) if p.error else None
@@ -464,6 +541,11 @@ class Session:
         await self.change(State.ACTING, "dispatch")
         key = uid()
         future = asyncio.get_running_loop().create_future()
+        self.push = (
+            Observation(key, PROFILES[self.cfg.speed])
+            if "post_action_push" in self.capabilities
+            else None
+        )
         self.batch = (key, {a["action_id"] for a in actions}, set(), future)
         self.recorder.event(
             "action.execute",
@@ -490,6 +572,7 @@ class Session:
                 speed=self.cfg.speed,
                 stop_on_ui_change=stop,
                 actions=actions,
+                **({"capture_after": self.push.options} if self.push else {}),
             )
             result = await asyncio.wait_for(future, 60)
         except TimeoutError:
@@ -520,12 +603,61 @@ class Session:
         )
         return result.model_dump_json()
 
+    async def inspect(self, args):
+        if (
+            not self.observed
+            or self.action_count
+            or self.observed.roi
+            or self.inspections >= 3
+        ):
+            return "Inspect only a fresh full frame before acting, up to three times."
+        self.inspections += 1
+        basis = self.observed.frame_id
+        roi = [args.x1, args.y1, args.x2, args.y2]
+        key = uid()
+        future = asyncio.get_running_loop().create_future()
+        self.roi_wait = (key, basis, roi, future)
+        try:
+            opts = {
+                "reason": "roi",
+                "request_id": key,
+                "basis_frame_id": basis,
+                "roi": roi,
+                "include_ax": False,
+                "max_edge": 1024,
+                "quality": 75,
+            }
+            self.recorder.event("frame.request", **opts)
+            await self.send("perception.request_frame", **opts)
+            crop = await asyncio.wait_for(future, FRAME_TIMEOUT)
+            if self.roi_wait and self.observed and self.observed.frame_id == basis:
+                self.crop = crop
+                self.recorder.event(
+                    "frame.received",
+                    reason="roi",
+                    frame_id=crop[0].frame_id,
+                    timing=crop[0].timing,
+                )
+                return "Inspect this crop. Use local normalized 0..1000 coordinates."
+            return "Display changed. Replan."
+        except TimeoutError:
+            self.recorder.event("frame.timeout", reason="roi")
+            return "Crop unavailable. Use full frame."
+        finally:
+            if self.roi_wait and self.roi_wait[0] == key:
+                self.roi_wait = None
+
     async def tool(self, name, raw):
-        if name not in TOOLS:
+        model = TOOLS.get(name)
+        if name == "inspect_region" and "roi_capture" in self.capabilities:
+            model = Inspect
+        if not model:
             LOG.warning("tool.unknown turn=%s name=%r", self.turn_id, self.safe(name))
             return "Unknown tool"
         try:
-            args = TOOLS[name].model_validate_json(raw)
+            args = model.model_validate_json(raw)
+            if self.observed and self.observed.roi:
+                args = viewport(args, self.observed.roi)
         except ValidationError as exc:
             LOG.warning("tool.invalid_arguments turn=%s name=%s", self.turn_id, name)
             if name == "key_press" or (
@@ -543,6 +675,8 @@ class Session:
             self.recorder.event("tool.invalid_arguments", name=name, arguments=raw)
             return "Invalid tool arguments. Check the schema."
         await self.entry("tool", name, tool_summary=name)
+        if name == "inspect_region":
+            return await self.inspect(args)
         if name in ACTIONS:
             return await self.execute([(name, args)], True)
         if name == "batch_actions":
@@ -592,22 +726,75 @@ class Session:
             self.voice.say(text, True)
         return "ok"
 
-    async def request_frame(self, reason):
+    async def request_frame(self, reason, **extra):
         profile = PROFILES[self.cfg.speed]
         self.recorder.event(
             "frame.request",
             reason=reason,
             max_edge=profile.edge,
             quality=profile.quality,
+            **extra,
         )
         await self.send(
             "perception.request_frame",
             reason=reason,
             max_edge=profile.edge,
             quality=profile.quality,
+            **extra,
         )
 
+    async def pushed_frame(self, push):
+        started = monotonic()
+        try:
+            if push.frame is None:
+                try:
+                    async with asyncio.timeout_at(push.deadline):
+                        await push.ready.wait()
+                except TimeoutError:
+                    self.recorder.event(
+                        "frame.timeout",
+                        reason="post_action_push",
+                        batch_id=push.batch_id,
+                    )
+            if push.frame is None:
+                push.fallback = True
+                await self.request_frame(
+                    "post_action",
+                    request_id=push.options["observation_id"],
+                    include_ax=True,
+                )
+                try:
+                    async with asyncio.timeout(FRAME_TIMEOUT):
+                        await push.ready.wait()
+                except TimeoutError:
+                    self.recorder.event(
+                        "frame.timeout",
+                        reason="post_action_fallback",
+                        batch_id=push.batch_id,
+                    )
+            self.frame = push.frame
+            if self.frame:
+                meta = self.frame[0]
+                self.recorder.event(
+                    "frame.received",
+                    reason="post_action",
+                    fallback=push.fallback,
+                    batch_id=push.batch_id,
+                    frame_id=meta.frame_id,
+                    observation_id=meta.observation_id,
+                    settle_ms=meta.settle_ms,
+                    settled=meta.settled,
+                    timing=meta.timing,
+                    elapsed_ms=(monotonic() - started) * 1000,
+                )
+            return self.frame
+        finally:
+            if self.push is push:
+                self.push = None
+
     async def capture(self, reason):
+        if reason == "post_action" and self.push:
+            return await self.pushed_frame(self.push)
         if reason == "post_action":
             await asyncio.sleep(PROFILES[self.cfg.speed].settle)
         started = monotonic()
@@ -653,6 +840,8 @@ class Session:
                                 reason=reason,
                                 frame_id=self.frame[0].frame_id,
                                 display_id=self.frame[0].display_id,
+                                timing=self.frame[0].timing,
+                                settle_ms=self.frame[0].settle_ms,
                                 elapsed_ms=int((monotonic() - started) * 1000),
                             )
                             return self.frame
@@ -785,6 +974,9 @@ class Session:
                     await self.change(State.LISTENING, reason)
 
     def clear_turn(self):
+        self.roi_wait = self.crop = None
+        self.inspections = 0
+        self.push = None
         self.prompt = self.batch = None
         self.action_count = 0
         self.action_issue = False
@@ -805,7 +997,10 @@ class Session:
                 await self.entry(
                     "tool", "Checking the result…", tool_summary="Checking the result…"
                 )
-            frame = await self.capture(reason)
+            if self.crop and reason == "observe":
+                frame, self.crop = self.crop, None
+            else:
+                frame = await self.capture(reason)
             if self.progress.dispatched >= MAX_ACTIONS:
                 self.recorder.event("action.limit", dispatched=self.progress.dispatched)
                 summary = self.progress.summary(frame)
@@ -828,6 +1023,8 @@ class Session:
                     self.progress.repeats,
                     self.progress.focus_lost,
                 )
+            if delta:
+                hint += " " + self.progress.delta(previous, frame)
             remaining = MAX_ACTIONS - self.progress.dispatched
             if remaining <= 5:
                 hint += f" Only {remaining} desktop actions remain. Verify progress and avoid retries."
@@ -908,6 +1105,8 @@ class Session:
                         calls.append(value)
                         if display != self.cfg.display:
                             result = "Display changed. Replan on the new screen."
+                        elif self.crop:
+                            result = "Deferred until crop inspection."
                         elif missing and value.name in DESKTOP:
                             result = "No fresh frame. Cannot safely replay the action."
                         elif value.name in ("task_complete", "speak"):
@@ -949,6 +1148,7 @@ class Session:
         finished = None
         if (
             not desktop
+            and not any(c.name == "inspect_region" for c in calls)
             and not missing
             and not self.capped()
             and display == self.cfg.display

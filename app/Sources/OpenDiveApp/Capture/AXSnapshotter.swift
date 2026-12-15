@@ -50,12 +50,104 @@ final class AXSnapshotter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.opendive.ax", qos: .userInteractive)
     /// Live handles from the most recent snapshot: `e14` → element.
     private var handles: [String: AXUIElement] = [:]
+    /// Chromium/Electron apps already asked to build their AX tree (pid → attribute that worked, or "none").
+    private var chromiumEnabled: [pid_t: String] = [:]
+    private var chromiumKindByBundle: [String: ChromiumAccessibility.Kind] = [:]
+    /// Secure-field rects of the latest snapshot, for `include_ax: false` frames (pid, monotonic ns, rects).
+    private var lastSecure: (pid: pid_t, atNs: UInt64, rects: [CGRect])?
 
     // MARK: Snapshot
 
-    func snapshot(display: CoordinateMapper, blocklist: SensitiveAppBlocklist) -> AXSnapshot {
+    /// - Parameter retainHandles: Keep the previous `element_id` handles (secure-rect-only snapshots for
+    ///   `include_ax: false` frames must not invalidate ids the daemon got from an earlier frame).
+    func snapshot(display: CoordinateMapper, blocklist: SensitiveAppBlocklist, retainHandles: Bool = false) -> AXSnapshot {
         let app = NSWorkspace.shared.frontmostApplication
-        return queue.sync { snapshotLocked(app: app, mapper: display, blocklist: blocklist) }
+        return queue.sync {
+            let saved = handles
+            defer { if retainHandles { handles = saved } }
+            let snap = snapshotLocked(app: app, mapper: display, blocklist: blocklist)
+            if let pid = app?.processIdentifier { lastSecure = (pid, MachClock.nowNs(), snap.secureFieldRects) }
+            return snap
+        }
+    }
+
+    /// Secure-field rects from a snapshot of the current frontmost app taken within `maxAge`, else nil (caller must
+    /// run a snapshot so secure fields are never left unmasked).
+    func recentSecureRects(maxAge: TimeInterval) -> [CGRect]? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        return queue.sync {
+            guard let last = lastSecure, last.pid == pid, MachClock.nowNs() &- last.atNs <= UInt64(maxAge * 1e9) else { return nil }
+            return last.rects
+        }
+    }
+
+    /// Chromium/Electron shells only expose their web content tree once asked (`AXManualAccessibility`); the
+    /// attribute is set once per process. Phase 1 bench: ChatGPT exposed 3 elements without it.
+    /// Perf bench only: measure Chromium/Electron trees without asking them to build (the "before" number).
+    static var chromiumEnablingDisabled = false
+
+    private func enableChromiumAccessibilityIfNeeded(_ app: NSRunningApplication, element: AXUIElement) {
+        guard !Self.chromiumEnablingDisabled else { return }
+        let pid = app.processIdentifier
+        guard chromiumEnabled[pid] == nil else { return }
+        let bundleId = app.bundleIdentifier ?? ""
+        let kind: ChromiumAccessibility.Kind
+        if let cached = chromiumKindByBundle[bundleId] {
+            kind = cached
+        } else {
+            let frameworks = app.bundleURL.flatMap {
+                try? FileManager.default.contentsOfDirectory(atPath: $0.appendingPathComponent("Contents/Frameworks").path)
+            } ?? []
+            kind = ChromiumAccessibility.kind(bundleId: bundleId, frameworkNames: frameworks)
+            chromiumKindByBundle[bundleId] = kind
+        }
+        var applied = "none"
+        for attribute in ChromiumAccessibility.attributes(for: kind) {
+            if AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue) == .success {
+                applied = attribute
+                break
+            }
+        }
+        chromiumEnabled[pid] = applied
+        if kind != .native {
+            log.notice("AX: \(app.localizedName ?? bundleId, privacy: .public) is \(String(describing: kind), privacy: .public); enabled=\(applied, privacy: .public)")
+            Flight.rec("ax", "chromium_enable", ["app": .of(app.localizedName), "bundle_id": .string(bundleId),
+                                                 "kind": .string(String(describing: kind)), "attribute": .string(applied)])
+        }
+    }
+
+    /// First element of the frontmost app matching role/label (case-insensitive contains) whose frame lies inside
+    /// `region` (Quartz global). Bounded walk for the reactive engine's `ax_appear`.
+    func findElement(role: String?, label: String?, in region: CGRect, budget: TimeInterval = 0.02) -> CGRect? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        return queue.sync {
+            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, 0.02)
+            let windows: [AXUIElement] = copy(appElement, kAXWindowsAttribute) ?? []
+            var nodes = windows
+            var head = 0
+            let deadline = CFAbsoluteTimeGetCurrent() + budget
+            let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+                              kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute] as CFArray
+            let wanted = label?.lowercased()
+            while head < nodes.count, CFAbsoluteTimeGetCurrent() < deadline {
+                let node = nodes[head]
+                head += 1
+                var valuesRef: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(node, attributes, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef) == .success,
+                      let values = valuesRef as? [AnyObject], values.count == 7 else { continue }
+                let frame = Self.frame(position: values[4], size: values[5])
+                if let frame, frame.intersection(region).isNull, (values[0] as? String) != "AXWindow" { continue }
+                let nodeRole = values[0] as? String
+                let texts = [values[1], values[2], values[3]].compactMap { ($0 as? String)?.lowercased() }
+                if let frame, frame.width > 1, frame.height > 1, region.contains(CGPoint(x: frame.midX, y: frame.midY)),
+                   role.map({ $0 == nodeRole }) ?? true, wanted.map({ w in texts.contains { $0.contains(w) } }) ?? true {
+                    return frame
+                }
+                if let children = values[6] as? [AXUIElement] { nodes.append(contentsOf: children) }
+            }
+            return nil
+        }
     }
 
     private func snapshotLocked(app: NSRunningApplication?, mapper: CoordinateMapper, blocklist: SensitiveAppBlocklist) -> AXSnapshot {
@@ -78,11 +170,21 @@ final class AXSnapshotter: @unchecked Sendable {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.03)
+        enableChromiumAccessibilityIfNeeded(app, element: appElement)
         let focused: AXUIElement? = copy(appElement, kAXFocusedWindowAttribute) ?? copy(appElement, kAXMainWindowAttribute)
         let allWindows: [AXUIElement] = copy(appElement, kAXWindowsAttribute) ?? []
         let window = focused ?? allWindows.first
         let title: String? = window.flatMap { copy($0, kAXTitleAttribute) }
         let frontmost = FrontmostAppInfo(name: name, bundleId: app.bundleIdentifier, windowTitle: title)
+
+        // No windows (app running windowless, or on another Space): the only tree left is the menu bar, whose items
+        // are never inside the captured region. Phase 1: 244–269 menu nodes walked in 36–41 ms for 0 elements.
+        guard window != nil || !allWindows.isEmpty else {
+            let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            Flight.rec("ax", "snapshot", ["app": .string(name), "bundle_id": .of(app.bundleIdentifier), "windows": 0, "count": 0,
+                                          "elapsed_ms": .of(elapsed), "fast_path": "no_windows"])
+            return AXSnapshot(frontmost: frontmost, elements: [], secureFieldRects: [], withheld: false, elapsedMs: elapsed)
+        }
 
         // Focused window first, then the app's other windows (Calendar's event popover and sheets can be separate
         // AX windows); elements outside the captured region are dropped by `normalizedBounds`.

@@ -8,16 +8,19 @@ public struct ReadyInfo: Codable, Equatable, Sendable {
     public var host: String
     public var port: Int
     public var protocolVersion: Int
+    /// v1.1 optional, additive (§1.3).
+    public var capabilities: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case host, port
+        case host, port, capabilities
         case protocolVersion = "protocol_version"
     }
 
-    public init(host: String, port: Int, protocolVersion: Int) {
+    public init(host: String, port: Int, protocolVersion: Int, capabilities: [String]? = nil) {
         self.host = host
         self.port = port
         self.protocolVersion = protocolVersion
+        self.capabilities = capabilities
     }
 }
 

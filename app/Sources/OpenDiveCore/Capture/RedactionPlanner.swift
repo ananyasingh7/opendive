@@ -24,6 +24,12 @@ public struct RedactionRegion: Equatable, Sendable {
     /// Normalized contract bounds `[x1, y1, x2, y2]`.
     public var normalizedBounds: [Int]
 
+    public init(reason: String, pixelRect: CGRect, normalizedBounds: [Int]) {
+        self.reason = reason
+        self.pixelRect = pixelRect
+        self.normalizedBounds = normalizedBounds
+    }
+
     public var contractInfo: RedactedRegionInfo {
         RedactedRegionInfo(reason: reason, bounds: normalizedBounds)
     }

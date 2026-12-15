@@ -1,5 +1,5 @@
-// ABOUTME: In-memory frame pipeline: downscale to max edge, paint redaction rects onto pixels, encode WebP (or JPEG fallback).
-// ABOUTME: Nothing touches disk; the input CVPixelBuffer and intermediate bitmaps are released after encoding.
+// ABOUTME: In-memory frame pipeline: one-pass vImage crop+scale (`prepare`), redaction fills + cached labels, ImageIO JPEG
+// ABOUTME: (`finish`). The Phase 1 CoreImage/CGContext path is kept as `composeLegacy` for the perf bench. Nothing touches disk.
 
 import AppKit
 import CoreImage
@@ -14,8 +14,13 @@ struct EncodedFrame {
     let pixelSize: CGSize
 }
 
+/// Output codec. `.auto` = WebP when ImageIO can encode it, else JPEG (production default).
+enum FrameCodec: String {
+    case auto, jpeg, webp
+}
+
 enum FrameComposer {
-    private static let ciContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+    static let ciContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
     private static let redactionFill = CGColor(srgbRed: 0x0D / 255, green: 0x0E / 255, blue: 0x11 / 255, alpha: 1)
 
     static let supportsWebP: Bool = {
@@ -30,15 +35,93 @@ enum FrameComposer {
         return CGSize(width: (source.width * scale).rounded(), height: (source.height * scale).rounded())
     }
 
+    // MARK: vImage path (production)
+
+    /// A scaled, not yet encoded frame. Scaling (the expensive part) runs in parallel with the AX snapshot; redaction is
+    /// painted onto this bitmap before anything is encoded, so unredacted pixels never leave as JPEG.
+    struct Prepared: @unchecked Sendable {
+        let bitmap: ScaledBitmap
+        /// Quartz global rect shown by the bitmap.
+        let region: CGRect
+        var size: CGSize { bitmap.size }
+    }
+
+    /// Crops `region` (Quartz global; must lie inside `frame.coveredRect`) and scales it to `maxEdge` in one vImage pass.
+    static func prepare(frame: CapturedFrame, region: CGRect, maxEdge: Int) -> Prepared? {
+        let covered = frame.coveredRect
+        let visible = region.intersection(covered)
+        guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return nil }
+        let buffer = frame.pixelBuffer
+        let crop = CaptureViewport.pixelCrop(region: visible, display: covered, pixelSize: frame.pixelSize)
+        guard crop.width >= 1, crop.height >= 1 else { return nil }
+        let size = VImageComposer.targetSize(source: crop.size, maxEdge: maxEdge)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let view = BGRAView(base: base, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+                            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer))
+        guard let bitmap = VImageComposer.scale(view, crop: crop, to: size) else { return nil }
+        return Prepared(bitmap: bitmap, region: visible)
+    }
+
+    /// Paints redaction blocks (+ labels) and encodes JPEG.
+    static func finish(_ prepared: Prepared, regions: [RedactionRegion], quality: Int) -> EncodedFrame? {
+        if !regions.isEmpty {
+            prepared.bitmap.fill(regions.map(\.pixelRect), bgra: (b: 0x11, g: 0x0E, r: 0x0D))
+            let labels: [(image: CGImage, rect: CGRect)] = regions.compactMap { region in
+                let r = region.pixelRect
+                guard r.width > 120, r.height > 24, let image = labelImage(for: region.reason) else { return nil }
+                let w = CGFloat(image.width), h = CGFloat(image.height)
+                return (image, CGRect(x: (r.midX - w / 2).rounded(), y: (r.midY - h / 2).rounded(), width: w, height: h))
+            }
+            prepared.bitmap.draw(labels)
+        }
+        guard let data = prepared.bitmap.jpeg(quality: quality) else { return nil }
+        return EncodedFrame(data: data, mimeType: "image/jpeg", pixelSize: prepared.size)
+    }
+
+    private static let labelLock = NSLock()
+    private static var labelCache: [String: CGImage] = [:]
+
+    /// Label bitmap rendered once per distinct text.
+    static func labelImage(for reason: String) -> CGImage? {
+        let text = reason.hasPrefix("sensitive_app:")
+            ? "[REDACTED: \(reason.dropFirst("sensitive_app:".count)) — Sensitive App]"
+            : "[SECURE_FIELD]"
+        if let cached = labelLock.withLock({ labelCache[text] }) { return cached }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: NSColor(white: 0.63, alpha: 1),
+        ]
+        let string = NSAttributedString(string: text, attributes: attrs)
+        let size = string.size()
+        let width = Int(size.width.rounded(.up)) + 2, height = Int(size.height.rounded(.up)) + 2
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        ctx.setFillColor(redactionFill)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        string.draw(at: CGPoint(x: 1, y: 1))
+        NSGraphicsContext.restoreGraphicsState()
+        let image = ctx.makeImage()
+        if let image { labelLock.withLock { labelCache[text] = image } }
+        return image
+    }
+
+    // MARK: Legacy path (Phase 1 baseline; perf bench only)
+
     /// - Parameters:
     ///   - region: Quartz global rect to keep (the capture viewport); `display` is the captured display's bounds.
     ///   - planRegions: Called with the final pixel size so redaction rects are computed in output space.
-    static func compose(
+    static func composeLegacy(
         pixelBuffer: CVPixelBuffer,
         region: CGRect,
         display: CGRect,
         maxEdge: Int,
         quality: Int,
+        codec: FrameCodec = .auto,
         planRegions: (CGSize) -> [RedactionRegion]
     ) -> (EncodedFrame, [RedactionRegion])? {
         let source = CIImage(cvPixelBuffer: pixelBuffer)
@@ -59,7 +142,7 @@ enum FrameComposer {
         let regions = planRegions(size)
         paint(regions: regions, into: ctx, height: CGFloat(height))
 
-        guard let output = ctx.makeImage(), let encoded = encode(output, quality: quality) else { return nil }
+        guard let output = ctx.makeImage(), let encoded = encode(output, quality: quality, codec: codec) else { return nil }
         return (EncodedFrame(data: encoded.data, mimeType: encoded.mime, pixelSize: size), regions)
     }
 
@@ -90,14 +173,15 @@ enum FrameComposer {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private static func encode(_ image: CGImage, quality: Int) -> (data: Data, mime: String)? {
-        let type: UTType = supportsWebP ? .webP : .jpeg
+    static func encode(_ image: CGImage, quality: Int, codec: FrameCodec = .auto) -> (data: Data, mime: String)? {
+        let useWebP = codec == .webp || (codec == .auto && supportsWebP)
+        let type: UTType = useWebP ? .webP : .jpeg
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
         let q = Double(min(max(quality, 1), 100)) / 100
         CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
-        return (data as Data, supportsWebP ? "image/webp" : "image/jpeg")
+        return (data as Data, useWebP ? "image/webp" : "image/jpeg")
     }
 }
 
