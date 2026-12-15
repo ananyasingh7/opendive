@@ -393,7 +393,7 @@ struct TranscriptDrawerView: View {
                     Text(model.settings.model).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.textPrimary)
                 }
                 Spacer()
-                Text(model.settings.localTextLog ? "Text-only log on" : "Ephemeral RAM only").foregroundStyle(Theme.textMuted)
+                Text(model.settings.localTextLog ? "Full debug log on" : "Ephemeral RAM only").foregroundStyle(Theme.textMuted)
             }
             .font(.system(size: 12))
             .padding(.horizontal, 14)

@@ -64,7 +64,7 @@ class Settings(Schema):
     ptt_enabled: bool = False
     ptt_active: bool = False
     mic_muted: bool = False
-    local_text_log: bool = False
+    local_text_log: bool = True
     display: Display | None = None
 
 

@@ -15,7 +15,12 @@ final class DaemonSupervisor {
     }
 
     private let log = Logger(subsystem: "com.opendive.app", category: "daemon")
-    private(set) var phase: Phase = .stopped { didSet { onPhaseChange?(phase) } }
+    private(set) var phase: Phase = .stopped {
+        didSet {
+            Flight.rec("daemon", "phase", ["phase": .string("\(phase)")])
+            onPhaseChange?(phase)
+        }
+    }
     private(set) var token: String = ""
 
     var onPhaseChange: ((Phase) -> Void)?
@@ -93,6 +98,7 @@ final class DaemonSupervisor {
                 return
             }
             for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+                Flight.rec("daemon", "stderr", ["line": .string(String(line))])
                 // .info is memory-only in the unified log. INFO and above (turn.*, action.*, barge-in/interrupt reasons,
                 // warnings, tracebacks) persist so a live session can be reconstructed; only DEBUG stays volatile.
                 // The daemon redacts keys in these lines.
@@ -118,17 +124,21 @@ final class DaemonSupervisor {
         process = proc
         stdinHandle = stdinPipe.fileHandleForWriting
         log.info("daemon launched pid=\(proc.processIdentifier) dir=\(daemonDir.path, privacy: .public)")
+        Flight.rec("daemon", "spawned", ["pid": .of(proc.processIdentifier), "dir": .string(daemonDir.path), "uv": .string(uv.path),
+                                         "args": .of(proc.arguments ?? []), "attempt": .of(restartAttempts)])
 
         let line = Handshake.stdinLine(token: token, openRouterAPIKey: apiKeyProvider())
         do {
             try stdinPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
         } catch {
             log.error("failed writing handshake to daemon stdin: \(error.localizedDescription, privacy: .public)")
+            Flight.rec("daemon", "handshake.write_failed", ["error": .string(error.localizedDescription)])
         }
 
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, case .launching = self.phase else { return }
             self.log.error("daemon did not print OPENDIVE_READY in time")
+            Flight.rec("daemon", "ready.timeout", ["timeout_s": .of(self.readyTimeoutSeconds)])
             self.phase = .failed("Daemon did not become ready")
             self.terminateProcess()
         }
@@ -147,12 +157,16 @@ final class DaemonSupervisor {
                     readyTimeout?.cancel()
                     restartAttempts = 0
                     log.info("daemon ready on port \(info.port)")
+                    Flight.rec("daemon", "ready", ["host": .string(info.host), "port": .of(info.port),
+                                                   "protocol_version": .of(info.protocolVersion)])
                     phase = .ready(info)
                 } else if !line.isEmpty {
                     log.debug("daemon stdout: \(line, privacy: .public)")
+                    Flight.rec("daemon", "stdout", ["line": .string(line)])
                 }
             } catch {
                 log.error("bad READY line: \(String(describing: error), privacy: .public)")
+                Flight.rec("daemon", "ready.bad_line", ["error": .string(String(describing: error))])
                 phase = .failed("Daemon handshake failed")
                 terminateProcess()
             }
@@ -164,6 +178,7 @@ final class DaemonSupervisor {
         process = nil
         stdinHandle = nil
         log.info("daemon exited status=\(status)")
+        Flight.rec("daemon", "exited", ["status": .of(status), "intentional": .bool(intentionalStop), "attempt": .of(restartAttempts)])
         guard !intentionalStop else {
             phase = .stopped
             return
@@ -177,6 +192,7 @@ final class DaemonSupervisor {
         let delay = min(pow(2.0, Double(restartAttempts - 1)), 16)
         phase = .launching
         log.info("restarting daemon in \(delay)s (attempt \(self.restartAttempts))")
+        Flight.rec("daemon", "restart.scheduled", ["delay_s": .of(delay), "attempt": .of(restartAttempts)])
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.intentionalStop, self.process == nil else { return }
             self.launch()
@@ -190,6 +206,7 @@ final class DaemonSupervisor {
             return
         }
         log.info("restart requested for pid \(process.processIdentifier)")
+        Flight.rec("daemon", "restart.requested", ["pid": .of(process.processIdentifier)])
         terminateProcess()
     }
 

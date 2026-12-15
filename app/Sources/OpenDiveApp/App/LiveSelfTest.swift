@@ -95,6 +95,11 @@ enum LiveSelfTest {
             check(false, "Accessibility not granted to this OpenDive build")
             return false
         }
+        // Flight recorder on for the run (use `open --env OPENDIVE_LOG_DIR=<dir>` to keep it out of the real logs).
+        FlightRecorder.app.isEnabled = true
+        Flight.rec("selftest", "start", ["report": .string(request.reportPath)])
+        Flight.rec("selftest", "secret_probe", payload: SessionConfigUpdatePayload(openrouterApiKey: "sk-or-selftest-DO-NOT-WRITE"),
+                   extra: ["token": .string("selftest-token-DO-NOT-WRITE")])
         let executor = ActionExecutor()
         let ax = AXSnapshotter()
         let previousApp = NSWorkspace.shared.frontmostApplication
@@ -183,6 +188,20 @@ enum LiveSelfTest {
         let messages = await run([spec(.focusApp, ActionArgs(appName: "Messages"))], mapper: displays.first?.mapper ?? CoordinateMapper(displayBounds: .zero))
         try? await Task.sleep(nanoseconds: 900_000_000)
         if messages.status == .ok { surveyAX(app: "Messages", ax: ax, displays: displays, note: note) }
+
+        // 6. Flight recorder: the run above must be in the JSONL, with secrets redacted.
+        FlightRecorder.app.flush()
+        let logURL = FlightRecorder.app.currentFileURL
+        let logText = logURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        let events = ["\"batch.execute\"", "\"batch.result\"", "\"pointer\"", "\"focus_app.frontmost\"", "\"snapshot\""]
+        let missing = events.filter { !logText.contains($0) }
+        let leaked = logText.contains("DO-NOT-WRITE")
+        let typedLogged = logText.contains("Lunch @ 12:30?")
+        let linked = (try? FileManager.default.destinationOfSymbolicLink(atPath: FlightRecorder.app.latestLink.path))
+            .map { $0 == "app/\(logURL?.lastPathComponent ?? "")" } ?? false
+        check(logURL != nil && missing.isEmpty && !leaked && typedLogged && linked,
+              "flight recorder \(logURL?.path ?? "none"): \(logText.split(separator: "\n").count) lines, missing=\(missing) " +
+              "secrets_leaked=\(leaked) type_text_logged=\(typedLogged) latest_symlink=\(linked)")
         return finish(failures: failures, previousApp: previousApp, note: note)
     }
 

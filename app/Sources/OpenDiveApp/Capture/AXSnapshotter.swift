@@ -66,10 +66,12 @@ final class AXSnapshotter: @unchecked Sendable {
         }
         let name = app.localizedName ?? "Unknown"
         if blocklist.isBlocked(ownerName: name, bundleId: app.bundleIdentifier) {
+            Flight.rec("ax", "withheld", ["app": .string(name), "reason": "sensitive_app_blocklist"])
             return AXSnapshot(frontmost: FrontmostAppInfo(name: name, bundleId: app.bundleIdentifier, windowTitle: nil),
                               elements: [], secureFieldRects: [], withheld: true, elapsedMs: 0)
         }
         guard AXIsProcessTrusted() else {
+            Flight.rec("ax", "empty", ["app": .string(name), "reason": "accessibility_not_trusted"])
             return AXSnapshot(frontmost: FrontmostAppInfo(name: name, bundleId: app.bundleIdentifier, windowTitle: nil),
                               elements: [], secureFieldRects: [], withheld: false, elapsedMs: 0)
         }
@@ -156,6 +158,23 @@ final class AXSnapshotter: @unchecked Sendable {
         }
 
         let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        if Flight.isOn {
+            var roleCounts: [String: Int] = [:]
+            for element in elements { roleCounts[element.role, default: 0] += 1 }
+            let roles = roleCounts.mapValues { JSONValue.number(Double($0)) }
+            Flight.rec("ax", "snapshot", [
+                "app": .string(name), "bundle_id": .of(app.bundleIdentifier), "window_title": .of(title),
+                "has_window": .bool(window != nil), "windows": .of(allWindows.count), "visited": .of(head),
+                "queued": .of(queueOfNodes.count), "candidates": .of(candidates.count), "count": .of(elements.count),
+                "elapsed_ms": .of(elapsed), "budget_ms": .of(Self.budget * 1000),
+                "budget_exhausted": .bool(head < queueOfNodes.count), "capped": .bool(candidates.count > Self.maxElements),
+                "region": Flight.rect(mapper.displayBounds), "secure_fields": .of(secureRects.count),
+                "roles": .object(roles),
+                "elements": .array(elements.map { e in
+                    ["id": .string(e.id), "role": .string(e.role), "label": .of(e.label), "bounds": .array(e.bounds.map { .number(Double($0)) })]
+                }),
+            ])
+        }
         if elapsed > Self.budget * 1000 * 1.5 {
             log.debug("AX snapshot over budget: \(elapsed, format: .fixed(precision: 1)) ms")
         }

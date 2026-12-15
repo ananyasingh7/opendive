@@ -12,9 +12,10 @@ import httpx
 from pydantic import ValidationError
 
 from .diagnostics import preview
-from .harness import PROFILES, Context, Router, calendar_grid, log_text
+from .harness import PROFILES, Context, Router, calendar_grid
 from .progress import MAX_ACTIONS, Progress, action_cost
 from .protocol import MIC, SCREEN, State, Telemetry, encode, screen_parts
+from .recorder import Recorder
 from .safety import desktop_block
 from .tools import ACTIONS, KEY_ERROR, TOOLS, annotation, public_speech
 from .voice import Voice
@@ -37,6 +38,9 @@ class Session:
         self.ws = ws
         self.cfg = cfg
         self.router = router or Router()
+        self.recorder = Recorder(enabled=cfg.local_text_log)
+        self.recorder.protect(cfg.openrouter_api_key)
+        self.router.recorder = self.recorder
         self.voice = voice(self)
         self.lock = asyncio.Lock()
         self.state = State.IDLE
@@ -59,7 +63,7 @@ class Session:
         self.voice_command = None
 
     def safe(self, text):
-        return preview(text, self.cfg.openrouter_api_key)
+        return preview(text, self.recorder.secrets)
 
     async def open(self):
         self.voice.warm()
@@ -69,13 +73,20 @@ class Session:
         if self.task:
             self.task.cancel("connection_closed")
             await asyncio.gather(self.task, return_exceptions=True)
-        await self.voice.close()
-        await self.router.close()
+        try:
+            await self.voice.close()
+            await self.router.close()
+        finally:
+            self.recorder.event("connection.closed", state=self.state)
+            await self.recorder.close()
 
     async def send(self, event, **payload):
         async with self.lock:
             if not self.closed:
-                await self.ws.send_text(encode(event, **payload))
+                raw = encode(event, **payload)
+                if event not in ("pong", "audio.level"):
+                    self.recorder.submit("ipc.out", raw)
+                await self.ws.send_text(raw)
 
     async def binary_out(self, raw):
         async with self.lock:
@@ -86,9 +97,12 @@ class Session:
         if self.state == state:
             return
         previous, self.state = self.state, state
+        self.recorder.event(
+            "state.changed", state=state, previous=previous, reason=reason
+        )
         await self.send("state.changed", state=state, previous=previous, reason=reason)
 
-    async def entry(self, role, text, entry_id=None, *, streaming=False, **extra):
+    async def entry(self, role, text, entry_id=None, **extra):
         key = entry_id or uid()
         await self.send(
             "transcript.delta" if entry_id else "transcript.append",
@@ -97,26 +111,7 @@ class Session:
             entry_id=key,
             **extra,
         )
-        if not streaming:
-            self.record(role, text)
         return key
-
-    def record(self, role, text):
-        if not (self.cfg.local_text_log and text and role in ("user", "assistant")):
-            return
-        # Filter complete entries, since a redaction marker can span SSE deltas.
-        if re.search(
-            r"\[secure_field|\[redacted|data:(?:image|audio)/|sk-or-",
-            text,
-            re.IGNORECASE,
-        ):
-            return
-        if self.cfg.openrouter_api_key and self.cfg.openrouter_api_key in text:
-            return
-        try:
-            log_text(self.session_id, role, text)
-        except OSError:
-            self.cfg.local_text_log = False
 
     async def clear(self, ids=None):
         if ids:
@@ -129,6 +124,12 @@ class Session:
     async def interrupt(self, destination, reason):
         task, self.task = self.task, None
         if task and not task.done():
+            self.recorder.event(
+                "turn.interrupt",
+                destination=destination,
+                reason=reason,
+                state=self.state,
+            )
             LOG.info(
                 "turn.interrupt turn=%s reason=%r state=%s",
                 self.turn_id,
@@ -160,8 +161,11 @@ class Session:
             self.frame = self.meta = self.image = None
             self.context = Context()
         await self.change(destination, reason)
+        if stop:
+            self.recorder.finish()
 
     async def barge(self):
+        self.recorder.event("barge.in", state=self.state, ptt=self.cfg.ptt_active)
         LOG.info(
             "barge.in turn=%s state=%s ptt=%s",
             self.turn_id,
@@ -171,6 +175,8 @@ class Session:
         # A pause ends on an actual command, not just a VAD trigger.
         if self.state not in (State.IDLE, State.PAUSED_USER_TAKEOVER):
             await self.interrupt(State.LISTENING, "barge_in")
+        else:
+            self.recorder.event("barge.suppressed", reason=self.state)
 
     async def binary(self, channel, flags, seq, body):
         if self.state == State.IDLE:
@@ -192,6 +198,7 @@ class Session:
         if self.meta.frame_id.lower() != self.image[0].lower():
             self.image = self.meta = None
             raise ValueError("mismatched frame")
+        self.recorder.frame(self.meta, self.image[1])
         if self.cfg.display and self.cfg.display.id == self.meta.display_id:
             frame_id = self.meta.frame_id.lower()
             if frame_id in self.seen_frames:
@@ -203,7 +210,14 @@ class Session:
             self.fresh.set()
         self.meta = self.image = None
 
-    async def handle(self, event, p):
+    async def handle(self, event, p, *, raw=None):
+        if event == "session.config_update":
+            self.recorder.protect(p.openrouter_api_key)
+            if "local_text_log" in p.model_fields_set:
+                self.recorder.configure(p.local_text_log)
+        if event != "session.start":
+            self.recorder.inbound(event, p, raw)
+
         if event == "models.status_request":
             return await self.voice.status()
         if event == "models.download_request":
@@ -217,6 +231,8 @@ class Session:
             self.router.totals = Telemetry()
             self.unknown_cost = False
             self.session_id = uid()
+            self.recorder.start(self.session_id, self.cfg.local_text_log)
+            self.recorder.inbound(event, p, raw)
             await self.change(State.LISTENING, "session_started")
             await self.voice.session_started()
             return
@@ -316,6 +332,7 @@ class Session:
                     or done == ids
                 ):
                     future.set_result(p)
+        self.recorder.event("action.result", matched=matched, **dict(p))
         error = self.safe(p.error) if p.error else None
         log = LOG.warning if not matched or p.status != "ok" or error else LOG.info
         log(
@@ -362,11 +379,12 @@ class Session:
         if not self.cfg.openrouter_api_key:
             await self.entry("safety", "Set an OpenRouter API key to continue.")
             return
+        self.turn_id = uid()
+        self.recorder.turn_id = self.turn_id
         await self.change(State.THINKING, "user_input")
         await self.entry("tool", "Working…", tool_summary="Working…")
         # A voice command can race an override while the state event is sent.
         if self.state == State.THINKING and self.task is None:
-            self.turn_id = uid()
             self.voice_command = (monotonic(), text) if hands_free else None
             self.progress = Progress()
             self.task = asyncio.create_task(self.run(text))
@@ -393,6 +411,12 @@ class Session:
             return "Batch exceeds speed limit. Split into smaller batches."
         remaining = MAX_ACTIONS - self.progress.dispatched
         if action_cost(steps) > remaining:
+            self.recorder.event(
+                "action.blocked",
+                reason="budget",
+                remaining=remaining,
+                requested=action_cost(steps),
+            )
             return f"Batch exceeds the turn limit. Only {remaining} actions remain, including repeats."
         meta = self.frame[0] if self.frame else None
         actions = []
@@ -400,6 +424,12 @@ class Session:
             if tool == "key_press" and (error := args.window_error(self.context.goal)):
                 LOG.warning(
                     "action.blocked turn=%s reason=window_shortcut", self.turn_id
+                )
+                self.recorder.event(
+                    "action.blocked",
+                    reason="window_shortcut",
+                    keys=args.keys,
+                    error=error,
                 )
                 self.action_issue = True
                 await self.entry("tool", error, tool_summary=error)
@@ -435,6 +465,15 @@ class Session:
         key = uid()
         future = asyncio.get_running_loop().create_future()
         self.batch = (key, {a["action_id"] for a in actions}, set(), future)
+        self.recorder.event(
+            "action.execute",
+            batch_id=key,
+            actions=actions,
+            speed=self.cfg.speed,
+            stop_on_ui_change=stop,
+            dispatched=self.progress.dispatched,
+            remaining=MAX_ACTIONS - self.progress.dispatched,
+        )
         LOG.info(
             "action.execute turn=%s batch=%s speed=%s stop_on_ui_change=%s dispatched=%d actions=%s",
             self.turn_id,
@@ -454,6 +493,7 @@ class Session:
             )
             result = await asyncio.wait_for(future, 60)
         except TimeoutError:
+            self.recorder.event("action.timeout", batch_id=key)
             LOG.warning("action.timeout turn=%s batch=%s", self.turn_id, key)
             await self.send("action.cancel_batch", batch_id=key, reason="barge_in")
             await self.entry(
@@ -496,7 +536,11 @@ class Session:
                     for e in exc.errors(include_input=False)
                 )
             ):
+                self.recorder.event(
+                    "tool.invalid_arguments", name=name, error=KEY_ERROR, arguments=raw
+                )
                 return KEY_ERROR
+            self.recorder.event("tool.invalid_arguments", name=name, arguments=raw)
             return "Invalid tool arguments. Check the schema."
         await self.entry("tool", name, tool_summary=name)
         if name in ACTIONS:
@@ -550,6 +594,12 @@ class Session:
 
     async def request_frame(self, reason):
         profile = PROFILES[self.cfg.speed]
+        self.recorder.event(
+            "frame.request",
+            reason=reason,
+            max_edge=profile.edge,
+            quality=profile.quality,
+        )
         await self.send(
             "perception.request_frame",
             reason=reason,
@@ -598,8 +648,16 @@ class Session:
                                 len(self.frame[0].ax_elements),
                                 int((monotonic() - started) * 1000),
                             )
+                            self.recorder.event(
+                                "frame.received",
+                                reason=reason,
+                                frame_id=self.frame[0].frame_id,
+                                display_id=self.frame[0].display_id,
+                                elapsed_ms=int((monotonic() - started) * 1000),
+                            )
                             return self.frame
             except TimeoutError:
+                self.recorder.event("frame.timeout", reason=reason, attempt=attempt + 1)
                 LOG.warning(
                     "frame.timeout turn=%s reason=%s attempt=%d",
                     self.turn_id,
@@ -632,6 +690,12 @@ class Session:
                         self.unknown_cost = True
                     else:
                         if kind == "tool":
+                            self.recorder.event(
+                                "model.tool",
+                                id=value.id,
+                                name=value.name,
+                                arguments=value.arguments,
+                            )
                             LOG.info(
                                 "model.tool turn=%s id=%r name=%r",
                                 self.turn_id,
@@ -662,7 +726,15 @@ class Session:
     async def run(self, text):
         started = monotonic()
         turn_id = self.turn_id
+        progress = self.progress
         reason = "unexpected_error"
+        self.recorder.event(
+            "turn.start",
+            text=text,
+            mode=self.cfg.mode,
+            speed=self.cfg.speed,
+            budget=MAX_ACTIONS,
+        )
         LOG.info(
             "turn.start turn=%s mode=%s speed=%s",
             turn_id,
@@ -686,6 +758,14 @@ class Session:
                 "safety", "Request failed. Check model, credentials and connection."
             )
         finally:
+            self.recorder.event(
+                "turn.end",
+                reason=reason,
+                state=self.state,
+                elapsed_ms=int((monotonic() - started) * 1000),
+                dispatched=progress.dispatched,
+                completed=dict(progress.completed),
+            )
             LOG.info(
                 "turn.end turn=%s reason=%r state=%s elapsed_ms=%d",
                 turn_id,
@@ -727,6 +807,7 @@ class Session:
                 )
             frame = await self.capture(reason)
             if self.progress.dispatched >= MAX_ACTIONS:
+                self.recorder.event("action.limit", dispatched=self.progress.dispatched)
                 summary = self.progress.summary(frame)
                 await self.entry("assistant", summary)
                 self.voice.say(summary, True)
@@ -735,6 +816,12 @@ class Session:
             missing = reason == "post_action" and frame is None
             hint = self.progress.observe(previous, frame) if delta else ""
             if hint:
+                self.recorder.event(
+                    "turn.recovery",
+                    hint=hint,
+                    repeats=self.progress.repeats,
+                    focus_lost=self.progress.focus_lost,
+                )
                 LOG.info(
                     "turn.recovery turn=%s repeats=%d focus_lost=%s",
                     self.turn_id,
@@ -893,6 +980,7 @@ class Session:
                 missing,
             )
         if calls:
+            self.recorder.event("tool.results", results=results)
             history.extend(
                 [
                     {

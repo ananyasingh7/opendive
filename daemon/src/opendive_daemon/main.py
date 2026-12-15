@@ -48,6 +48,8 @@ def create_app(token, api_key="", session_factory=Session):
         loop = asyncio.get_running_loop()
         app.state.deadline = loop.time() + TIMEOUT
         session = session_factory(ws, Settings(openrouter_api_key=api_key))
+        session.recorder.protect(token, api_key)
+        app.state.session = session
         try:
             await ws.accept()
             await session.open()
@@ -63,13 +65,15 @@ def create_app(token, api_key="", session_factory=Session):
                     app.state.deadline = loop.time() + TIMEOUT
                     await session.send("pong")
                 else:
-                    await session.handle(event, payload)
+                    await session.handle(event, payload, raw=message["text"])
         except ValueError as exc:
+            session.recorder.event("ipc.error", code=1007, error=type(exc).__name__)
             LOG.warning("Closing WebSocket (1007): %s", type(exc).__name__)
             await ws.close(code=1007)
         except WebSocketDisconnect:
             pass
         finally:
+            app.state.session = None
             await session.close()
             app.state.connected = False
 
@@ -118,6 +122,10 @@ async def run(port, launch):
                 break
             except TimeoutError:
                 pass
+        if loop.time() >= app.state.deadline and (
+            session := getattr(app.state, "session", None)
+        ):
+            session.recorder.event("heartbeat.timeout", timeout_s=TIMEOUT)
         server.should_exit = True
         await task
 

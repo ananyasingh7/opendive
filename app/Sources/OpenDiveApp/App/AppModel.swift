@@ -157,6 +157,10 @@ final class AppModel: ObservableObject {
             bounds=\(Self.describe(display.quartzBounds), privacy: .public) of \(self.displays.count, privacy: .public) displays \
             pinned=\(self.displayPinnedByUser, privacy: .public)
             """)
+        Flight.rec("session", "start", ["display_id": .of(display.id), "display_name": .string(display.name),
+                                        "display_bounds": Flight.rect(display.quartzBounds), "pinned": .bool(displayPinnedByUser),
+                                        "mode": .string(mode.rawValue), "speed": .string(speed.rawValue),
+                                        "daemon_connected": .bool(client.isConnected)])
         applyLocalState(.listening)
         overlayModel.setDisplay(display)
         overlay.rebuild()
@@ -184,6 +188,8 @@ final class AppModel: ObservableObject {
     func stopSession(reason: String, notifyDaemon: Bool = true) {
         // .notice: every session end is attributable in the unified log (live test saw an unexplained "audio stopped").
         log.notice("session stop requested: reason=\(reason, privacy: .public) from state=\(self.sessionState.rawValue, privacy: .public)")
+        Flight.rec("session", "stop", ["reason": .string(reason), "from_state": .string(sessionState.rawValue),
+                                       "notify_daemon": .bool(notifyDaemon)])
         executor.abortCurrentBatch()
         audio.stopPlayback()
         if notifyDaemon { client.send(MessageType.sessionStop, SessionReasonPayload(reason: reason)) }
@@ -238,6 +244,7 @@ final class AppModel: ObservableObject {
     func resume(reason: String = "user_resume") {
         guard sessionState == .pausedUserTakeover else { return }
         log.notice("resuming session: reason=\(reason, privacy: .public)")
+        Flight.rec("session", "resume", ["reason": .string(reason)])
         client.send(MessageType.sessionResume, SessionReasonPayload(reason: reason))
         applyLocalState(.listening)
     }
@@ -294,6 +301,9 @@ final class AppModel: ObservableObject {
         guard let display = displays.first(where: { $0.id == id }) else { return }
         if byUser { displayPinnedByUser = true }
         log.notice("capture display → id=\(id, privacy: .public) bounds=\(Self.describe(display.quartzBounds), privacy: .public) byUser=\(byUser, privacy: .public)")
+        Flight.rec("display", "select", ["display_id": .of(id), "name": .string(display.name), "bounds": Flight.rect(display.quartzBounds),
+                                         "by_user": .bool(byUser), "pinned": .bool(displayPinnedByUser),
+                                         "previous_display_id": .of(selectedDisplayID), "session_active": .bool(sessionState.isActive)])
         selectedDisplayID = id
         frameGeometry = nil
         overlayModel.setDisplay(display)
@@ -330,6 +340,10 @@ final class AppModel: ObservableObject {
 
     func refreshDisplays() {
         displays = DisplayCatalog.all()
+        Flight.rec("display", "catalog", ["displays": .array(displays.map { d in
+            ["id": .of(d.id), "name": .string(d.name), "quartz_bounds": Flight.rect(d.quartzBounds), "scale": .of(d.scale),
+             "main": .bool(d.id == CGMainDisplayID())]
+        }), "selected_display_id": .of(selectedDisplayID)])
         if selectedDisplayID == nil || !displays.contains(where: { $0.id == selectedDisplayID }) {
             selectedDisplayID = DisplayCatalog.defaultDisplay()?.id
         }
@@ -342,6 +356,7 @@ final class AppModel: ObservableObject {
         let previous = sessionState
         if previous != state {
             log.notice("state \(previous.rawValue, privacy: .public) → \(state.rawValue, privacy: .public)")
+            Flight.rec("state", "transition", ["from": .string(previous.rawValue), "to": .string(state.rawValue)])
         }
         sessionState = state
         if state != .acting { currentActivity = nil }
@@ -384,6 +399,7 @@ final class AppModel: ObservableObject {
             case .failed(let reason):
                 self.daemonStatus = reason
                 self.log.error("daemon failed: \(reason, privacy: .public)")
+                Flight.rec("daemon", "failed", ["reason": .string(reason)])
             case .ready(let info):
                 self.daemonStatus = "Ready"
                 self.client.connect(info: info, token: self.supervisor.token)
@@ -465,6 +481,7 @@ final class AppModel: ObservableObject {
                 } catch {
                     // Never leave the daemon waiting 60 s on a payload we cannot read: answer with an error result.
                     log.error("action.execute decode failed: \(String(describing: error), privacy: .public) raw=\(text.prefix(600), privacy: .public)")
+                    Flight.rec("action", "decode_failed", ["error": .string(String(describing: error)), "raw": .string(String(text.prefix(8000)))])
                     if let fallback = ActionLogFormatter.undecodableResult(rawEnvelope: text, error: error) {
                         client.send(MessageType.actionResult, fallback)
                     }
@@ -481,6 +498,7 @@ final class AppModel: ObservableObject {
                 let p = try EnvelopeCodec.payload(SafetyPromptPayload.self, from: text)
                 let decision: ConfirmationDecision = p.riskLevel == .high ? .approve : .executeNow
                 log.notice("auto-answering safety.prompt \(p.requestId, privacy: .public) with \(decision.rawValue, privacy: .public)")
+                Flight.rec("safety", "auto_answer", ["request_id": .string(p.requestId), "decision": .string(decision.rawValue)])
                 client.send(MessageType.userConfirmationResponse, ConfirmationResponsePayload(requestId: p.requestId, decision: decision))
 
             case MessageType.modelsStatus:
@@ -493,9 +511,12 @@ final class AppModel: ObservableObject {
 
             default:
                 log.debug("unhandled message \(type, privacy: .public)")
+                Flight.rec("ipc", "unhandled", ["type": .string(type)])
             }
         } catch {
             log.error("decode \(type, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+            Flight.rec("ipc", "decode_failed", ["type": .string(type), "error": .string(String(describing: error)),
+                                                "raw": .string(String(text.prefix(8000)))])
         }
     }
 
@@ -691,6 +712,8 @@ final class AppModel: ObservableObject {
         case .running(let aec, let input, let aecUnavailableReason):
             captionTracker.micStarted(at: Date())
             log.notice("mic running on \(input, privacy: .public) (aec \(aec, privacy: .public))")
+            Flight.rec("audio", "status", ["status": "running", "input": .string(input), "aec": .bool(aec),
+                                           "aec_unavailable_reason": .of(aecUnavailableReason)])
             // Restarts on route changes report again; tell the user about the fallback once per session.
             if let aecUnavailableReason, !aecFallbackNoticeShown, sessionState.isActive {
                 aecFallbackNoticeShown = true
@@ -711,7 +734,10 @@ final class AppModel: ObservableObject {
 
     private func refreshCaption() {
         let caption = captionTracker.caption(at: Date(), state: sessionState)
-        if caption != voiceCaption { voiceCaption = caption }
+        if caption != voiceCaption {
+            voiceCaption = caption
+            Flight.rec("ui", "caption", ["caption": .string(String(describing: caption)), "state": .string(sessionState.rawValue)])
+        }
     }
 
     /// 5 Hz tick while a session is active so time-based caption transitions (hold, hangover, timeouts) fire.
@@ -772,6 +798,8 @@ final class AppModel: ObservableObject {
         guard now.timeIntervalSince(candidate.since) >= 0.6 else { return }
         followCandidate = nil
         log.notice("capture follows frontmost \(front.owner, privacy: .public) window \(Self.describe(front.bounds), privacy: .public) to display \(id, privacy: .public)")
+        Flight.rec("display", "follow", ["trigger": "betweenTurns", "follow": true, "app": .string(front.owner),
+                                         "window": Flight.rect(front.bounds), "to_display_id": .of(id)])
         selectDisplay(id, byUser: false)
     }
 
@@ -779,11 +807,19 @@ final class AppModel: ObservableObject {
     /// Returns true if capture moved.
     @discardableResult
     private func followFrontmostDisplayNow(_ trigger: DisplayFollowTrigger) -> Bool {
-        guard let front = DisplayCatalog.frontmostWindow(),
-              let id = DisplayCatalog.displayID(containing: front.bounds, in: displays),
-              DisplayFollowPolicy.shouldFollow(trigger: trigger, state: sessionState, pinnedByUser: displayPinnedByUser,
-                                               assistantSpeaking: assistantSpeaking, currentDisplay: selectedDisplayID,
-                                               frontmostDisplay: id) else { return false }
+        let front = DisplayCatalog.frontmostWindow()
+        let target = front.flatMap { DisplayCatalog.displayID(containing: $0.bounds, in: displays) }
+        let follow = target.map {
+            DisplayFollowPolicy.shouldFollow(trigger: trigger, state: sessionState, pinnedByUser: displayPinnedByUser,
+                                             assistantSpeaking: assistantSpeaking, currentDisplay: selectedDisplayID,
+                                             frontmostDisplay: $0)
+        } ?? false
+        Flight.rec("display", "follow", [
+            "trigger": .string(String(describing: trigger)), "follow": .bool(follow), "app": .of(front?.owner),
+            "window": Flight.rect(front?.bounds), "frontmost_display_id": .of(target), "current_display_id": .of(selectedDisplayID),
+            "pinned": .bool(displayPinnedByUser), "state": .string(sessionState.rawValue), "assistant_speaking": .bool(assistantSpeaking),
+        ])
+        guard follow, let front, let id = target else { return false }
         log.notice("capture follows frontmost \(front.owner, privacy: .public) window \(Self.describe(front.bounds), privacy: .public) to display \(id, privacy: .public) (\(String(describing: trigger), privacy: .public))")
         followCandidate = nil
         selectDisplay(id, byUser: false)
@@ -805,6 +841,7 @@ final class AppModel: ObservableObject {
             try await capture.start(displayID: display.id)
         } catch {
             log.error("capture start failed: \(error.localizedDescription, privacy: .public)")
+            Flight.rec("capture", "start_failed", ["error": .string(error.localizedDescription)])
             flash("Screen capture failed: \(error.localizedDescription)")
         }
     }
@@ -835,6 +872,14 @@ final class AppModel: ObservableObject {
         let region = CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [],
                                             previous: previousRegion)
         let mapper = CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds)
+        let frameRequestId = UUID().uuidString.lowercased().prefix(8)
+        Flight.rec("capture", "viewport", [
+            "request": .string(String(frameRequestId)), "trigger": .string(trigger.rawValue), "display_id": .of(display.id),
+            "display_bounds": Flight.rect(display.quartzBounds), "frontmost": .of(front?.owner), "frontmost_pid": .of(front?.pid),
+            "main_window": Flight.rect(front?.bounds), "attached": .array((front?.attached ?? []).map { Flight.rect($0) }),
+            "previous_region": Flight.rect(previousRegion), "region": Flight.rect(region), "changed": .bool(region != previousRegion),
+            "max_edge": .of(maxEdge), "quality": .of(quality),
+        ])
         if region != previousRegion {
             log.notice("""
                 capture region display_id=\(display.id, privacy: .public) display_bounds=\(Self.describe(display.quartzBounds), privacy: .public) \
@@ -857,6 +902,8 @@ final class AppModel: ObservableObject {
             await pendingRestart?.value
             guard capture.displayID == display.id else {
                 log.error("capture not on display \(display.id, privacy: .public); dropping \(trigger.rawValue, privacy: .public) frame")
+                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "capture_display_mismatch",
+                                                        "capture_display_id": .of(capture.displayID), "display_id": .of(display.id)])
                 return
             }
             let requestedAt = Date()
@@ -871,10 +918,14 @@ final class AppModel: ObservableObject {
                     frame = await capture.frame(capturedAfter: .distantPast, timeout: 1.0)
                 }
             }
+            let captureMs = Date().timeIntervalSince(requestedAt) * 1000
             guard let frame else {
                 log.error("no frame available for \(trigger.rawValue, privacy: .public)")
+                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "no_frame",
+                                                        "trigger": .string(trigger.rawValue), "waited_ms": .of(captureMs)])
                 return
             }
+            let composeStarted = Date()
             let snapshot = ax.snapshot(display: mapper, blocklist: blocklist)
             let windows = WindowInventory.onScreenWindows()
             guard let (encoded, regions) = FrameComposer.compose(
@@ -885,6 +936,7 @@ final class AppModel: ObservableObject {
                                           maskSecureFields: maskSecure)
                 }) else {
                 log.error("frame compose failed")
+                Flight.rec("capture", "frame.dropped", ["request": .string(String(frameRequestId)), "reason": "compose_failed"])
                 return
             }
             let meta = FrameMetaPayload(
@@ -899,6 +951,17 @@ final class AppModel: ObservableObject {
                 self.overlayModel.mapper = mapper
             }
             client.sendScreenFrame(imageBytes: encoded.data, meta: meta)
+            let sourceSize = CGSize(width: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
+            Flight.rec("capture", "frame.sent", [
+                "request": .string(String(frameRequestId)), "frame_id": .string(meta.frameId), "trigger": .string(trigger.rawValue),
+                "display_id": .of(display.id), "region": Flight.rect(region), "source_pixels": Flight.size(sourceSize),
+                "pixel_crop": Flight.rect(CaptureViewport.pixelCrop(region: region, display: display.quartzBounds, pixelSize: sourceSize)),
+                "size": Flight.size(encoded.pixelSize), "mime": .string(encoded.mimeType), "bytes": .of(encoded.data.count),
+                "quality": .of(q), "max_edge": .of(edge), "capture_ms": .of(captureMs),
+                "compose_ms": .of(Date().timeIntervalSince(composeStarted) * 1000), "ax_elements": .of(snapshot.elements.count),
+                "frontmost": .of(snapshot.frontmost?.name), "window_title": .of(snapshot.frontmost?.windowTitle),
+                "redactions": .array(regions.map { ["reason": .string($0.reason), "pixel_rect": Flight.rect($0.pixelRect)] }),
+            ])
             log.info("frame sent \(trigger.rawValue, privacy: .public) \(Int(encoded.pixelSize.width))x\(Int(encoded.pixelSize.height)) ax=\(snapshot.elements.count)")
         }
     }

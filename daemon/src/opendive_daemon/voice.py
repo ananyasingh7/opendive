@@ -11,7 +11,6 @@ from collections import deque
 from difflib import SequenceMatcher
 from time import monotonic
 
-from .diagnostics import preview
 from .protocol import TTS, State, pack
 from .worker import ERRORS
 
@@ -168,6 +167,7 @@ def merge_command(prefix, text):
 class Voice:
     def __init__(self, session, factory=Worker):
         self.session = session
+        self.recorder = session.recorder
         self.models = {k: factory(k) for k in ("vad", "stt", "tts")}
         self.loading = None
         self.download = False
@@ -186,6 +186,7 @@ class Voice:
         self.spoken = deque(maxlen=8)
         self.suppressed = 0
         self.last_level = 0.0
+        self.levels = []
         self.reset_vad = False
 
     async def status(self):
@@ -229,6 +230,9 @@ class Voice:
         )
 
     async def failure(self, kind, phase, exc):
+        self.recorder.event(
+            "voice.failure", kind=kind, phase=phase, error=type(exc).__name__
+        )
         LOG.warning(
             "voice.failure kind=%s phase=%s type=%s", kind, phase, type(exc).__name__
         )
@@ -315,10 +319,12 @@ class Voice:
         # through the transcript matcher instead of dropping a fixed tail.
         if not cfg.ptt_enabled and monotonic() < self.playback_until:
             if not self.suppressed:
+                self.recorder.event("echo.suppressed", source="mic", reason="playback")
                 LOG.info("echo.suppressed source=mic reason=playback")
             self.suppressed += 1
             return
         if self.suppressed:
+            self.recorder.event("echo.resume", dropped_chunks=self.suppressed)
             LOG.info("echo.resume dropped_chunks=%d", self.suppressed)
             self.suppressed = 0
         self.enqueue((pcm, end, cfg.ptt_enabled))
@@ -326,6 +332,7 @@ class Voice:
     def enqueue(self, item):
         if self.queue.full():
             self.reset()
+            self.recorder.event("mic.overflow", capacity=BUFFER_CHUNKS)
             self.overflow = True
         self.queue.put_nowait(item)
         if not self.listener or self.listener.done():
@@ -358,6 +365,20 @@ class Voice:
                         await self.failure("vad", "inference", exc)
                         self.endpoint = Endpoint()
                 now = monotonic()
+                if self.recorder.enabled:
+                    self.levels.append(rms)
+                    if len(self.levels) >= 32 or end:
+                        self.recorder.event(
+                            "mic.summary",
+                            chunks=len(self.levels),
+                            peak_rms=max(self.levels),
+                            rms=math.sqrt(
+                                sum(x * x for x in self.levels) / len(self.levels)
+                            ),
+                        )
+                        self.levels.clear()
+                else:
+                    self.levels.clear()
                 if now - self.last_level >= 1 / 30:
                     await self.session.send(
                         "audio.level",
@@ -384,25 +405,47 @@ class Voice:
                     if trigger:
                         pending_audio = self.recognizing_audio
                     self.recognition.cancel()
+                self.recorder.event(
+                    "vad.start",
+                    ptt=ptt,
+                    state=self.session.state,
+                    rms=rms,
+                    speech_prob=prob,
+                    speed=self.session.cfg.speed,
+                )
                 LOG.info("vad.start ptt=%s state=%s", ptt, self.session.state)
                 if trigger:
                     if self.spoken and monotonic() < self.playback_until + MATCH_WINDOW:
                         # A delayed echo must not cancel a running action before
                         # Whisper can distinguish it from a real follow-up.
+                        self.recorder.event("barge.deferred", reason="recent_playback")
                         LOG.info("barge.deferred reason=recent_playback")
                     else:
                         await self.session.barge()
                 await self.interim("Listening…")
             if audio:
+                clip = self.recorder.clip(
+                    audio, "user", ptt=ptt, duration_ms=len(audio) // 32
+                )
                 LOG.info("vad.end audio_ms=%d", len(audio) // 32)
                 self.reset_vad = True
                 await self.interim("Transcribing…")
                 if self.recognition:
                     self.recognition.cancel()
                 self.recognizing_audio = (pending_audio + audio)[-32000 * 60 :]
+                if pending_audio:
+                    self.recorder.event(
+                        "whisper.continuation",
+                        pending_audio_ms=len(pending_audio) // 32,
+                        path=clip,
+                    )
                 self.recognition = asyncio.create_task(
                     self.transcribe(
-                        self.recognizing_audio, ptt=ptt, onset=onset, prefix=prefix
+                        self.recognizing_audio,
+                        ptt=ptt,
+                        onset=onset,
+                        prefix=prefix,
+                        clip=clip,
                     )
                 )
                 self.recognition.add_done_callback(self.clear_audio)
@@ -414,7 +457,11 @@ class Voice:
         if task is self.recognition:
             self.recognizing_audio = b""
 
-    async def transcribe(self, audio, *, ptt=False, onset=None, prefix=""):
+    async def transcribe(self, audio, *, ptt=False, onset=None, prefix="", clip=None):
+        if clip is None:
+            clip = self.recorder.clip(
+                audio, "user", ptt=ptt, duration_ms=len(audio) // 32
+            )
         # Match by onset. A whole replay can last longer than MATCH_WINDOW.
         captured = monotonic() if onset is None else onset
         if not await self.available("stt"):
@@ -429,6 +476,9 @@ class Voice:
             await self.interim("Transcription failed. Retry local models.")
             return
         latency = int((monotonic() - start) * 1000)
+        self.recorder.event(
+            "whisper.final", text=text, latency_ms=latency, path=clip, ptt=ptt
+        )
         recent = [
             phrase for until, phrase in self.spoken if captured <= until + MATCH_WINDOW
         ]
@@ -439,13 +489,17 @@ class Voice:
                 similar(words(text), phrase) for phrase in [*recent, " ".join(recent)]
             )
         ):
+            self.recorder.event("barge.suppressed", reason="echo", path=clip)
+            self.recorder.event(
+                "echo.suppressed", source="whisper", latency_ms=latency, path=clip
+            )
             LOG.info("echo.suppressed source=whisper latency_ms=%d", latency)
             await self.interim("")
             return
         LOG.info(
             "whisper.final latency_ms=%d text=%r",
             latency,
-            preview(text, self.session.cfg.openrouter_api_key),
+            self.session.safe(text),
         )
         if not text:
             message = (
@@ -456,6 +510,13 @@ class Voice:
             return
         if prefix and not self.session.progress.dispatched:
             merged = merge_command(prefix, text)
+            self.recorder.event(
+                "whisper.continuation",
+                prefix=prefix,
+                continuation=text,
+                merged=merged,
+                path=clip,
+            )
             if merged != text:
                 LOG.info("whisper.continuation merged=true")
             text = merged
@@ -488,23 +549,32 @@ class Voice:
             if not text:
                 continue
             start = monotonic()
-            LOG.info(
-                "tts.start text=%r", preview(text, self.session.cfg.openrouter_api_key)
-            )
+            self.recorder.event("tts.start", text=text, voice=self.session.cfg.voice)
+            LOG.info("tts.start text=%r", self.session.safe(text))
             try:
                 data = await model.infer(
                     json.dumps([self.session.cfg.voice, text]).encode()
                 )
             except WORKER_FAILURES as exc:
                 return await self.failure("tts", "synthesis", exc)
+            synthesis_ms = int((monotonic() - start) * 1000)
             if not data:
+                self.recorder.event("tts.empty", text=text, latency_ms=synthesis_ms)
                 LOG.warning("tts.empty")
                 continue
+            clip = self.recorder.clip(
+                data,
+                "tts",
+                text=text,
+                latency_ms=synthesis_ms,
+                audio_ms=len(data) // 96,
+            )
             # PCM is mono float32 at 24 kHz. WebSocket writes finish far
             # sooner than speaker playback. Accumulate queued durations.
             if self.endpoint.audio or (
                 self.recognition and not self.recognition.done()
             ):
+                self.recorder.event("tts.skipped", reason="user_speaking", path=clip)
                 LOG.info("tts.skipped reason=user_speaking")
                 continue
             self.reset()
@@ -518,6 +588,14 @@ class Voice:
                 )
                 self.seq = (self.seq + 1) % 65536
                 await asyncio.sleep(0)
+            self.recorder.event(
+                "tts.end",
+                text=text,
+                path=clip,
+                latency_ms=synthesis_ms,
+                audio_ms=len(data) // 96,
+                queued_ms=max(0, int((self.playback_until - monotonic()) * 1000)),
+            )
             LOG.info(
                 "tts.end elapsed_ms=%d audio_ms=%d queued_ms=%d",
                 int((monotonic() - start) * 1000),
@@ -526,6 +604,11 @@ class Voice:
             )
 
     def silence(self):
+        self.recorder.event(
+            "tts.stop",
+            queued_ms=max(0, self.playback_until - monotonic()) * 1000,
+            dropped_chunks=self.suppressed,
+        )
         self.playback_until = min(self.playback_until, monotonic())
         if self.speaker:
             self.speaker.cancel()
@@ -540,6 +623,7 @@ class Voice:
             self.reset_vad = True
 
     def reset(self):
+        self.levels.clear()
         self.reset_vad = True
         for task in (self.listener, self.recognition):
             if task and task != asyncio.current_task():

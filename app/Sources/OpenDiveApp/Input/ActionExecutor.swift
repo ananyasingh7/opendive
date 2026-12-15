@@ -64,9 +64,16 @@ final class ActionExecutor: @unchecked Sendable {
         let started = Date()
         let firstId = payload.actions.first?.actionId ?? payload.batchId
         func result(_ status: ActionStatus, actionId: String, completed: Int, error: String? = nil) -> ActionResultPayload {
-            ActionResultPayload(actionId: actionId, batchId: payload.batchId, status: status, completedCount: completed,
-                                elapsedMs: Int(Date().timeIntervalSince(started) * 1000), error: error)
+            let r = ActionResultPayload(actionId: actionId, batchId: payload.batchId, status: status, completedCount: completed,
+                                        elapsedMs: Int(Date().timeIntervalSince(started) * 1000), error: error)
+            Flight.rec("action", "batch.result", payload: r)
+            return r
         }
+        Flight.rec("action", "batch.execute", payload: payload, extra: [
+            "mode": .string(mode.rawValue), "capture_region": Flight.rect(mapper.displayBounds),
+            "surface": Flight.rect(mapper.surfaceBounds), "cursor": Flight.point(CGEvent(source: nil)?.location),
+            "frontmost": .of(NSWorkspace.shared.frontmostApplication?.localizedName),
+        ])
 
         // Defense-in-depth Guide lock: refuse before touching anything.
         if let blocked = payload.actions.first(where: { !InputPolicy.isAllowed($0.tool, mode: mode) }) {
@@ -88,16 +95,27 @@ final class ActionExecutor: @unchecked Sendable {
             if isAborted { return result(.aborted, actionId: action.actionId, completed: completed) }
             let actionStart = Date()
             hooks.actionStarted(action)
+            Flight.rec("action", "start", payload: action, extra: ["index": .of(index), "batch_id": .string(payload.batchId)])
             do {
                 try await run(action, mapper: mapper, pacing: pacing, hooks: hooks)
             } catch ExecutorError.aborted {
                 log.notice("action \(index, privacy: .public) \(action.tool.rawValue, privacy: .public) aborted")
+                Flight.rec("action", "aborted", ["index": .of(index), "action_id": .string(action.actionId),
+                                                 "tool": .string(action.tool.rawValue),
+                                                 "after_ms": .of(Int(Date().timeIntervalSince(actionStart) * 1000))])
                 return result(.aborted, actionId: action.actionId, completed: completed)
             } catch {
                 log.error("action \(index, privacy: .public) \(action.tool.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+                Flight.rec("action", "failed", ["index": .of(index), "action_id": .string(action.actionId),
+                                                "tool": .string(action.tool.rawValue), "error": .string(String(describing: error)),
+                                                "after_ms": .of(Int(Date().timeIntervalSince(actionStart) * 1000))])
                 return result(.error, actionId: action.actionId, completed: completed, error: String(describing: error))
             }
             log.info("action \(index, privacy: .public) \(action.tool.rawValue, privacy: .public) ok in \(Int(Date().timeIntervalSince(actionStart) * 1000), privacy: .public) ms")
+            Flight.rec("action", "ok", ["index": .of(index), "action_id": .string(action.actionId), "tool": .string(action.tool.rawValue),
+                                        "elapsed_ms": .of(Int(Date().timeIntervalSince(actionStart) * 1000)),
+                                        "cursor": Flight.point(CGEvent(source: nil)?.location),
+                                        "frontmost": .of(NSWorkspace.shared.frontmostApplication?.localizedName)])
             completed += 1
             let completedSoFar = completed
             state.withLock { $0.completed = completedSoFar }
@@ -109,6 +127,7 @@ final class ActionExecutor: @unchecked Sendable {
                     try? interruptibleSleep(pacing.settle)
                     if let changed = await hooks.uiChangeSince(actionStart), changed >= majorChangeFraction {
                         log.info("stop_on_ui_change: \(Int(changed * 100))% of screen changed after \(action.tool.rawValue, privacy: .public)")
+                        Flight.rec("action", "stop_on_ui_change", ["changed_fraction": .of(changed), "after_tool": .string(action.tool.rawValue)])
                         return result(.ok, actionId: action.actionId, completed: completed, error: "stopped_on_ui_change")
                     }
                 }
@@ -228,10 +247,17 @@ final class ActionExecutor: @unchecked Sendable {
             input = "norm (\(Int(a.x ?? -1)),\(Int(a.y ?? -1)))"
         }
         let region = mapper.displayBounds
+        let under = Self.windowOwner(at: target)
+        Flight.rec("action", "pointer", [
+            "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId),
+            "norm": a.elementId == nil ? .array([.of(a.x), .of(a.y)]) : .null, "element_id": .of(a.elementId),
+            "element_frame": Flight.rect(a.elementId.flatMap(hooks.elementFrame)), "capture_region": Flight.rect(region),
+            "global": Flight.point(target), "window_under": .string(under),
+        ])
         log.notice("""
             \(action.tool.rawValue, privacy: .public) \(input, privacy: .public) region=(\(Int(region.minX)),\(Int(region.minY)) \
             \(Int(region.width))x\(Int(region.height))) → global (\(Int(target.x)),\(Int(target.y))) \
-            under=\(Self.windowOwner(at: target), privacy: .public)
+            under=\(under, privacy: .public)
             """)
     }
 
@@ -432,9 +458,12 @@ final class ActionExecutor: @unchecked Sendable {
         let resolved = await resolveApplication(named: name)
         guard let resolved else {
             log.error("focus_app \"\(name, privacy: .public)\": no app found (candidates: \(AppNameResolver.candidateNames(for: name).joined(separator: " | "), privacy: .public))")
+            Flight.rec("action", "focus_app.not_found", ["name": .string(name), "candidates": .of(AppNameResolver.candidateNames(for: name))])
             throw ExecutorError.appNotFound(name)
         }
         log.notice("focus_app \"\(name, privacy: .public)\" → \(resolved.url.path, privacy: .public) via \(resolved.via, privacy: .public)")
+        let focusStarted = Date()
+        Flight.rec("action", "focus_app.resolved", ["name": .string(name), "path": .string(resolved.url.path), "via": .string(resolved.via)])
 
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -445,6 +474,7 @@ final class ActionExecutor: @unchecked Sendable {
         }
         if let openError {
             log.error("focus_app \"\(name, privacy: .public)\": open failed: \(openError.localizedDescription, privacy: .public)")
+            Flight.rec("action", "focus_app.open_failed", ["name": .string(name), "error": .string(openError.localizedDescription)])
             throw ExecutorError.openFailed(name, openError.localizedDescription)
         }
 
@@ -455,6 +485,8 @@ final class ActionExecutor: @unchecked Sendable {
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if let bundleId, front?.bundleIdentifier?.lowercased() == bundleId {
                 log.notice("focus_app \"\(name, privacy: .public)\": frontmost")
+                Flight.rec("action", "focus_app.frontmost", ["name": .string(name),
+                                                             "elapsed_ms": .of(Int(Date().timeIntervalSince(focusStarted) * 1000))])
                 return
             }
             try interruptibleSleep(0.05)
@@ -462,6 +494,7 @@ final class ActionExecutor: @unchecked Sendable {
         // LaunchServices accepted the open (the app is launching or running); a slow cold launch is not an error.
         let front = await MainActor.run { NSWorkspace.shared.frontmostApplication?.localizedName ?? "?" }
         log.warning("focus_app \"\(name, privacy: .public)\": opened but not frontmost after 5 s (frontmost: \(front, privacy: .public))")
+        Flight.rec("action", "focus_app.not_frontmost", ["name": .string(name), "frontmost": .string(front)])
     }
 
     private struct ResolvedApp {

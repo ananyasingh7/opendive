@@ -2,18 +2,17 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 
 import httpx
 
 from .diagnostics import preview
 from .protocol import Telemetry
+from .recorder import FrameURL
 from .tools import catalog
 
 API = "https://openrouter.ai/api/v1"
@@ -129,7 +128,10 @@ class Context:
             self.number += 1
             app = meta.frontmost_app
             placeholder = f'[Frame #{self.number} omitted — frontmost app: {app.name}, window: "{app.window_title}", delta: {delta}]'
-            image = f"data:{meta.mime_type};base64," + base64.b64encode(raw).decode()
+            image = FrameURL(
+                f"data:{meta.mime_type};base64," + base64.b64encode(raw).decode()
+            )
+            image.frame_id = meta.frame_id
             # IDs are reused as windows change. Give the model a self-contained
             # current snapshot, without stale AX references from older frames.
             elements = {
@@ -272,6 +274,7 @@ class Router:
     def __init__(self, client=None):
         self.client = client or httpx.AsyncClient(timeout=60, trust_env=False)
         self.totals = Telemetry()
+        self.recorder = None
 
     async def close(self):
         await self.client.aclose()
@@ -291,94 +294,161 @@ class Router:
         self.totals.ttft_ms = 0
         LOG.info(
             "llm.request model=%r messages=%d speed=%s reasoning=%s",
-            preview(cfg.model, cfg.openrouter_api_key),
+            preview(
+                cfg.model,
+                self.recorder.secrets if self.recorder else cfg.openrouter_api_key,
+            ),
             len(messages),
             cfg.speed,
             "minimal" if minimal else "off",
         )
-        async with self.client.stream(
-            "POST",
-            API + "/chat/completions",
-            json=request(cfg, messages, minimal=minimal),
-            headers=headers,
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if raw == "[DONE]":
-                    break
-                if not raw:
-                    continue
-                obj = json.loads(raw)
-                if obj.get("error"):
-                    raise ValueError("upstream error")
-                generation = obj.get("id") or generation
-                usage.update(obj.get("usage") or {})
-                for choice in obj.get("choices", []):
-                    d = choice.get("delta") or {}
-                    # Only named, validated function arguments are user-facing.
-                    # Never expose arbitrary SSE text or hidden reasoning.
-                    ignored.update(
-                        k
-                        for k in ("content", "reasoning", "reasoning_details")
-                        if d.get(k)
+        body = request(cfg, messages, minimal=minimal)
+        recorder = self.recorder if self.recorder and self.recorder.enabled else None
+        trace = {
+            "http_status": None,
+            "finish_reason": None,
+            "reasoning": [],
+            "content": [],
+            "reasoning_details": [],
+            "other_deltas": [],
+        }
+        if recorder:
+            recorder.event(
+                "llm.request",
+                profile=cfg.speed,
+                mode=cfg.mode,
+                message_count=len(messages),
+                **body,
+            )
+        try:
+            async with self.client.stream(
+                "POST",
+                API + "/chat/completions",
+                json=body,
+                headers=headers,
+            ) as response:
+                trace["http_status"] = response.status_code
+                if recorder and response.is_error:
+                    await response.aread()
+                    try:
+                        trace["http_error"] = response.json()
+                    except ValueError:
+                        trace["http_error"] = response.text
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        break
+                    if not raw:
+                        continue
+                    obj = json.loads(raw)
+                    if recorder:
+                        for key in ("provider", "model", "created"):
+                            if key in obj:
+                                trace[key] = obj[key]
+                    if obj.get("error"):
+                        trace["upstream_error"] = obj["error"]
+                        raise ValueError("upstream error")
+                    generation = obj.get("id") or generation
+                    usage.update(obj.get("usage") or {})
+                    for choice in obj.get("choices", []):
+                        d = choice.get("delta") or {}
+                        if recorder:
+                            if choice.get("finish_reason"):
+                                trace["finish_reason"] = choice["finish_reason"]
+                            for part in ("content", "reasoning", "reasoning_details"):
+                                if d.get(part):
+                                    trace[part].append(d[part])
+                            other = {
+                                k: v
+                                for k, v in d.items()
+                                if k
+                                not in (
+                                    "content",
+                                    "reasoning",
+                                    "reasoning_details",
+                                    "tool_calls",
+                                    "role",
+                                )
+                            }
+                            if other:
+                                trace["other_deltas"].append(other)
+                        # Only named, validated function arguments are user-facing.
+                        # Never expose arbitrary SSE text or hidden reasoning.
+                        ignored.update(
+                            k
+                            for k in ("content", "reasoning", "reasoning_details")
+                            if d.get(k)
+                        )
+                        if first and d.get("tool_calls"):
+                            first = False
+                            self.totals.ttft_ms = int(1000 * (time.monotonic() - start))
+                        for chunk in d.get("tool_calls") or []:
+                            call = calls.setdefault(chunk.get("index", 0), Call())
+                            if call.merge(chunk):
+                                yield "tool", call
+            if any(not c.sent for c in calls.values()):
+                raise ValueError("incomplete tool")
+            if usage.get("cost") is None and generation:
+                try:
+                    r = await self.client.get(
+                        API + "/generation",
+                        params={"id": generation},
+                        headers=headers,
+                        timeout=4,
                     )
-                    if first and d.get("tool_calls"):
-                        first = False
-                        self.totals.ttft_ms = int(1000 * (time.monotonic() - start))
-                    for chunk in d.get("tool_calls") or []:
-                        call = calls.setdefault(chunk.get("index", 0), Call())
-                        if call.merge(chunk):
-                            yield "tool", call
-        if any(not c.sent for c in calls.values()):
-            raise ValueError("incomplete tool")
-        if usage.get("cost") is None and generation:
-            try:
-                r = await self.client.get(
-                    API + "/generation",
-                    params={"id": generation},
-                    headers=headers,
-                    timeout=4,
+                    r.raise_for_status()
+                    data = r.json()["data"]
+                    usage["cost"] = data.get("total_cost")
+                    usage.setdefault("prompt_tokens", data.get("tokens_prompt"))
+                    usage.setdefault("completion_tokens", data.get("tokens_completion"))
+                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                    trace["cost_lookup_error"] = type(exc).__name__
+            t = self.totals
+            t.prompt_tokens += usage.get("prompt_tokens") or 0
+            t.completion_tokens += usage.get("completion_tokens") or 0
+            t.cached_tokens += (usage.get("prompt_tokens_details") or {}).get(
+                "cached_tokens", usage.get("cached_tokens")
+            ) or 0
+            t.session_cost_usd = round(
+                t.session_cost_usd + (usage.get("cost") or 0), 12
+            )
+            LOG.info(
+                "llm.response elapsed_ms=%d first_tool_ms=%d calls=%d ignored=%s prompt=%s output=%s reasoning_tokens=%s",
+                int((time.monotonic() - start) * 1000),
+                t.ttft_ms,
+                len(calls),
+                sorted(ignored),
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+            )
+            yield "usage", t.model_dump()
+            if cfg.spend_cap_usd is not None and usage.get("cost") is None:
+                yield "unknown_cost", None
+        except (Exception, asyncio.CancelledError, GeneratorExit) as exc:
+            trace["error"] = type(exc).__name__
+            raise
+        finally:
+            if recorder:
+                recorder.event(
+                    "llm.response",
+                    **trace,
+                    elapsed_ms=int(1000 * (time.monotonic() - start)),
+                    generation_id=generation,
+                    first_tool_ms=self.totals.ttft_ms,
+                    tool_calls=[
+                        {
+                            "id": c.id,
+                            "name": c.name,
+                            "arguments": c.arguments,
+                            "complete": c.sent,
+                        }
+                        for c in calls.values()
+                    ],
+                    ignored=sorted(ignored),
+                    usage=usage,
+                    cost_usd=usage.get("cost"),
                 )
-                r.raise_for_status()
-                data = r.json()["data"]
-                usage["cost"] = data.get("total_cost")
-                usage.setdefault("prompt_tokens", data.get("tokens_prompt"))
-                usage.setdefault("completion_tokens", data.get("tokens_completion"))
-            except (httpx.HTTPError, ValueError, KeyError):
-                pass
-        t = self.totals
-        t.prompt_tokens += usage.get("prompt_tokens") or 0
-        t.completion_tokens += usage.get("completion_tokens") or 0
-        t.cached_tokens += (usage.get("prompt_tokens_details") or {}).get(
-            "cached_tokens", usage.get("cached_tokens")
-        ) or 0
-        t.session_cost_usd = round(t.session_cost_usd + (usage.get("cost") or 0), 12)
-        LOG.info(
-            "llm.response elapsed_ms=%d first_tool_ms=%d calls=%d ignored=%s prompt=%s output=%s reasoning_tokens=%s",
-            int((time.monotonic() - start) * 1000),
-            t.ttft_ms,
-            len(calls),
-            sorted(ignored),
-            usage.get("prompt_tokens"),
-            usage.get("completion_tokens"),
-            (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
-        )
-        yield "usage", t.model_dump()
-        if cfg.spend_cap_usd is not None and usage.get("cost") is None:
-            yield "unknown_cost", None
-
-
-def log_text(session_id, role, text):
-    directory = Path.home() / "Library/Application Support/OpenDive/sessions"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / (session_id + ".jsonl")
-    with open(
-        path,
-        "a",
-        encoding="utf8",
-        opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600),
-    ) as out:
-        out.write(json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n")

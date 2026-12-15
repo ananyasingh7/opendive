@@ -104,6 +104,7 @@ final class HumanOverrideTap: @unchecked Sendable {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             log.info("tap re-enabled after \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public)")
+            Flight.rec("tap", "reenabled", ["after": .string(type == .tapDisabledByTimeout ? "timeout" : "user_input")])
             return
         }
         let userData = event.getIntegerValueField(.eventSourceUserData)
@@ -113,6 +114,7 @@ final class HumanOverrideTap: @unchecked Sendable {
             let down = event.flags.contains(.maskSecondaryFn)
             if down != fnDown {
                 fnDown = down
+                Flight.rec("tap", "ptt", ["down": .bool(down)])
                 onPushToTalk?(down)
             }
             return
@@ -130,11 +132,21 @@ final class HumanOverrideTap: @unchecked Sendable {
         default: kind = .other
         }
         let location = event.location
-        let decision = lock.withLock { () -> TakeoverDecision in
+        let (decision, ownUI, armed) = lock.withLock { () -> (TakeoverDecision, Bool, Bool) in
             let ownUI = ownUIRects.contains { $0.contains(location) }
             let observed = ObservedInputEvent(kind: kind, location: location, userData: userData,
                                               timestamp: ProcessInfo.processInfo.systemUptime, insideOwnUI: ownUI)
-            return detector.process(observed)
+            return (detector.process(observed), ownUI, detector.mouseTakeoverArmed)
+        }
+        // Physical clicks are recorded with the own-UI decision; moves/keys only when they trigger something (never
+        // which key the user pressed).
+        if case .mouseDown = kind, !SyntheticEventTag.isSynthetic(userData: userData) {
+            Flight.rec("tap", "physical_click", ["at": Flight.point(location), "inside_own_ui": .bool(ownUI),
+                                                 "takeover_armed": .bool(armed), "decision": .string("\(decision)")])
+        }
+        if case .none = decision {} else {
+            Flight.rec("tap", "decision", ["decision": .string("\(decision)"), "kind": .string(Self.kindName(kind)),
+                                           "at": Flight.point(location), "inside_own_ui": .bool(ownUI)])
         }
         switch decision {
         case .none: break
@@ -147,6 +159,17 @@ final class HumanOverrideTap: @unchecked Sendable {
                 detector.killArmed = false
             }
             onEmergencyKill?()
+        }
+    }
+
+    private static func kindName(_ kind: ObservedInputEvent.Kind) -> String {
+        switch kind {
+        case .mouseMoved: return "mouse_move"
+        case .mouseDragged: return "mouse_drag"
+        case .mouseDown: return "mouse_click"
+        case .scrollWheel: return "scroll"
+        case .keyDown: return "key" // key identity deliberately not recorded
+        default: return "other"
         }
     }
 }

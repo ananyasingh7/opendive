@@ -225,6 +225,8 @@ private struct PrivacyPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var settings: SettingsStore
     @State private var newApp = ""
+    @State private var logsSize: Int64?
+    @State private var confirmClear = false
 
     var body: some View {
         SettingRow(label: "Sensitive app auto-masking", help: "Blacked out in the pixel buffer before encoding; AX tree withheld") {
@@ -257,12 +259,53 @@ private struct PrivacyPane: View {
         SettingRow(label: "Auto-mask AXSecureTextField", help: "Blacks out password inputs before frame encoding") {
             GraphiteToggle(isOn: Binding(get: { settings.maskSecureFields }, set: { settings.maskSecureFields = $0 }))
         }
-        SettingRow(label: "Optional text-only local session log", help: "Off by default · raw video and audio are never saved to disk", last: true) {
+        SettingRow(label: "Full local debug logging (actions, frames, audio, LLM)",
+                   help: "On by default · stays on this Mac in \(Self.logsPathLabel) · API key and session token are never written") {
             GraphiteToggle(isOn: Binding(get: { settings.localTextLog }, set: {
                 settings.localTextLog = $0
                 model.pushSettingsToDaemon()
             }))
         }
+        SettingRow(label: "Debug logs", help: "Folder size: \(logsSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "…") · newest 25 app logs are kept", last: true) {
+            HStack(spacing: 6) {
+                Button("Open Logs Folder", action: openLogsFolder).buttonStyle(.graphite)
+                Button("Clear Logs") { confirmClear = true }.buttonStyle(.graphite(.danger))
+            }
+        }
+        .confirmationDialog("Delete all OpenDive debug logs?", isPresented: $confirmClear) {
+            Button("Clear Logs", role: .destructive, action: clearLogs)
+        } message: {
+            Text("Removes the app and daemon logs, saved frames and audio in \(Self.logsPathLabel).")
+        }
+        .task {
+            // Live size while the pane is open.
+            while !Task.isCancelled {
+                await refreshLogsSize()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
+    private static var logsPathLabel: String {
+        (FlightRecorder.app.rootDirectory.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func openLogsFolder() {
+        let root = FlightRecorder.app.rootDirectory
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        Flight.rec("settings", "open_logs_folder", ["path": .string(root.path)])
+        NSWorkspace.shared.open(root)
+    }
+
+    private func clearLogs() {
+        Task {
+            await Task.detached(priority: .utility) { FlightRecorder.app.clear() }.value
+            await refreshLogsSize()
+        }
+    }
+
+    private func refreshLogsSize() async {
+        logsSize = await Task.detached(priority: .utility) { FlightRecorder.app.directorySize() }.value
     }
 
     private func addApp() {

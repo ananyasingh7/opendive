@@ -17,6 +17,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let info = Bundle.main.infoDictionary ?? [:]
+        Flight.rec("app", "launch", [
+            "version": .of(info["CFBundleShortVersionString"] as? String), "build": .of(info["CFBundleVersion"] as? String),
+            "bundle_path": .string(Bundle.main.bundlePath), "pid": .of(ProcessInfo.processInfo.processIdentifier),
+            "os": .string(ProcessInfo.processInfo.operatingSystemVersionString),
+            "log_root": .string(FlightRecorder.app.rootDirectory.path),
+        ])
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.applicationIconImage = AppIcon.make()
@@ -50,8 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Flight.rec("app", "quit", ["dropped_events": .of(FlightRecorder.app.droppedCount)])
         hotkey?.unregister()
         model.shutdown()
+        FlightRecorder.app.flush()
     }
 
     // MARK: Windows

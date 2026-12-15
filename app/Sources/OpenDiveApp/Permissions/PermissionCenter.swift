@@ -32,10 +32,18 @@ final class PermissionCenter: ObservableObject {
     var allSystemPermissionsGranted: Bool { screenRecording && accessibility && microphone == .granted }
 
     func refresh() {
-        screenRecording = Self.screenRecordingGranted()
-        accessibility = AXIsProcessTrusted()
-        microphone = Self.microphoneStatus()
+        let snapshot = (Self.screenRecordingGranted(), AXIsProcessTrusted(), Self.microphoneStatus())
+        if lastRecorded.map({ $0 != snapshot }) ?? true {
+            lastRecorded = snapshot
+            Flight.rec("permissions", "snapshot", ["screen_recording": .bool(snapshot.0), "accessibility": .bool(snapshot.1),
+                                                   "microphone": .string("\(snapshot.2)")])
+        }
+        screenRecording = snapshot.0
+        accessibility = snapshot.1
+        microphone = snapshot.2
     }
+    /// Last permission state written to the flight recorder (recorded on change only; polled at 1 Hz).
+    private var lastRecorded: (Bool, Bool, PermissionStatus)?
 
     func startPolling() {
         refresh()

@@ -84,6 +84,7 @@ final class OverlayModel: ObservableObject {
     // MARK: Annotations
 
     func apply(_ command: OverlayCommandPayload) {
+        Flight.rec("overlay", "command", payload: command, extra: ["mapper_region": Flight.rect(mapper.displayBounds)])
         switch command.op {
         case "add", "update":
             guard let payload = command.annotation else { return }
@@ -93,11 +94,13 @@ final class OverlayModel: ObservableObject {
                 rescheduleExpiry()
             } catch {
                 log.error("bad annotation \(payload.id, privacy: .public): \(String(describing: error), privacy: .public)")
+                Flight.rec("overlay", "bad_annotation", ["id": .string(payload.id), "error": .string(String(describing: error))])
             }
         case "clear":
             clear(ids: command.ids ?? [])
         default:
             log.error("unknown overlay op \(command.op, privacy: .public)")
+            Flight.rec("overlay", "unknown_op", ["op": .string(command.op)])
         }
     }
 
@@ -108,6 +111,7 @@ final class OverlayModel: ObservableObject {
 
     /// Kill path: drop everything instantly (no fade) so the screen is clean within one frame.
     func resetAll() {
+        Flight.rec("overlay", "reset_all", [:])
         annotations.clear(ids: [])
         ripples.removeAll()
         cursorVisible = false

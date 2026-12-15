@@ -220,16 +220,18 @@ async def test_fallback_and_cap():
 @pytest.mark.anyio
 async def test_private_log(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
-    s = await session(openrouter_api_key="secret")
-    await s.entry("user", "off")
+    s = await session(openrouter_api_key="secret", local_text_log=False)
+    await s.entry("user", "off-only-text")
     assert not list(tmp_path.rglob("*.jsonl"))
     await emit(s, "session.config_update", local_text_log=True)
     for text in ("hello", "secret", "[SECURE_FIELD]", "data:image/webp;base64,test"):
         await s.entry("user", text)
-    [file] = tmp_path.rglob("*.jsonl")
-    assert json.loads(file.read_text()) == {"role": "user", "text": "hello"}
-    assert file.stat().st_mode & 0o777 == 0o600
     await s.close()
+    [file] = tmp_path.rglob("daemon.jsonl")
+    logs = file.read_text()
+    assert "hello" in logs and "<redacted>" in logs
+    assert all(v not in logs for v in ("off-only-text", "secret", "data:image"))
+    assert file.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.anyio

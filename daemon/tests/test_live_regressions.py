@@ -66,6 +66,9 @@ async def test_playback_guard_echo_and_distinct_followup_during_action(
         )
         await speak(s)
         await s.ws.wait("action.cancel_batch")
+        # Cancellation is sent before interrupt() joins the previous task.
+        # The speed command takes effect only after that join.
+        await asyncio.wait_for(s.voice.recognition, timeout=2)
         assert s.cfg.speed == "fastest"
         assert [
             p["text"] for p in s.ws.get("transcript.append") if p["role"] == "user"

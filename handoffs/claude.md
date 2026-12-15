@@ -27,11 +27,11 @@
 ---
 
 ## Status Updates (Append Here As You Work)
-- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 152/152 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
+- **Status:** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 160/160 unit tests pass, live self-test on this 4-display Mac passes (incl. type_text into a native field). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
   ```text
   $ swift build                      → Build complete!  (0 warnings, 0 errors)
-  $ swift test                       → Executed 152 tests, with 0 failures (0 unexpected)
+  $ swift test                       → Executed 160 tests, with 0 failures (0 unexpected)
   $ ./scripts/bundle.sh release      → build/OpenDive.app assembled; signed with "Terminal Local Signing"; codesign --verify --strict OK
   $ swift format lint (4-space cfg)  → 0 import-order / naming / force-try findings (formatting-only rules not enforced; no repo lint config exists)
   $ open -n -W build/OpenDive.app --args --live-selftest <report>   → RESULT: all checks passed (see live-test section below)
@@ -268,6 +268,29 @@
       - Not yet seen live with an event popover open.
   - *Tests:* `LiveRoundTwoTests` adds 15 tests: popover anchoring and no-pan, minimal shift, `pixelCrop` plus the CIImage Y-flip on negative-Y displays at scale 1 and 2 with an exact normalized round trip, multi-key rejection, the ASCII key-code/Shift table, and pacing.
   - *Self-test:* `--live-selftest` now also covers `type_text` into OpenDive's own scratch `NSTextField`, the `key_press` rejection, and the Calendar/Messages AX survey. The survey only reports input and button labels, never message text. Result: **all checks passed**.
+
+- **Local flight recorder (2026-12-14, user request: "log everything").**
+  - **Recorder.** `OpenDiveCore/Logging/FlightRecorder` writes JSONL lines `{ts, uptime_s, seq, cat, event, data}`.
+    - *Location:* `~/.local/share/opendive/logs/app/<YYYYMMDD_HHMMSS>_pid<pid>.jsonl` (`OPENDIVE_LOG_DIR` overrides the root). Directories are 0700, files 0600. The relative symlink `latest-app.jsonl → app/<file>` is updated on each launch.
+    - *Pruning:* when a log is opened, only the newest 25 app logs are kept.
+    - *Non-blocking:* callers do one lock plus one async hop; redaction, encoding and the write happen on a utility serial queue. Past 20 000 queued events new events are dropped, counted, and reported as `dropped_before` on the next line.
+    - *Redaction:* values under `openrouter_api_key`, `token`, `api_key`, `authorization`, `bearer` and `password` are replaced with `<redacted>` at any depth before writing. The IPC token and the stdin handshake line are never passed to the recorder.
+  - **Setting.** `SettingsStore.localTextLog` is now stored under `fullLocalLogging.v1`, default **true** (existing installs turn on). It drives `FlightRecorder.app.isEnabled` and is still sent as `local_text_log` in `session.config_update`.
+    - Settings → Privacy: the toggle is now "Full local debug logging (actions, frames, audio, LLM)". New **Open Logs Folder** and **Clear Logs** buttons (with confirmation); the folder size refreshes every 5 s.
+    - *Clear Logs* deletes everything under the logs root, including the daemon's files. A file the daemon still has open keeps receiving writes on its unlinked inode until the daemon reopens it.
+  - **What is recorded (`cat/event`):**
+    - *Lifecycle:* `app/launch|quit`, `permissions/snapshot` (on change), `daemon/spawned|ready|phase|exited|restart.*|stderr|stdout|failed`.
+    - *IPC:* `ipc/ws.*` and every envelope `ipc/send|recv`, except ping, pong and `audio.level`. 0x01/0x02 chunks are logged as milestones (the first, then every 250th); every 0x03 frame is logged.
+    - *Display and capture:* `display/catalog|select|follow` (follow records every decision with its inputs); `capture/viewport` for every request (front app, main window, attached popovers/sheets, previous and chosen region); `capture/frame.sent|frame.dropped` (frame_id, trigger, bytes, pixel_crop, capture/compose ms, redaction rects).
+    - *AX:* `ax/snapshot` with timing, visited/queued counts, budget exhausted, role counts and the element list (id, role, label, bounds).
+    - *Actions:* `action/batch.execute` (full payload, so the full `type_text` text), `start`, `pointer` (norm or element frame → region → global point, plus the window under it), `ok|failed|aborted`, `focus_app.*`, `batch.result`.
+    - *Takeover tap:* `tap/physical_click` (own-UI decision), `decision`, `reenabled`, `ptt`. Which key the user pressed is never recorded.
+    - *Audio:* `audio/started` (device names, UIDs, transport, rates, AEC decision), `route.change`, `echo_gate.closed|released` (held_s), `mic.first_chunk`, `tts.flushed`, `mic.muted`.
+    - *UI, state, overlay, settings:* `state/transition`, `ui/caption`, `overlay/command|reset_all`, `settings/changed`.
+  - **Not covered:** LLM requests and responses are the daemon's flight recorder (`daemon.jsonl`); on the app side they appear as `ipc/recv` envelopes (transcripts, telemetry).
+  - **Privacy:** these logs hold full typed text and AX labels (e.g. visible Messages text). Everything stays local and 0600; the toggle turns recording off.
+  - *Tests:* `FlightRecorderTests`: 8 tests covering JSONL lines, the symlink and permissions; redaction; prune to 25; disabled means no writes; full action payload; clear; the non-blocking burst.
+  - *Live:* `open -n -W --env OPENDIVE_LOG_DIR=<tmp> build/OpenDive.app --args --live-selftest <report>` passes the new flight-recorder check (77 lines with batch, pointer, focus_app and AX events; secret probe redacted; typed text present; symlink and permissions correct).
 
 - **Contract Proposals / Blockers for Orchestrator:** no blockers. These are clarifications where the contract is ambiguous; the app's current behavior is stated so `daemon/` can match or the contract can be tightened:
   1. **`0x03` vs `perception.frame_meta` ordering.** The app sends the binary frame first, then the JSON `frame_meta` immediately after on the same socket. *Proposal:* the contract states "binary first, then meta" explicitly, or the daemon pairs by `frame_id` in either order.

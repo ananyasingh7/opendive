@@ -48,6 +48,8 @@ final class AudioEngine: @unchecked Sendable {
     /// hearing itself (echo loops, self barge-in aborting actions).
     private var echoGate = TTSEchoGate()
     private var echoGateLogged = false
+    /// When the echo gate last closed (flight recorder: how long the mic was held for TTS).
+    private var echoGateClosedAt: Date?
 
     /// Called on the audio thread with each 1024-byte (512-sample) chunk, plus flags (end-of-utterance on PTT release).
     var onMicChunk: ((Data, BinaryFrameFlags) -> Void)?
@@ -85,6 +87,7 @@ final class AudioEngine: @unchecked Sendable {
             guard engine != nil else { return }
             teardownGraph()
             log.info("audio stopped")
+            Flight.rec("audio", "stopped", ["mic_chunks_sent": .of(lock.withLock { chunksSent })])
             onStatus?(.stopped)
         }
     }
@@ -98,6 +101,8 @@ final class AudioEngine: @unchecked Sendable {
         var unavailableReason = decision.userFacingReason
         if decision == .skipBluetooth || decision == .skipPreviouslyFailed {
             log.notice("skipping VoiceProcessingIO (\(String(describing: decision), privacy: .public)) on \(route.inputName ?? "default input", privacy: .public)")
+            Flight.rec("audio", "aec.decision", ["decision": .string(String(describing: decision)), "input_name": .of(route.inputName),
+                                                 "input_bluetooth": .bool(route.inputIsBluetooth)])
         }
 
         if decision.shouldAttempt {
@@ -110,6 +115,7 @@ final class AudioEngine: @unchecked Sendable {
                 policy.recordAECFailure(route: route)
                 unavailableReason = AECDecision.skipPreviouslyFailed.userFacingReason
                 log.warning("VoiceProcessingIO start failed (\(error.localizedDescription, privacy: .public)); using standard audio, will not retry AEC on this device")
+                Flight.rec("audio", "aec.start_failed", ["error": .string(error.localizedDescription), "input_name": .of(route.inputName)])
                 teardownGraph()
             }
         }
@@ -119,6 +125,7 @@ final class AudioEngine: @unchecked Sendable {
         } catch {
             teardownGraph()
             log.error("audio start failed: \(error.localizedDescription, privacy: .public)")
+            Flight.rec("audio", "start_failed", ["error": .string(error.localizedDescription)])
             if let delay = retryDelays.first {
                 // A route mid-switch (A2DP → HFP) can briefly report a 0 Hz input.
                 lifecycle.asyncAfter(deadline: .now() + delay) { [self] in
@@ -195,6 +202,13 @@ final class AudioEngine: @unchecked Sendable {
             tap=\(inputFormat.sampleRate, privacy: .public)Hz/\(inputFormat.channelCount, privacy: .public)ch \
             fmt=\(inputFormat.commonFormat.rawValue, privacy: .public) interleaved=\(inputFormat.isInterleaved, privacy: .public)
             """)
+        Flight.rec("audio", "started", [
+            "aec": .bool(aec), "aec_unavailable_reason": .of(aecUnavailableReason), "requested_aec": .bool(requestedAEC),
+            "input_name": .of(route.inputName), "input_uid": .of(route.inputUID), "output_uid": .of(route.outputUID),
+            "input_bluetooth": .bool(route.inputIsBluetooth), "output_bluetooth": .bool(route.outputIsBluetooth),
+            "tap_sample_rate": .of(inputFormat.sampleRate), "tap_channels": .of(inputFormat.channelCount),
+            "tap_format": .of(inputFormat.commonFormat.rawValue), "interleaved": .bool(inputFormat.isInterleaved),
+        ])
         onStatus?(.running(aec: aec, input: device, aecUnavailableReason: aecUnavailableReason))
     }
 
@@ -261,6 +275,12 @@ final class AudioEngine: @unchecked Sendable {
             audio configuration change → \(String(describing: decision), privacy: .public) \
             (running=\(engine.isRunning, privacy: .public), input=\(currentRoute.inputName ?? "?", privacy: .public))
             """)
+        Flight.rec("audio", "route.change", [
+            "decision": .string(String(describing: decision)), "engine_running": .bool(engine.isRunning),
+            "input_name": .of(currentRoute.inputName), "input_uid": .of(currentRoute.inputUID), "output_uid": .of(currentRoute.outputUID),
+            "input_bluetooth": .bool(currentRoute.inputIsBluetooth), "output_bluetooth": .bool(currentRoute.outputIsBluetooth),
+            "start_input_uid": .of(routeAtStart?.inputUID), "start_output_uid": .of(routeAtStart?.outputUID),
+        ])
         switch decision {
         case .ignoreSettling, .ignoreUnchanged:
             return
@@ -270,6 +290,7 @@ final class AudioEngine: @unchecked Sendable {
         case .circuitOpen:
             teardownGraph()
             log.error("audio route unstable — too many restarts; mic paused until the session or mic is restarted")
+            Flight.rec("audio", "circuit_open", [:])
             onStatus?(.failed("audio route unstable — toggle the mic to retry"))
         }
     }
@@ -283,6 +304,7 @@ final class AudioEngine: @unchecked Sendable {
             }
             guard !stale, silent, wanted, let route = routeAtStart else { return }
             log.warning("VoiceProcessingIO delivered \(buffers) buffers of digital silence; restarting on standard audio")
+            Flight.rec("audio", "aec.silence_watchdog", ["buffers": .of(buffers)])
             policy.recordAECFailure(route: route)
             teardownGraph()
             startPreferringAEC(retryDelays: [0.3, 1.0])
@@ -293,6 +315,7 @@ final class AudioEngine: @unchecked Sendable {
 
     func setMuted(_ value: Bool) {
         lock.withLock { muted = value } // the tap gate applies immediately
+        Flight.rec("audio", "mic.muted", ["muted": .bool(value)])
         lifecycle.async { [self] in
             guard let input = engine?.inputNode, input.isVoiceProcessingEnabled else { return }
             input.isVoiceProcessingInputMuted = value
@@ -346,6 +369,7 @@ final class AudioEngine: @unchecked Sendable {
         guard let player = lock.withLock({ self.player }) else { return }
         player.stop()
         lock.withLock { echoGate.flushed(at: Date()) }
+        Flight.rec("audio", "tts.flushed", [:])
         if isRunning { player.play() }
     }
 
@@ -378,11 +402,18 @@ final class AudioEngine: @unchecked Sendable {
         guard current else { return }
         if let echoEdge {
             log.notice("mic echo gate \(echoEdge ? "closed (TTS audible, no AEC)" : "released", privacy: .public)")
+            let now = Date()
+            let closedFor: Double? = lock.withLock {
+                defer { echoGateClosedAt = echoEdge ? now : nil }
+                return echoEdge ? nil : echoGateClosedAt.map { now.timeIntervalSince($0) }
+            }
+            Flight.rec("audio", echoEdge ? "echo_gate.closed" : "echo_gate.released", ["held_s": .of(closedFor)])
         }
         // While echo-gated the meter shows silence too, so our own voice never reads as the user speaking.
         onLocalLevel?(echoGated ? 0 : rms)
         if firstChunk {
             log.notice("mic streaming: first 0x01 chunk sent (in=\(buffer.format.sampleRate, privacy: .public)Hz → 16 kHz, rms=\(rms, privacy: .public))")
+            Flight.rec("audio", "mic.first_chunk", ["in_sample_rate": .of(buffer.format.sampleRate), "rms": .of(rms)])
         }
         for chunk in chunks { onMicChunk?(chunk, []) }
     }
