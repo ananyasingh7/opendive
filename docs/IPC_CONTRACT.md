@@ -1,6 +1,7 @@
 # OpenDive Local IPC & Wire Protocol Contract
 
 > **Owner:** Orchestrator (`handoffs/orchestrator.md`)
+> **Revision:** `1.4` (strictly backward-compatible with v1.0–v1.3)
 > **Consumers:** `daemon/` (Codex) and `app/` (Claude Code)
 > **Machine-Readable Schema:** [`docs/ipc-schema.v1.json`](ipc-schema.v1.json) (drift-tested by `daemon/tests/test_ipc_schema.py`)
 > **Rule:** Neither `daemon/` nor `app/` may break or unilaterally change this contract. If a change is needed, document the proposal in your `handoffs/*.md` file for the Orchestrator to reconcile across both sides.
@@ -19,9 +20,11 @@
    ```
 3. Once bound on `127.0.0.1`, the daemon prints **one line** to `stdout` and flushes:
    ```text
-   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1,"capabilities":["post_action_push","roi_capture","frame_timing","reactive_reflex","turn_outcomes","app_introspection","native_commands"]}
+   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1,"capabilities":["post_action_push","roi_capture","frame_timing","reactive_reflex","turn_outcomes","app_introspection","native_commands","hermes_bridge","mcp_broker"]}
    ```
-   *(Optional `capabilities` array is additive and backward-compatible with v1 peers.)*
+   *(Optional `capabilities` array is additive and backward-compatible with v1 peers. In v1.4, peers negotiate two optional capabilities during `hello` / `hello.ack` (equivalently `OPENDIVE_READY` / `session.start`):*
+   - *`"hermes_bridge"` — background Hermes job streaming, steer/cancel, gateway status, OpenRouter Decisions routing config, and app presence signals.*
+   - *`"mcp_broker"` — local `0600` Unix domain socket MCP broker allowing Hermes CLI/WebUI/cron to invoke OpenDive (`desktop_observe`, `desktop_annotate`, `desktop_run_goal`, `desktop_status`, `desktop_cancel`) with single input lease & `max_hops = 1`.)*
 4. `OpenDive.app` connects to:
    ```text
    ws://127.0.0.1:<port>/ws
@@ -106,10 +109,16 @@ AWAITING_CONFIRMATION
   "display": { "id": 1, "name": "Studio Display", "width": 2560, "height": 1440, "scale": 2.0 },
   "ptt_enabled": false,
   "tts_enabled": true,
-  "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex", "turn_outcomes", "app_introspection", "native_commands"]
+  "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex", "turn_outcomes", "app_introspection", "native_commands", "hermes_bridge", "mcp_broker"],
+  "hermes_enabled": true,
+  "hermes_url": "http://127.0.0.1:8642",
+  "decision_enabled": true,
+  "decision_model": "typesafe/jev-1.16",
+  "ambient_gate_enabled": true,
+  "listening_window_s": 45
 }
 ```
-*(Optional `capabilities`: Daemon only sends v1.1 extensions that App advertised in `session.start`.)*
+*(Optional `capabilities`: Daemon only sends v1.1/v1.3/v1.4 extensions that App advertised in `session.start`. Optional v1.4 fields and defaults: `hermes_enabled` (`true`), `hermes_url` (`"http://127.0.0.1:8642"`), `decision_enabled` (`true`), `decision_model` (`"typesafe/jev-1.16"`), `ambient_gate_enabled` (`true`), `listening_window_s` (`45`, `0` = disabled). v1.0–v1.3 clients omitting them remain 100% valid.)*
 
 #### `session.stop` / `session.pause` / `session.resume`
 ```json
@@ -229,10 +238,13 @@ Paired with binary channel `0x03`:
   "previous": "IDLE",
   "reason": "session_started",
   "message": null,
-  "needs_input": false
+  "needs_input": false,
+  "source": "user | hermes_cli | hermes_webui | hermes_cron | mcp",
+  "active_job_id": null,
+  "lockout_until_ms": null
 }
 ```
-*(Optional `message` and `needs_input` are additive and backward-compatible; when present, App surfaces `message` visibly even when TTS is muted.)*
+*(Optional `message` and `needs_input` are additive and backward-compatible; when present, App surfaces `message` visibly even when TTS is muted. Optional v1.4 fields: `source` (nullable origin enum; omitted/`null` means unspecified/legacy), `active_job_id` (`string | null`), and `lockout_until_ms` (`integer | null`, epoch ms for the 8 s post-stop lockout).)*
 
 #### `turn.outcome` (`turn_outcomes` capability)
 Emitted once at the end of every accepted user turn (guaranteed on every non-trivial termination path, including errors, action limits, loops, and clarifying questions):
@@ -246,9 +258,13 @@ Emitted once at the end of every accepted user turn (guaranteed on every non-tri
   "remaining": ["Two hands"],
   "retryable": true,
   "actions": 18,
-  "elapsed_ms": 14268
+  "elapsed_ms": 14268,
+  "route": "instant | screen_gui | hermes_background | hybrid_screen_to_hermes | steer_active_job | cancel_active_job | quick_answer | ambient_rejected | mcp_goal",
+  "job_id": null,
+  "source": "user | hermes_cli | hermes_webui | hermes_cron | mcp"
 }
 ```
+*(Optional v1.4 fields: `route`, `job_id` (`string | null`), and `source`. All three are optional/nullable so v1.0–v1.3 payloads remain 100% valid.)*
 
 #### `perception.request_frame`
 Daemon requests a fresh frame + AX snapshot immediately:
@@ -489,3 +505,155 @@ Runs on an isolated background worker in `OpenDive.app` only when explicitly req
   "error": null
 }
 ```
+
+---
+
+### 6.5 Hermes Bridge & Presence (`hermes_bridge` capability, v1.4)
+
+Additive messages keeping background Hermes jobs, gateway availability, and app presence signals decoupled from the foreground GUI loop. All fields outside each message's required list are optional so clients remain backward-compatible.
+
+#### `job.update` (Daemon → App)
+Streams lifecycle transitions and progress for background Hermes jobs:
+```json
+{
+  "job_id": "job-1",
+  "status": "queued | running | progress | steering | needs_input | completed | failed | cancelled",
+  "title": "Compare Thunderbolt 5 docks",
+  "origin_turn_id": null,
+  "detail": "Checking 140W charging specs",
+  "progress_pct": 45.0,
+  "summary": null,
+  "artifact_paths": [],
+  "can_steer": true,
+  "can_cancel": true,
+  "source": "opendive | hermes_cli | hermes_webui | hermes_cron",
+  "error": null,
+  "ts_ms": 1797280000000
+}
+```
+- **Required:** `job_id`, `status`, `title`.
+- **Optional:** `origin_turn_id` (`string | null`), `detail` (`string | null`), `progress_pct` (`number | null`, `0..100`), `summary` (`string | null`), `artifact_paths` (`string[]`, default `[]`), `can_steer` (`boolean`, default `true`), `can_cancel` (`boolean`, default `true`), `source` (nullable enum), `error` (`string | null`), `ts_ms` (`integer | null`).
+
+#### `job.cancel` (App → Daemon)
+Requests cancellation of a running or queued background job. Wait for a terminal `job.update` (`status: "cancelled" | "completed" | "failed"`) before displaying the job as finished:
+```json
+{
+  "job_id": "job-1",
+  "reason": "user_cancel"
+}
+```
+- **Required:** `job_id`. **Optional:** `reason` (`string | null`).
+
+#### `job.steer` (App → Daemon)
+Sends a follow-up instruction to an active, steerable job without starting a duplicate run:
+```json
+{
+  "job_id": "job-1",
+  "instruction": "Focus only on docks under $300 with 140W PD."
+}
+```
+- **Required:** `job_id`, `instruction`.
+
+#### `hermes.status` (Daemon → App)
+Reports local Hermes Runs API availability and MCP broker state:
+```json
+{
+  "available": true,
+  "url": "http://127.0.0.1:8642",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "mcp_active": true,
+  "rate_limited": false,
+  "detail": null,
+  "ts_ms": 1797280000000
+}
+```
+- **Required:** `available`. **Optional:** `url`, `model`, `mcp_active`, `rate_limited`, `detail`, `ts_ms`.
+
+#### `presence.update` (App → Daemon)
+Lightweight local presence signals used by the ambient speech gate and hands-free listening window (no audio or private content leaves the Mac):
+```json
+{
+  "screen_locked": false,
+  "display_asleep": false,
+  "other_mic_active": false,
+  "hid_idle_s": 12.4,
+  "listening_window_expired": false,
+  "ts_ms": 1797280000000
+}
+```
+- All fields optional (`screen_locked`, `display_asleep`, `other_mic_active`, `hid_idle_s` ≥ 0, `listening_window_expired`, `ts_ms`).
+
+---
+
+## 7. Local MCP Broker Unix Socket Contract (`mcp_broker` capability, v1.4)
+
+Allows local Hermes CLI, WebUI, or cron jobs (via the `opendive-mcp` stdio adapter) to observe, annotate, or execute bounded desktop goals through `opendive-daemon` without receiving the WebSocket bearer token or accessing macOS input directly.
+
+- **Transport:** Unix domain socket, **NDJSON** framing (one UTF-8 JSON object per line, `\n`-terminated).
+- **Default Path:** `~/Library/Application Support/OpenDive/mcp-broker.sock` (override via `OPENDIVE_MCP_SOCKET`).
+- **Permissions:** Socket mode **`0600`** (owner read/write only); parent directory created with user-only permissions when missing.
+
+### 7.1 Envelopes
+
+**Request:**
+```json
+{
+  "id": "<req_id>",
+  "method": "desktop_observe | desktop_annotate | desktop_run_goal | desktop_status | desktop_cancel",
+  "params": {},
+  "meta": {
+    "source": "hermes_cli | hermes_webui | hermes_cron | mcp",
+    "origin_chain": [],
+    "hop_count": 0
+  }
+}
+```
+
+**Response (success):**
+```json
+{
+  "id": "<req_id>",
+  "ok": true,
+  "result": {},
+  "error": null
+}
+```
+
+**Response (error):**
+```json
+{
+  "id": "<req_id>",
+  "ok": false,
+  "result": null,
+  "error": {
+    "code": "loop_guard_exceeded | lease_busy | app_disconnected | cancelled_by_user | lockout_active | invalid_params | timeout",
+    "message": "Human-readable explanation"
+  }
+}
+```
+
+### 7.2 Methods
+
+| Method | Params | Result | Notes |
+|---|---|---|---|
+| `desktop_observe` | `{"include_screenshot": false, "include_ocr": false}` | `{active_app, bundle_id, window_title, ax_summary, ocr_text?, screenshot_b64?, observation_id}` | Read-only; respects redaction & secure-field exclusion. |
+| `desktop_annotate` | `{"goal": "...", "instruction": "..."}` | `{status, summary, annotations_added}` | Guide-mode overlay annotation only (**zero clicking**). |
+| `desktop_run_goal` | `{"goal": "...", "timeout_s": 120}` | `{status, summary, actions_taken, outcome, cancelled_by_user}` | Acquires the single input lease, wakes the orb with visible Hermes-task status, runs autonomous OpenDive goal. |
+| `desktop_status` | `{}` | `{connected, state, mode, input_lease_owner, active_job_count, lockout_active}` | Read-only status snapshot; safe during lockout or busy lease. |
+| `desktop_cancel` | `{"reason": "mcp_cancel"}` | `{cancelled: true}` | Immediately aborts any active desktop goal and releases the lease. |
+
+### 7.3 Error Codes
+
+- `loop_guard_exceeded` — `meta.hop_count >= 1` or `"opendive"` is present in `meta.origin_chain` (strict `max_hops = 1`, zero recursive delegation).
+- `lease_busy` — another active foreground or MCP desktop goal already holds the single input lease.
+- `app_disconnected` — `OpenDive.app` is not connected to the daemon WebSocket.
+- `cancelled_by_user` — aborted by physical mouse/keyboard takeover, `Esc+Esc`, or explicit stop command (human always wins).
+- `lockout_active` — refused during the 8 s post-stop lockout window.
+- `invalid_params` — unknown method, malformed envelope, or missing/invalid parameter values.
+- `timeout` — goal or observation exceeded its timeout (`timeout_s` for `desktop_run_goal`).
+
+### 7.4 Safety Invariants
+
+1. **Single input owner:** Only `OpenDive.app` injects synthetic input; Hermes `cua-driver` is excluded from OpenDive-delegated runs.
+2. **Loop guard (`max_hops = 1`):** Delegations crossing from OpenDive → Hermes cannot bounce back into the MCP broker (and vice versa).
+3. **Human always wins:** `Esc+Esc`, stop button/voice stop, or physical mouse/keyboard takeover immediately aborts even autonomous cron/Hermes desktop goals, triggers the 8 s post-stop lockout on stop/`Esc+Esc`, and reports `cancelled_by_user`.

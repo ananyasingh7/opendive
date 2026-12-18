@@ -13,14 +13,15 @@ dependencies = [
 ]
 
 [project.scripts]
-opendive-daemon = "opendive_daemon.main:main"
+opendive-mcp = "opendive_daemon.mcp_server:main"
+opendive-daemon = "opendive_daemon.server:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.12"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pytest>=8", "anyio>=4", "ruff"]
+dev = ["pytest>=8", "anyio>=4", "ruff", "jsonschema"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

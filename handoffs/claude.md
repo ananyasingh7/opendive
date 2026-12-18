@@ -27,6 +27,8 @@
 ---
 
 ## Status Updates (Append Here As You Work)
+- **Status (v0.0.3 Batch 2 — standby link + Hermes key, 2026-12-18):** standby WebSocket serves MCP observe / annotate / run_goal from IDLE (short-lived capture, never the mic); optional Keychain `hermes_api_key` in the launch line; offline uv / HF flags only when everything is cached. **392/392** tests (379 + 13 new), 0 warnings (clean debug + release), signed release bundle verified. See "v0.0.3 Batch 2" at the end.
+- **Status (v0.0.3 Batch 1 — IPC v1.4 app side, 2026-12-18):** `hermes_bridge` / `mcp_broker` negotiated; background Hermes jobs drawer (steer / cancel / artifacts) + emerald/gold orb job ring; source pill and amber notices; autonomous MCP / cron wake with full takeover arming and the 8 s lockout; presence gates and 45 s listening window; macOS 27.3 permission copy; Hermes & presence Settings pane. **379/379** tests (338 existing + 41 new), 0 warnings (clean debug + release builds), signed release bundle verified. See "v0.0.3 Batch 1 — IPC v1.4" at the end.
 - **Status (v0.0.2, 2026-12-15):** floating pill replaced by the animated 3D wireframe orb; orb snap-back permanently fixed; voice responses (TTS) toggle + instant interrupt (click / Esc / toggle-off / voice barge-in) with v1.1 `tts_enabled` + `audio.interrupt`. 0 warnings (clean rebuild), **277/277** tests, signed release bundle. See "v0.0.2 — Orb, Snap-Back Fix, Voice Interrupt", "v0.0.2 Wave 2 — R3 Pre-Click Occlusion Guard" and "v0.0.2 Hotfix — A1 Off-Target Guard, A3 Wording" at the end.
 - **Status (v0.0.1):** `M1–M6 APP SIDE CODE-COMPLETE` + live-test UX/audio fixes + AirPods restart-loop fix + safety-gate removal / takeover fixes + focus_app/action-execution fixes + multi-monitor/ultrawide capture, AirPods echo gating and working-status UI (see below) — compiles with 0 warnings (clean rebuild), 240/240 unit tests pass (Final Live Verification, 2026-12-15), signed release bundle passes `--v11-integration` 23/23 against the real daemon, `--live-selftest` 30/30 and the full `--perf-bench` incl. all 5 reactive modes at 100 % (see the Final Live Verification Scoreboard at the end). IPC verified end-to-end against a contract stand-in daemon. Not yet run against the real `daemon/` (it did not exist at time of writing), and on-device TCC-gated paths still need a manual pass (see "Not yet verified on-device").
 - **Last Verified Command (2026-12-14, inside `app/`):**
@@ -1478,3 +1480,153 @@ Source: `/tmp/round2-freeform-forensics.md`.
 The executor publishes each glide or drag segment through `ExecutorHooks.syntheticPath`. Detection thresholds and Esc×2 are unchanged (tested).
 
 **Results.** `swift test` 338/338; clean build 0 warnings. After the all-clear: `./scripts/bundle.sh release` OK, `codesign --verify --strict` OK, Authority=Terminal Local Signing (build 22:57).
+
+
+---
+
+## v0.0.3 Batch 1 — IPC v1.4 (Hermes bridge, autonomous runs, presence) — 2026-12-18
+
+### Verification
+```text
+$ swift test                                   → Executed 379 tests, with 0 failures (338 existing + 41 new in V14HermesTests.swift)
+$ swift build --build-tests (clean scratch)    → Build complete, 0 warnings;  swift build -c release (clean) → 0 warnings
+$ ./scripts/bundle.sh release                  → build/OpenDive.app signed with "Terminal Local Signing"
+$ codesign --verify --strict build/OpenDive.app → valid on disk; satisfies its Designated Requirement
+```
+- `V14WireDaemonTests` ran against the **real in-progress v1.4 daemon**: `protocol.parse` (strict, `extra="forbid"`) accepted the app's `session.start` with every v1.4 field, `job.cancel`, `job.steer` and two `presence.update` shapes. Daemon-encoded `job.update` / `hermes.status` decode in Swift. The test skips itself on a pre-v1.4 daemon.
+- Previews (`--render-previews`) now include `hermes-orb`, `hermes-accents`, `hermes-jobs-drawer` and `hermes-settings`. I checked them visually.
+- **Not yet verified on-device:**
+  - a live autonomous MCP / cron run end to end;
+  - the screen-lock / display-sleep notifications;
+  - CoreAudio other-mic detection during a real call (Zoom / FaceTime);
+  - the earcons through real speakers.
+
+### What changed (all inside `app/`)
+**Core: pure, tested**
+- `IPC/MessagesV14.swift`:
+  - message types `job.update`, `job.cancel`, `job.steer`, `hermes.status`, `presence.update`;
+  - `Capability.hermesBridge` / `.mcpBroker`, `.core` (v1.1–v1.3), `.v14`; `all` is `core + v14`;
+  - enums `TaskSource`, `JobSource`, `JobStatus`, `TurnRoute`;
+  - payloads `JobUpdatePayload`, `JobCancelPayload`, `JobSteerPayload`, `HermesStatusPayload`, `PresenceUpdatePayload`, plus `…Message` typealiases using the brief's names;
+  - `HermesSessionOptions` (schema defaults, loopback-only URL validation) and `SessionStartPayload.make(...)`.
+  - Enum-valued wire fields stay raw strings with `…Value` accessors, so a future status or source still decodes.
+- `Messages.swift` / `MessagesV13.swift`: optional v1.4 fields on `SessionStartPayload` (6), `StateChangedPayload` (`source`, `active_job_id`, `lockout_until_ms`) and `TurnOutcomePayload` (`route`, `job_id`, `source`). Nil values are omitted on encode; legacy payloads still decode.
+- `Session/BackgroundJobStore.swift`:
+  - job lifecycle (queued → running/progress → steering → completed/failed/cancelled), keyed by `job_id` and independent of foreground state;
+  - out-of-order (`ts_ms`) and resurrect guards;
+  - cancel-requested stays "Cancelling…" until the terminal update;
+  - steer bookkeeping, `canSteer` / `canCancel`, 8 recent jobs kept, aggregate progress, one-line summary;
+  - `HermesHealthState`, and an optimistic or daemon-supplied 8 s lockout countdown.
+- `Audio/PresenceGatePolicy.swift`:
+  - listening window (15 / 45 / 120 s / Off), frozen while busy and reset on every accepted command;
+  - hard gates: screen locked, display asleep, other mic active;
+  - effects: `closeMic` / `reopenMic` / `report(presence.update)`.
+  - Only the call gate lifts by itself. Lock, sleep and window expiry wait for a wake: hotkey, hold Fn, orb click, typed command or unmute.
+  - Push-to-talk bypasses the window, and ambient gate off disables everything (classic always-on listening).
+- `Permissions/PermissionCopy.swift`: `ControlPermissionCopy`. On macOS ≥ 27.3 every surface names "Accessibility + System & App Protection Override".
+- `Overlay/OrbBehavior.swift`:
+  - `OrbSourceBadge`: "Hermes Task" / "Hermes Cron · Autonomous";
+  - `OrbAccents`: chips for taken-over (red), on a call, Hermes offline, OpenRouter busy, plus job ring data;
+  - `AutonomousRunPolicy`: wake from idle, running, orb visibility;
+  - `TakeoverArming`: during autonomous runs mouse, keyboard and kill are all armed in every state and mode; otherwise the v0.0.2 rules are unchanged.
+- `Safety/TakeoverDetector.swift`: new `keyboardTakeoverArmed`. A physical non-Esc, non-repeat keystroke outside OpenDive's own UI takes over, and Esc × 2 is still the kill.
+- `Audio/VoiceCaptionTracker.swift`: new `VoiceCaption.micPaused`, e.g. "Mic paused · ⌥⇧Space or hold Fn to talk" / "On a call — mic paused".
+
+**App**
+- `AppModel.swift`:
+  - stores the daemon's READY capabilities and sends v1.4 fields and messages **only when `hermes_bridge` was negotiated**;
+  - routes `job.update` / `hermes.status`;
+  - `cancelJob`, `steerJob`, `revealArtifact` (Finder reveal only: absolute existing paths, never opened or run), `clearCompletedJobs`;
+  - completion notice (soft chime, orb pulse, "Hermes finished · …");
+  - autonomous wake;
+  - lockout on any human stop of an autonomous run;
+  - presence wiring and periodic `hid_idle_s` (on each accepted command and every 10 s while listening);
+  - a `ControlPermissionCopy` hint at session start when Accessibility is missing.
+- `App/PresenceMonitor.swift`:
+  - `com.apple.screenIsLocked` / `…Unlocked` distributed notifications and `NSWorkspace.screensDidSleep` / `…Wake`;
+  - CoreAudio `kAudioHardwarePropertyProcessObjectList` + `kAudioProcessPropertyIsRunningInput`, polled every 2 s only while a hands-free session runs; excludes our PID and the Siri / dictation / Voice Control daemons;
+  - `CGEventSource.secondsSinceLastEventType(.combinedSessionState, kCGAnyInputEventType)`.
+- `Audio/Earcons.swift`: synthesized falling (mic paused), rising (resumed) and done-chime WAVs, played quietly through NSSound. No bundled audio.
+- **Orb:**
+  - `OrbView` draws the emerald → gold job ring: determinate arc or sweeping quarter arc, plus a count dot for 2+ jobs;
+  - a red takeover flash and faint red rim during the lockout;
+  - `OrbControls` adds an accent row (source pill + up to 2 chips) above captions and the Activity & Jobs toggle with a count badge;
+  - new `UI/JobsDrawer.swift`: rows with status, live progress bar, detail, "Steered …", inline Steer field, Cancel / "Cancelling…", artifact chips, Clear.
+- `OrbPanelController`:
+  - visibility now also covers autonomous runs and the lockout, so the orb shows even with the standby orb off;
+  - **still never calls `setFrame` on the orb panel outside drag / restore / lost-display rescue**, so wake and job updates cannot move it (tested via `OrbGeometry`).
+- **Settings:**
+  - `SettingsStore` adds `hermesEnabled`, `hermesURL` (loopback-validated), `decisionEnabled`, `decisionModel` (3 offered models), `ambientGateEnabled` and `listeningWindowSeconds` (snapped to 15 / 45 / 120 / 0), all read through `DefaultsValue` so CLI `-key value` overrides work;
+  - new **"Hermes & presence"** pane with live badges: Hermes Gateway (Online / rate-limited / Offline / Needs v1.4 daemon), opendive-mcp (from `hermes.status.mcp_active`, else a stat of the `0600` socket path; never opened), Single Input Lease = OpenDive only, `max_hops = 1`.
+- Menu bar: a Hermes jobs status row that opens the drawer, and a Permissions row tooltip with the OS-aware path.
+- `V11Integration` checks / advertises `Capability.core`.
+- One existing test (`IPCv11Tests.testSessionStartAdvertisesAllCapabilities`) now expects `all` to include the two v1.4 capabilities. This is intended: `session.start` still only carries them after negotiation.
+
+### Behaviour notes
+- **Autonomous wake from idle:**
+  - when `state.changed` arrives with `source ∈ {hermes_cli, hermes_webui, hermes_cron, mcp}` and no local session, the app shows the orb where the user left it, starts capture on the selected display, sends `config_update {display}` and flashes "<badge> · move the mouse or press Esc twice to take over";
+  - the **mic is never opened**;
+  - when the run ends (IDLE, or LISTENING with no source) the app returns to standby and shows the outcome message;
+  - starting a session by hand during the run adds the mic on top.
+- **Human always wins:**
+  - takeover / Esc × 2 / hotkey / Stop during an autonomous run sends the usual `user.override` / `session.stop`;
+  - the app shows "Taken over — returned to you" at once (local 8 s), and `lockout_until_ms` from the daemon replaces it.
+- **Listening window:** expiry stops capture (the orange dot goes away), plays the falling earcon and sends `presence.update {listening_window_expired: true}`. While the mic is paused, the hotkey wakes it instead of ending the session.
+
+### Proposals for the daemon / contract owners (not implemented outside `app/`)
+1. **`user.override.kind` has no keyboard value.** Keyboard takeover during autonomous runs is reported as `mouse_click` for now. Proposal: add `"keyboard"` to the enum.
+2. **`session.config_update` has no v1.4 fields**, so Settings changes to Hermes, Decisions, ambient gate or window apply at the next `session.start`, and the UI says so. Proposal: add the six optional keys to `Settings`.
+3. **End of an MCP goal that woke an idle app:** please send `state.changed → IDLE` with `source` set. The app also handles LISTENING with `source: null` as "run over".
+4. **`hid_idle_s` timing:** the app reports on each accepted command and every 10 s. If the ambient gate needs it at utterance *onset*, consider letting the daemon request a `presence.update`, or accept that it may be up to 10 s stale.
+
+
+---
+
+## v0.0.3 Batch 2 — Standby link for autonomous MCP + optional Hermes key — 2026-12-18
+
+### Verification
+```text
+$ swift test                                    → Executed 392 tests, with 0 failures (379 + 13 new in V14HermesTests.swift)
+$ clean swift build --build-tests / -c release  → 0 warnings / 0 warnings
+$ ./scripts/bundle.sh release                   → signed with "Terminal Local Signing"
+$ codesign --verify --strict build/OpenDive.app → valid on disk; satisfies its Designated Requirement
+```
+- **Live probe against the current daemon** (a scratch script, since deleted, standing in for the app's WebSocket):
+  - right after the socket connects in IDLE, `desktop_status` returns `connected: true, state: IDLE, lockout_active: false`;
+  - a standby `desktop_observe` makes the daemon send `introspect.request` + `perception.request_frame`.
+- `V14WireDaemonTests` now also runs `Launch.model_validate_json(...)` with `hermes_api_key`, and the daemon accepts it.
+
+### Finding: the brief's `hello` / `hello.ack` is not a wire message
+- Neither the schema nor the daemon has one, and an unknown message type closes the socket with 1007.
+- The current daemon instead registers the app with its MCP broker **when the socket opens** (`Session.open()`: standby capabilities `mcp_broker, app_introspection, turn_outcomes, hermes_bridge`).
+- The app already opened the WebSocket at `OPENDIVE_READY`, and stopping a session never closed it. So the "`connected: false` until ⌥⇧Space" symptom came from the daemon side, which Codex has since fixed.
+- I first built an app-side `session.start` → `session.stop` handshake, then **removed it**. On this daemon it is unnecessary, and its stop arms the 8 s v1.4 lockout, so every launch would have refused Hermes for 8 s.
+- **The real app-side gap was frames:** a standby observe asked for a frame while capture was off, the frame was dropped, and the request timed out. That is fixed below.
+
+### What changed (all inside `app/`)
+- `OpenDiveCore/Session/StandbyLink.swift` (pure, tested):
+  - link phases: disconnected / ready / unsupported (pre-v1.4);
+  - a **standby capture lease** for read-only observes: starts on `perception.request_frame` in IDLE and stops after 6 s without requests;
+  - autonomous **wake** from IDLE (`wakeOrb(source)`) and **settle** back (IDLE, or LISTENING without an autonomous source), with the link kept alive.
+  - `StandbyEffect` has no microphone case at all.
+- `OpenDiveCore/Session/StandbyLink.swift` also holds `DaemonLaunchEnvironment`:
+  - `HF_HUB_OFFLINE=1` only when Whisper and Kokoro have non-empty `snapshots/` in the HF cache (`HF_HUB_CACHE` / `HF_HOME` honoured);
+  - `UV_OFFLINE=1` only when `daemon/.venv/pyvenv.cfg` and `uv.lock` exist;
+  - values the user set are never overridden.
+  - `DaemonSupervisor`: if an offline-flagged launch exits before READY (missing cache or new deps), it immediately retries **online**.
+- `Handshake.stdinLine(token:openRouterAPIKey:hermesAPIKey:)`: adds `hermes_api_key` **only when non-empty**, so the line stays byte-identical for daemons whose `Launch` predates the field (`extra="forbid"`).
+- `KeychainStore`: Hermes key item (service `com.opendive.hermes`, account `api_key`, `AfterFirstUnlockThisDeviceOnly`); `loadHermesAPIKey()` falls back to `OPENDIVE_HERMES_API_KEY`.
+  - The key is never logged, never stored in UserDefaults, and `OPENDIVE_HERMES_API_KEY` is removed from the daemon's environment (stdin only).
+- `AppModel`:
+  - standby phase is published;
+  - `perception.request_frame` in IDLE starts the standby capture lease;
+  - `standby.stateChanged` drives the Batch 1 autonomous wake;
+  - `hermesKeyChanged()` restarts the daemon when idle (the key travels in the launch line), otherwise defers with a notice.
+- Settings › Hermes & presence:
+  - **"Local Hermes API Key (optional)"** masked field with Save / Clear; status shows "Saved in Keychain" / "From OPENDIVE_HERMES_API_KEY" / "Not set", never the key;
+  - a new **Standby link** badge (Connected / Disconnected / Needs v1.4 daemon).
+
+### Notes and proposals
+1. In standby the daemon's capabilities are deliberately narrow (no `native_commands` / `post_action_push` / `roi_capture`) until the person's `session.start`. A `desktop_run_goal` from standby therefore runs with the basic tool set. If wider tools are wanted, the daemon could adopt the READY-advertised set on open.
+2. The Hermes key is a launch-time secret, so changing it restarts the daemon when idle. A `session.config_update`-style live update would avoid the restart if Codex wants it.
+3. **Not yet verified on-device:** a real Hermes CLI → `opendive-mcp` → standby app run (observe, then run_goal) with the signed bundle.

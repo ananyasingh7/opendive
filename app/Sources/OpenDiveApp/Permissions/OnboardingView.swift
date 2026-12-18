@@ -52,8 +52,8 @@ struct OnboardingView: View {
                          detail: "ScreenCaptureKit stream · excludes OpenDive windows · RAM only") {
                     grantButton(permissions.screenRecording) { permissions.requestScreenRecording() }
                 }
-                CheckRow(icon: "accessibility", ok: permissions.accessibility, name: "Accessibility",
-                         detail: "AXUIElement grounding, CGEvent input, and physical mouse takeover") {
+                CheckRow(icon: "accessibility", ok: permissions.accessibility, name: ControlPermissionCopy().title,
+                         detail: ControlPermissionCopy().detail) {
                     grantButton(permissions.accessibility) { permissions.requestAccessibility() }
                 }
                 CheckRow(icon: "mic", ok: permissions.microphone == .granted, name: "Microphone (VoiceProcessingIO AEC)",

@@ -17,8 +17,10 @@ final class IPCv11Tests: XCTestCase {
         let start = SessionStartPayload(mode: .act, speed: .normal, display: DisplayDescriptor(id: 1, name: "D", width: 10, height: 10, scale: 1),
                                         pttEnabled: false, capabilities: Capability.all)
         let object = try json(start)
+        // v1.4 adds hermes_bridge / mcp_broker (sent only to a daemon that negotiated them: SessionStartPayload.make).
         XCTAssertEqual(object["capabilities"] as? [String], ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex",
-                                                             "turn_outcomes", "app_introspection", "native_commands"])
+                                                             "turn_outcomes", "app_introspection", "native_commands",
+                                                             "hermes_bridge", "mcp_broker"])
         // v1 peers: omitted when nil.
         let v1 = try json(SessionStartPayload(mode: .act, speed: .normal, display: DisplayDescriptor(id: 1, name: "D", width: 10, height: 10, scale: 1),
                                               pttEnabled: false))

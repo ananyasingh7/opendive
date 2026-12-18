@@ -150,3 +150,23 @@
     4. **Fix 54-action progress-gated budget checkpoints** on complex multi-part creative tasks (`freeform-clock`, `freeform-clock-time`).
     5. **General macOS prompt discipline:** `⌘⇧G` in Save sheets, checking active Drawing vs Selection tool before canvas drags, dismissing "What's New" popovers, visual verification before `task_complete`.
     6. **Rerun Live Benchmark Round 2** (Freeform Basic + Clocks + TextEdit + Finder + Calculator) and push `v0.0.3` once targets pass!
+
+
+---
+
+## v0.0.3 — Unified OpenDive ↔ Hermes Architecture Build (2026-12-18)
+
+- **Baseline checkpoint commit:** `cc13976` (verified IPC v1.3 + v0.0.3 docs & interactive mockups `mockups/hermes-v003.html`, `mockups/architecture-v003.html`).
+- **3-Agent Parallel Build (zero file overlap):**
+  - **Gemini Helium (`docs/`, `mcp_server.py`, `scripts/setup_hermes_bridge.py`, `handoffs/helium.md`):**
+    - Locked backward-compatible **IPC v1.4** (`hermes_bridge`, `mcp_broker`, `job.update`/`job.cancel`/`job.steer`/`hermes.status`/`presence.update`, `0600` Unix socket NDJSON contract).
+    - Built zero-dependency stdio MCP server `opendive-mcp` (`desktop_observe`, `desktop_annotate`, `desktop_run_goal`, `desktop_status`, `desktop_cancel`) + secret-free `scripts/setup_hermes_bridge.py` (`--status`, `--dry-run`, `--apply`) + E2E MCP/contract tests (`39/39` passing).
+  - **Codex Astra (`daemon/`, `handoffs/codex.md`):**
+    - Implemented `decisions.py` (OpenRouter `POST /api/v1/decisions` single-call router + ambient fail-closed gate, 400 ms timeout, deterministic fallback), `hermes_client.py` (Hermes Runs API + SSE + idempotency + 429 live-click priority + `/v1/toolsets` safety profile check), `mcp_broker.py` + `server.py` (`0600` Unix socket, single input lease, `max_hops=1`, 8 s lockout, takeover propagation), hybrid screen→Hermes→insert flow, mid-task `delegate_to_hermes`, ambient voice hygiene, and fresh Calculator/Save-As evidence checks.
+    - Verified `778 passed, 2 skipped`, `ruff check` + `ruff format` clean (88 files), `36/36` cross-app, `20/20` reactive, **0 B** added to first-turn requests when delegation unavailable, `instant.parse` 3.38 µs median.
+  - **Claude Opus (`app/`, `handoffs/claude.md`):**
+    - Implemented `MessagesV14.swift`, `BackgroundJobStore`, `PresenceGatePolicy` (45 s hands-free listening window, screen lock/sleep close, CoreAudio call-in-use auto-mute, HID idle), `ControlPermissionCopy` (macOS 27.3 `"System & App Protection Override"`), floating orb background-job states & expandable Steer/Cancel/artifact drawer (visually checked via rendered PNG previews), autonomous MCP wake + physical typing/mouse/`Esc+Esc` takeover, and unified Settings UI.
+    - Verified `379/379` `OpenDiveCoreTests`, 0 warnings in clean debug & release builds, signed `app/build/OpenDive.app` (`codesign --verify --strict` valid).
+- **Live Verification & Remaining User Steps:**
+  - Verified live packaged `opendive-daemon` (`OPENDIVE_READY` advertising v1.4 capabilities + `0600` `~/Library/Application Support/OpenDive/mcp-broker.sock`) ↔ real `opendive-mcp` stdio binary round-trip (`desktop_status` OK, socket cleaned on EOF).
+  - Newly signed `OpenDive.app` (PID 82556) launched; awaiting user click on macOS Keychain **"Always Allow"** prompt (`SecurityAgent`) and user confirmation to apply `scripts/setup_hermes_bridge.py --apply` + configure `API_SERVER_KEY` in `~/.hermes/.env` + keep `computer_use`/`opendive` out of Hermes's delegated API server profile.

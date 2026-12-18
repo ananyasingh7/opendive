@@ -48,6 +48,7 @@ enum PreviewRenderer {
         render(MenuPopoverView(model: model, openSettings: {}, openOnboarding: {}, close: {}), name: "menu", to: dir)
         render(TakeoverChipView(onResume: {}, onEnd: {}).background(Theme.stage), name: "takeover-chip", to: dir)
         render(overlaySample(), name: "overlay", to: dir)
+        renderHermes(to: dir)
         print("rendered previews to \(dir.path)")
         return true
     }
@@ -81,6 +82,44 @@ enum PreviewRenderer {
         }
         .padding(24)
         .background(Color.black)
+    }
+
+    /// v1.4: orb with the job ring + lockout, accent row, controls with the jobs drawer, Hermes settings pane, captions.
+    private static func renderHermes(to dir: URL) {
+        let settings = SettingsStore(defaults: UserDefaults(suiteName: "com.opendive.previews.hermes")!)
+        let model = AppModel(settings: settings)
+        model.seedPreviewContent()
+        model.seedHermesPreview()
+        let inputs: [(String, OrbFrameInput)] = [
+            ("1 job · 45%", OrbFrameInput(mood: .listening, level: 0.3, pulse: 0, hovering: false, activeJobs: 1, jobProgress: 0.45)),
+            ("2 jobs · sweep", OrbFrameInput(mood: .acting, level: 0, pulse: 0, hovering: false, activeJobs: 2, jobProgress: nil)),
+            ("taken over", OrbFrameInput(mood: .paused, level: 0, pulse: 0, hovering: false, lockout: true)),
+        ]
+        render(HStack(spacing: 18) {
+            ForEach(inputs.indices, id: \.self) { i in
+                VStack(spacing: 6) {
+                    Canvas { context, size in
+                        let animator = OrbAnimator()
+                        for k in 0...(i == 2 ? 12 : 90) { animator.step(now: Double(k) / 30, input: inputs[i].1) }
+                        context.scaleBy(x: 3, y: 3)
+                        OrbRenderer.draw(in: &context, size: CGSize(width: size.width / 3, height: size.height / 3), animator: animator)
+                    }
+                    .frame(width: OrbGeometry.panelSide * 3, height: OrbGeometry.panelSide * 3)
+                    Text(inputs[i].0).font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
+                }
+            }
+        }.padding(24).background(Color.black), name: "hermes-orb", to: dir)
+        render(VStack(spacing: 10) {
+            OrbAccentRow(accents: model.orbAccents)
+            OrbAccentRow(accents: OrbAccents(sourceBadge: "Hermes Task", chips: [.init(text: OrbAccents.hermesOfflineText, tone: .amber)]))
+            OrbAccentRow(accents: OrbAccents(chips: [.init(text: OrbAccents.takenOverText, tone: .red)]))
+            VoiceCaptionChip(caption: .micPaused(MicPauseReason.listeningWindow.caption), level: 0)
+            VoiceCaptionChip(caption: .micPaused(MicPauseReason.otherMicActive.caption), level: 0)
+        }.padding(24).background(Theme.stage), name: "hermes-accents", to: dir)
+        render(OrbControlsView(model: model, settings: settings, openSettings: {}).padding(24).background(Theme.stage),
+               name: "hermes-jobs-drawer", to: dir)
+        render(SettingsView(model: model, settings: settings, onHotkeyChange: { _ in }, onDone: {}, initialPane: .hermes),
+               name: "hermes-settings", to: dir)
     }
 
     private static func overlaySample() -> some View {

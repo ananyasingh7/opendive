@@ -14,6 +14,12 @@ struct OrbFrameInput {
     var hovering: Bool
     /// Voice responses are off: a small speaker-slash glyph sits on the rim so silence is never mistaken for a stall.
     var ttsMuted = false
+    /// v1.4: running background Hermes jobs (emerald/gold ring outside the sphere while > 0).
+    var activeJobs = 0
+    /// Mean job progress 0…1; nil = indeterminate (the ring's arc sweeps around instead).
+    var jobProgress: Double?
+    /// A human just took over an autonomous run (8 s lockout): one red flash ring, then a faint red rim.
+    var lockout = false
 }
 
 struct OrbRGB: Equatable {
@@ -99,6 +105,15 @@ final class OrbAnimator {
     private(set) var pulse = 0.0 // 1 → 0 after a reactive hit / action
     private(set) var hover = 0.0
     private(set) var ttsMuted = 0.0
+    /// 0…1 visibility of the background-job ring, its sweep angle, eased progress, and the job count.
+    private(set) var jobRing = 0.0
+    private(set) var jobSweep = 0.0
+    private(set) var jobProgress: Double?
+    private(set) var jobCount = 0
+    /// 1 → 0 red flash on takeover; `lockout` eases 0…1 while the lockout runs.
+    private(set) var takeoverFlash = 0.0
+    private(set) var lockout = 0.0
+    private var wasLockedOut = false
     private var lastTime: TimeInterval?
     private var lastPulseCount: Int?
 
@@ -118,6 +133,18 @@ final class OrbAnimator {
         pulse = max(0, pulse - dt * 2.6)
         hover += ((input.hovering ? 1 : 0) - hover) * (1 - exp(-dt * 10))
         ttsMuted += ((input.ttsMuted ? 1 : 0) - ttsMuted) * (1 - exp(-dt * 6))
+        jobRing += ((input.activeJobs > 0 ? 1 : 0) - jobRing) * (1 - exp(-dt * 4))
+        jobSweep += dt * 1.6
+        if input.activeJobs > 0 { jobCount = input.activeJobs }
+        if let target = input.jobProgress {
+            jobProgress = (jobProgress ?? target) + (target - (jobProgress ?? target)) * (1 - exp(-dt * 5))
+        } else if input.activeJobs > 0 {
+            jobProgress = nil
+        }
+        if input.lockout, !wasLockedOut { takeoverFlash = 1 }
+        wasLockedOut = input.lockout
+        takeoverFlash = max(0, takeoverFlash - dt * 1.4)
+        lockout += ((input.lockout ? 1 : 0) - lockout) * (1 - exp(-dt * 5))
     }
 }
 
@@ -268,6 +295,52 @@ enum OrbRenderer {
                 layer.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
                              with: .color(s.a.color(s.beacon * (0.25 + 0.45 * wave))), lineWidth: 2)
             }
+        }
+
+        // Background Hermes jobs: an emerald → gold ring just outside the sphere. Determinate progress fills the arc;
+        // indeterminate work sweeps a quarter arc around it. A count dot appears for 2+ jobs.
+        if a.jobRing > 0.01 {
+            let r = radius * 1.13
+            let ringRect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+            let emerald = OrbRGB(r: 0.06, g: 0.84, b: 0.55), gold = OrbRGB(r: 1.0, g: 0.76, b: 0.22)
+            context.stroke(Path(ellipseIn: ringRect), with: .color(emerald.color(0.14 * a.jobRing)), lineWidth: 2)
+            let start: Angle, end: Angle
+            if let progress = a.jobProgress {
+                start = .degrees(-90)
+                end = .degrees(-90 + 360 * max(0.04, min(1, progress)))
+            } else {
+                let head = a.jobSweep.truncatingRemainder(dividingBy: 2 * .pi)
+                start = .radians(head)
+                end = .radians(head + .pi / 2)
+            }
+            var arc = Path()
+            arc.addArc(center: c, radius: r, startAngle: start, endAngle: end, clockwise: false)
+            let shading = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [emerald.color(0.95 * a.jobRing), gold.color(0.95 * a.jobRing)]),
+                startPoint: CGPoint(x: c.x - r, y: c.y + r), endPoint: CGPoint(x: c.x + r, y: c.y - r))
+            context.drawLayer { layer in
+                layer.blendMode = .plusLighter
+                layer.addFilter(.blur(radius: 2))
+                layer.stroke(arc, with: shading, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+            }
+            context.stroke(arc, with: shading, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            if a.jobCount > 1 {
+                let dot = CGPoint(x: c.x + radius * 0.78, y: c.y - radius * 0.78)
+                context.fill(Path(ellipseIn: CGRect(x: dot.x - 6.5, y: dot.y - 6.5, width: 13, height: 13)),
+                             with: .color(emerald.mix(gold, 0.35).color(0.85 * a.jobRing)))
+                context.draw(Text("\(a.jobCount)").font(.system(size: 8, weight: .bold)).foregroundColor(.black.opacity(0.8)), at: dot)
+            }
+        }
+
+        // Takeover: a crisp red ring flashes out once, then a faint red rim holds for the lockout.
+        if a.takeoverFlash > 0.01 || a.lockout > 0.01 {
+            let red = OrbRGB(r: 1.0, g: 0.27, b: 0.30)
+            if a.takeoverFlash > 0.01 {
+                let r = radius * (1.02 + 0.4 * (1 - a.takeoverFlash))
+                context.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                               with: .color(red.color(0.85 * a.takeoverFlash)), lineWidth: 2.4)
+            }
+            context.stroke(Path(ellipseIn: disc.insetBy(dx: 0.5, dy: 0.5)), with: .color(red.color(0.45 * a.lockout)), lineWidth: 1.4)
         }
 
         // Voice responses off: a small speaker-slash badge on the lower-right rim.

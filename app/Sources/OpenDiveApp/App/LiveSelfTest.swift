@@ -92,7 +92,7 @@ enum LiveSelfTest {
         defer { try? (lines.joined(separator: "\n") + "\n").write(toFile: request.reportPath, atomically: true, encoding: .utf8) }
 
         guard AXIsProcessTrusted() else {
-            check(false, "Accessibility not granted to this OpenDive build")
+            check(false, "Accessibility not granted to this OpenDive build — \(ControlPermissionCopy().settingsPath)")
             return false
         }
         // Flight recorder on for the run (use `open --env OPENDIVE_LOG_DIR=<dir>` to keep it out of the real logs).

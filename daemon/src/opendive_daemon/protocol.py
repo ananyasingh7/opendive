@@ -1,4 +1,4 @@
-"""Version 1 with negotiated 1.3 extensions. Validate both directions at the socket boundary."""
+"""Version 1 with negotiated 1.4 extensions. Validate both directions at the socket boundary."""
 
 import struct
 import time
@@ -16,6 +16,8 @@ CAPABILITIES = [
     "turn_outcomes",
     "app_introspection",
     "native_commands",
+    "hermes_bridge",
+    "mcp_broker",
 ]
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 Mode = Literal["act", "guide"]
@@ -294,7 +296,77 @@ class IntrospectResult(Schema):
     error: str | None = None
 
 
-class TurnOutcome(Schema):
+TaskSource = Literal["user", "hermes_cli", "hermes_webui", "hermes_cron", "mcp"]
+DecisionRoute = Literal[
+    "screen_gui",
+    "hermes_background",
+    "hybrid_screen_to_hermes",
+    "steer_active_job",
+    "cancel_active_job",
+    "quick_answer",
+]
+TurnRoute = Literal["instant", DecisionRoute, "ambient_rejected", "mcp_goal"]
+
+
+class JobUpdate(Schema):
+    job_id: Name
+    status: Literal[
+        "queued",
+        "running",
+        "progress",
+        "steering",
+        "needs_input",
+        "completed",
+        "failed",
+        "cancelled",
+    ]
+    title: Name
+    origin_turn_id: str | None = None
+    detail: str | None = None
+    progress_pct: Annotated[float, Field(ge=0, le=100)] | None = None
+    summary: str | None = None
+    artifact_paths: list[str] = Field(
+        default_factory=list, json_schema_extra={"default": []}
+    )
+    can_steer: bool = True
+    can_cancel: bool = True
+    source: Literal["opendive", "hermes_cli", "hermes_webui", "hermes_cron"] | None = (
+        None
+    )
+    error: str | None = None
+    ts_ms: int | None = None
+
+
+class JobCancel(Schema):
+    job_id: Name
+    reason: str | None = None
+
+
+class JobSteer(Schema):
+    job_id: Name
+    instruction: Name
+
+
+class HermesStatus(Schema):
+    available: bool
+    url: str | None = None
+    model: str | None = None
+    mcp_active: bool | None = None
+    rate_limited: bool | None = None
+    detail: str | None = None
+    ts_ms: int | None = None
+
+
+class PresenceUpdate(Schema):
+    screen_locked: bool | None = None
+    display_asleep: bool | None = None
+    other_mic_active: bool | None = None
+    hid_idle_s: float | None = Field(None, ge=0)
+    listening_window_expired: bool | None = None
+    ts_ms: int | None = None
+
+
+class _V14TurnOutcome(Schema):
     turn_id: UID
     status: Literal[
         "completed",
@@ -327,9 +399,19 @@ class TurnOutcome(Schema):
     retryable: bool
     actions: int = Field(ge=0)
     elapsed_ms: int = Field(ge=0)
+    route: TurnRoute | None = None
+    job_id: str | None = None
+    source: TaskSource | None = None
 
+
+# v1.4 locked the definition key separately from its public schema title.
+TurnOutcome = _V14TurnOutcome
+TurnOutcome.__name__ = "TurnOutcome"
 
 Incoming = {
+    "job.cancel": JobCancel,
+    "job.steer": JobSteer,
+    "presence.update": PresenceUpdate,
     "introspect.result": IntrospectResult,
     "reactive.event": ReactiveEvent,
     "reactive.ended": ReactiveEnded,
@@ -342,6 +424,12 @@ Incoming = {
         ptt_enabled=bool,
         tts_enabled=(bool, True),
         capabilities=(list[str], []),
+        hermes_enabled=(bool, True),
+        hermes_url=(str, "http://127.0.0.1:8642"),
+        decision_enabled=(bool, True),
+        decision_model=(str, "typesafe/jev-1.16"),
+        ambient_gate_enabled=(bool, True),
+        listening_window_s=(Annotated[int, Field(ge=0)], 45),
     ),
     "session.stop": Reason,
     "session.pause": Reason,
@@ -419,6 +507,8 @@ Annotation = schema(
 )
 Outgoing = {
     "turn.outcome": TurnOutcome,
+    "job.update": JobUpdate,
+    "hermes.status": HermesStatus,
     "introspect.request": IntrospectRequest,
     "reactive.start": ReactiveStart,
     "reactive.cancel": schema(
@@ -434,6 +524,9 @@ Outgoing = {
         reason=str,
         message=(str | None, None),
         needs_input=(bool, False),
+        source=(TaskSource | None, None),
+        active_job_id=(str | None, None),
+        lockout_until_ms=(int | None, None),
     ),
     "perception.request_frame": schema(
         "Capture",

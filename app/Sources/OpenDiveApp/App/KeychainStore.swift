@@ -1,5 +1,5 @@
-// ABOUTME: macOS Keychain storage for the OpenRouter API key (service com.opendive.openrouter, account api_key).
-// ABOUTME: Falls back to the OPENROUTER_API_KEY environment variable for CLI dev runs; never logs the secret.
+// ABOUTME: macOS Keychain storage for the OpenRouter API key (com.opendive.openrouter) and the optional local Hermes
+// ABOUTME: gateway key (com.opendive.hermes). Env fallbacks for CLI dev runs; secrets are never logged or put in defaults.
 
 import Foundation
 import Security
@@ -58,6 +58,55 @@ enum KeychainStore {
 
     static func deleteAPIKey() throws {
         let status = SecItemDelete(baseQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.unexpectedStatus(status) }
+    }
+
+    // MARK: Local Hermes gateway key (optional)
+
+    /// Hermes' `API_SERVER_KEY` for the loopback Runs API. Same item shape as the OpenRouter key, separate service.
+    static let hermesService = "com.opendive.hermes"
+
+    private static var hermesQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: hermesService,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    /// Keychain value, else `OPENDIVE_HERMES_API_KEY`, else nil.
+    static func loadHermesAPIKey() -> String? {
+        if let stored = storedHermesAPIKey() { return stored }
+        let env = ProcessInfo.processInfo.environment["OPENDIVE_HERMES_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (env?.isEmpty == false) ? env : nil
+    }
+
+    /// Only the Keychain item (Settings shows "Saved in Keychain" vs "Not set").
+    static func storedHermesAPIKey() -> String? {
+        var query = hermesQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,
+              let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
+        return key
+    }
+
+    static func saveHermesAPIKey(_ key: String) throws {
+        let data = Data(key.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        var status = SecItemUpdate(hermesQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = hermesQuery
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecAttrLabel as String] = "OpenDive local Hermes API key"
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+    }
+
+    static func deleteHermesAPIKey() throws {
+        let status = SecItemDelete(hermesQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.unexpectedStatus(status) }
     }
 

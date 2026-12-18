@@ -34,6 +34,10 @@ struct OrbControlsView: View {
                 Spacer(minLength: 0)
             }
             controlsRow
+            if model.jobsOpen {
+                JobsDrawer(model: model)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
             if model.drawerOpen {
                 transcript
                     .transition(.opacity.combined(with: .move(edge: .top)))
@@ -45,6 +49,7 @@ struct OrbControlsView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.hairlineStrong, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .animation(Theme.ease, value: model.drawerOpen)
+        .animation(Theme.ease, value: model.jobsOpen)
         .preferredColorScheme(.dark)
         .onAppear { inputFocused = true }
     }
@@ -57,6 +62,7 @@ struct OrbControlsView: View {
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
             Spacer(minLength: 4)
+            JobsIcon(count: model.jobs.activeCount, active: model.jobsOpen) { model.jobsOpen.toggle() }
             SmallIcon(systemName: "text.bubble", active: model.drawerOpen, help: "Transcript") { model.drawerOpen.toggle() }
             SmallIcon(systemName: "gearshape", active: false, help: "Settings") {
                 model.controlsOpen = false
@@ -262,12 +268,16 @@ private struct SmallIcon: View {
     }
 }
 
-/// The whisper pill beside the orb: brief notices take precedence over the live voice caption.
+/// The whisper pill beside the orb: v1.4 accents (source pill, notice chips) above brief notices / the live caption.
 struct OrbCaptionView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Group {
+        VStack(spacing: 6) {
+            if !model.orbAccents.isEmpty {
+                OrbAccentRow(accents: model.orbAccents)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
             if let notice = model.notice {
                 Text(notice)
                     .font(.system(size: 12))
@@ -284,8 +294,69 @@ struct OrbCaptionView: View {
             }
         }
         .padding(6) // shadow room; the panel is sized to fit
+        .animation(Theme.ease, value: model.orbAccents)
         .preferredColorScheme(.dark)
     }
 
-    static func isVisible(_ model: AppModel) -> Bool { model.notice != nil || model.voiceCaption.isVisible }
+    static func isVisible(_ model: AppModel) -> Bool {
+        model.notice != nil || model.voiceCaption.isVisible || !model.orbAccents.isEmpty
+    }
+}
+
+/// "Hermes Task" / "Hermes Cron · Autonomous" source pill plus up to two amber / red notice chips.
+struct OrbAccentRow: View {
+    let accents: OrbAccents
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let badge = accents.sourceBadge { HermesSourcePill(text: badge) }
+            ForEach(Array(accents.chips.prefix(2).enumerated()), id: \.offset) { _, chip in NoticeChip(chip: chip) }
+        }
+        .fixedSize()
+    }
+}
+
+struct HermesSourcePill: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Theme.ok).frame(width: 6, height: 6).shadow(color: Theme.ok.opacity(0.9), radius: 3)
+            Text(text).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.textPrimary)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(Capsule().fill(Theme.chromeSolid))
+        .overlay(Capsule().strokeBorder(LinearGradient(colors: [Theme.ok, Theme.hermesGold], startPoint: .leading, endPoint: .trailing)
+                                            .opacity(0.75), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 8, y: 4)
+        .accessibilityLabel(text)
+    }
+}
+
+struct NoticeChip: View {
+    let chip: OrbAccents.Chip
+
+    private var colors: (fill: Color, text: Color, symbol: String) {
+        switch chip.tone {
+        case .amber: return (Theme.guideSoft, Theme.guideText, chip.text.hasPrefix("On a call") ? "phone.fill" : "exclamationmark.circle")
+        case .red: return (Theme.dangerSoft, Theme.dangerText, "hand.raised.fill")
+        case .emerald: return (Theme.okSoft, Theme.ok, "checkmark.circle")
+        }
+    }
+
+    var body: some View {
+        let c = colors
+        HStack(spacing: 5) {
+            Image(systemName: c.symbol).font(.system(size: 10, weight: .semibold))
+            Text(chip.text).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+        }
+        .foregroundStyle(c.text)
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(ZStack { Capsule().fill(Theme.chromeSolid); Capsule().fill(c.fill) })
+        .overlay(Capsule().strokeBorder(c.text.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 8, y: 4)
+        .accessibilityLabel(chip.text)
+    }
 }

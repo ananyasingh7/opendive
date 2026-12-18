@@ -31,6 +31,14 @@ struct MenuPopoverView: View {
                 model.toggleSession(trigger: .menu)
             }
             VoiceMenuRows(model: model, settings: model.settings)
+            if let jobs = model.jobs.latestStatusSummary {
+                MenuRow(title: jobs, trailing: model.jobs.activeCount > 0
+                            ? AnyView(Circle().fill(Theme.hermesGold).frame(width: 6, height: 6)) : nil) {
+                    close()
+                    model.jobsOpen = true
+                    model.controlsOpen = true
+                }
+            }
             MenuRow(title: "Switch Act / Guide mode",
                     trailing: AnyView(Text(model.mode == .act ? "Act" : "Guide").font(.system(size: 11)).foregroundStyle(Theme.textMuted))) {
                 model.setMode(model.mode == .act ? .guide : .act)
@@ -44,6 +52,7 @@ struct MenuPopoverView: View {
                 close()
                 openOnboarding()
             }
+            .help(ControlPermissionCopy().settingsPath)
             separator
             MenuRow(title: "Quit OpenDive", trailing: AnyView(Keycap(text: "⌘ Q"))) {
                 NSApp.terminate(nil)

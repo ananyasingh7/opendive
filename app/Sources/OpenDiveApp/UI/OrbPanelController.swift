@@ -157,8 +157,10 @@ final class OrbPanelController: NSObject {
         let hover = self.hover
         let input: () -> OrbFrameInput = { [weak model] in
             guard let model else { return OrbFrameInput(mood: .idle, level: 0, pulse: 0, hovering: false) }
+            let accents = model.orbAccents
             return OrbFrameInput(mood: model.orbMood, level: model.orbAudioLevel(), pulse: model.orbPulse, hovering: hover.hovering,
-                                 ttsMuted: !model.settings.ttsEnabled)
+                                 ttsMuted: !model.settings.ttsEnabled, activeJobs: accents.activeJobs,
+                                 jobProgress: accents.jobProgress, lockout: model.jobs.lockoutUntilMs != nil)
         }
         orbInput = input
         orbHost = NSHostingView(rootView: OrbView(input: input))
@@ -198,6 +200,16 @@ final class OrbPanelController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _ in self?.updateVisibility() }
             .store(in: &cancellables)
+        // Autonomous runs / takeover lockout may need the orb while the standby orb is hidden. Visibility only:
+        // nothing here touches the orb's frame, so a wake never moves it from where the user dragged it.
+        model.$orbAccents.map { _ in () }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                if self.orbShouldShow != self.orbPanel.isVisible { self.updateVisibility() }
+                self.refreshCaption()
+            }
+            .store(in: &cancellables)
 
         // Attachments only: none of these ever touch the orb panel's frame.
         Publishers.Merge(model.$voiceCaption.map { _ in () }, model.$notice.map { _ in () })
@@ -224,7 +236,10 @@ final class OrbPanelController: NSObject {
             .store(in: &cancellables)
     }
 
-    private var orbShouldShow: Bool { model.sessionState.isActive || settings.showOrbWhenIdle }
+    private var orbShouldShow: Bool {
+        AutonomousRunPolicy.orbVisible(sessionActive: model.sessionState.isActive, showWhenIdle: settings.showOrbWhenIdle,
+                                       autonomousActive: model.orbNeedsAttention)
+    }
 
     private func updateVisibility() {
         if orbShouldShow {

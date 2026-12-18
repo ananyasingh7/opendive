@@ -26,6 +26,12 @@ from .protocol import (
 Risk = SkipJsonSchema[Literal["low", "medium", "high"]]
 
 
+class Delegate(Schema):
+    task: Name
+    include_screen_text: bool = False
+    wait_for_result: bool = True
+
+
 class Inspect(Schema):
     x1: Coord
     y1: Coord
@@ -480,6 +486,7 @@ def validation_hint(exc):
 
 
 DESCRIPTIONS = {
+    "delegate_to_hermes": "Delegate background research or file work. Never desktop control.",
     "discover_commands": "Find menus and shortcuts",
     "inspect_ui": "Inspect controls and actions",
     "read_screen_text": "Read visible text locally",
@@ -560,6 +567,8 @@ def catalog(guide, capabilities=frozenset(), *, pixels=False):
         if name in {"speak", "task_complete"}
         or guide == (name.startswith("annotate_") or name == "clear_annotations")
     }
+    if "delegate_to_hermes" in capabilities and not guide:
+        available["delegate_to_hermes"] = Delegate
     if "app_introspection" in capabilities:
         available.update({k: v[0] for k, v in DISCOVERY.items()})
     if not guide and "native_commands" in capabilities:

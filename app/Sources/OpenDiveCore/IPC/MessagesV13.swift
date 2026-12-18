@@ -26,15 +26,24 @@ public struct TurnOutcomePayload: Codable, Equatable, Sendable {
     public var retryable: Bool
     public var actions: Int
     public var elapsedMs: Int
+    /// v1.4: router lane (`TurnRoute` raw value), the background job it spawned/steered, and who started the turn.
+    public var route: String?
+    public var jobId: String?
+    public var source: String?
 
     enum CodingKeys: String, CodingKey {
         case turnId = "turn_id"
-        case status, code, message, completed, remaining, retryable, actions
+        case status, code, message, completed, remaining, retryable, actions, route, source
         case elapsedMs = "elapsed_ms"
+        case jobId = "job_id"
     }
 
     public init(turnId: String, status: String, code: String, message: String, completed: [String] = [],
-                remaining: [String] = [], retryable: Bool = false, actions: Int = 0, elapsedMs: Int = 0) {
+                remaining: [String] = [], retryable: Bool = false, actions: Int = 0, elapsedMs: Int = 0,
+                route: String? = nil, jobId: String? = nil, source: String? = nil) {
+        self.route = route
+        self.jobId = jobId
+        self.source = source
         self.turnId = turnId
         self.status = status
         self.code = code
@@ -57,6 +66,9 @@ public struct TurnOutcomePayload: Codable, Equatable, Sendable {
         retryable = try c.decodeIfPresent(Bool.self, forKey: .retryable) ?? false
         actions = try c.decodeIfPresent(Int.self, forKey: .actions) ?? 0
         elapsedMs = try c.decodeIfPresent(Int.self, forKey: .elapsedMs) ?? 0
+        route = try c.decodeIfPresent(String.self, forKey: .route)
+        jobId = try c.decodeIfPresent(String.self, forKey: .jobId)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
     }
 
     public var statusValue: Status? { Status(rawValue: status) }

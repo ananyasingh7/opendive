@@ -10,6 +10,7 @@ struct SettingsView: View {
     enum Pane: String, CaseIterable, Identifiable {
         case model = "Model & routing"
         case voice = "Local voice"
+        case hermes = "Hermes & presence"
         case privacy = "Privacy & safety"
         case shortcuts = "Shortcuts & display"
         var id: String { rawValue }
@@ -21,7 +22,17 @@ struct SettingsView: View {
     var onDone: () -> Void
     var onResetOrb: () -> Void = {}
 
-    @State private var pane: Pane = .model
+    @State private var pane: Pane
+
+    init(model: AppModel, settings: SettingsStore, onHotkeyChange: @escaping (HotkeySpec) -> Void, onDone: @escaping () -> Void,
+         onResetOrb: @escaping () -> Void = {}, initialPane: Pane = .model) {
+        self.model = model
+        self.settings = settings
+        self.onHotkeyChange = onHotkeyChange
+        self.onDone = onDone
+        self.onResetOrb = onResetOrb
+        _pane = State(initialValue: initialPane)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -68,6 +79,7 @@ struct SettingsView: View {
                         switch pane {
                         case .model: ModelPane(model: model, settings: settings)
                         case .voice: VoicePane(model: model, settings: settings)
+                        case .hermes: HermesPane(model: model, settings: settings)
                         case .privacy: PrivacyPane(model: model, settings: settings)
                         case .shortcuts: ShortcutsPane(model: model, settings: settings, onHotkeyChange: onHotkeyChange, onResetOrb: onResetOrb)
                         }
@@ -226,6 +238,192 @@ private struct VoicePane: View {
             }
         }
     }
+}
+
+private struct HermesPane: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var settings: SettingsStore
+    @State private var urlDraft = ""
+    @State private var urlError: String?
+    @State private var hermesKeyDraft = ""
+    @State private var hermesKeyStatus = HermesPane.keyStatus()
+
+    var body: some View {
+        statusStrip
+            .padding(.bottom, 14)
+        Divider().overlay(Theme.hairline).padding(.bottom, 14)
+        SettingRow(label: "Hermes background jobs", help: "Research and long tasks run in Hermes while you keep using your Mac · steer or cancel from the orb") {
+            GraphiteToggle(isOn: Binding(get: { settings.hermesEnabled }, set: { settings.hermesEnabled = $0 }))
+        }
+        SettingRow(label: "Hermes gateway", help: urlError ?? "Local Runs API (loopback only) · \(Self.nextSession)") {
+            TextField("", text: $urlDraft)
+                .graphiteField()
+                .frame(width: 220)
+                .onSubmit(commitURL)
+                .onAppear { urlDraft = settings.hermesURL }
+                .disabled(!settings.hermesEnabled)
+        }
+        SettingRow(label: "Local Hermes API Key (optional)",
+                   help: "Hermes' API_SERVER_KEY for the loopback gateway · macOS Keychain (com.opendive.hermes) · \(hermesKeyStatus)") {
+            HStack(spacing: 6) {
+                SecureField("API_SERVER_KEY", text: $hermesKeyDraft).graphiteField().frame(width: 150).onSubmit(saveHermesKey)
+                Button("Save", action: saveHermesKey).buttonStyle(.graphite)
+                    .disabled(hermesKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if KeychainStore.storedHermesAPIKey() != nil {
+                    Button("Clear", action: clearHermesKey).buttonStyle(.graphite(.ghost))
+                }
+            }
+        }
+        SettingRow(label: "OpenRouter Decisions routing", help: "Picks instant / screen / Hermes / hybrid per command · \(Self.nextSession)") {
+            GraphiteToggle(isOn: Binding(get: { settings.decisionEnabled }, set: { settings.decisionEnabled = $0 }))
+        }
+        SettingRow(label: "Decision model", help: "Small routing model; screen control never waits on Hermes") {
+            Picker("", selection: Binding(get: { settings.decisionModel }, set: { settings.decisionModel = $0 })) {
+                ForEach(decisionModels, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .frame(width: 250)
+            .disabled(!settings.decisionEnabled)
+        }
+        SettingRow(label: "Ambient speech gate", help: "Ignores speech not meant for OpenDive; pauses the mic on lock, display sleep and calls") {
+            GraphiteToggle(isOn: Binding(get: { settings.ambientGateEnabled }, set: { settings.ambientGateEnabled = $0 }))
+        }
+        SettingRow(label: "Hands-free listening window", help: "Mic pauses after this long without a command · \(settings.hotkey.displayString) or hold Fn to talk again", last: true) {
+            Picker("", selection: Binding(get: { settings.listeningWindowSeconds }, set: { settings.listeningWindowSeconds = $0 })) {
+                ForEach(PresenceGatePolicy.windowOptions, id: \.self) { Text(Self.windowLabel($0)).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 230)
+            .disabled(!settings.ambientGateEnabled || settings.pttEnabled)
+        }
+    }
+
+    private static let nextSession = "applies at next session start"
+
+    /// Never shows the key itself, only where it comes from.
+    static func keyStatus() -> String {
+        if KeychainStore.storedHermesAPIKey() != nil { return "Saved in Keychain" }
+        if KeychainStore.loadHermesAPIKey() != nil { return "From OPENDIVE_HERMES_API_KEY" }
+        return "Not set"
+    }
+
+    private func saveHermesKey() {
+        let key = hermesKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        do {
+            try KeychainStore.saveHermesAPIKey(key)
+            hermesKeyDraft = ""
+            hermesKeyStatus = Self.keyStatus()
+            model.hermesKeyChanged()
+        } catch {
+            hermesKeyStatus = error.localizedDescription
+        }
+    }
+
+    private func clearHermesKey() {
+        do {
+            try KeychainStore.deleteHermesAPIKey()
+            hermesKeyStatus = Self.keyStatus()
+            model.hermesKeyChanged()
+        } catch {
+            hermesKeyStatus = error.localizedDescription
+        }
+    }
+
+    static func windowLabel(_ seconds: Int) -> String {
+        switch seconds {
+        case 0: return "Off"
+        case 120: return "2 min"
+        default: return "\(seconds) s"
+        }
+    }
+
+    /// Stored value first if the user (or a CLI override) picked one outside the list.
+    private var decisionModels: [String] {
+        SettingsStore.decisionModels.contains(settings.decisionModel)
+            ? SettingsStore.decisionModels : [settings.decisionModel] + SettingsStore.decisionModels
+    }
+
+    private var statusStrip: some View {
+        let hermes = model.jobs.hermes
+        let gateway: (String, StatusBadge.Tone) = !model.hermesBridge ? ("Needs v1.4 daemon", .muted)
+            : !settings.hermesEnabled ? ("Off", .muted)
+            : hermes.available == true ? (hermes.rateLimited ? "Online · rate-limited" : "Online", hermes.rateLimited ? .amber : .ok)
+            : hermes.available == false ? ("Offline", .amber) : ("Checking…", .muted)
+        let mcp: (String, StatusBadge.Tone) = (hermes.mcpActive ?? MCPSocket.exists()) ? ("Listening", .ok) : ("Not running", .muted)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                StatusBadge(label: "Hermes Gateway", value: gateway.0, tone: gateway.1)
+                StatusBadge(label: "opendive-mcp", value: mcp.0, tone: mcp.1)
+            }
+            HStack(spacing: 8) {
+                StatusBadge(label: "Standby link", value: standbyLabel.0, tone: standbyLabel.1)
+                StatusBadge(label: "Single Input Lease", value: "OpenDive only", tone: .ok)
+                StatusBadge(label: "Loop guard", value: "max_hops = 1", tone: .ok)
+            }
+            if let detail = hermes.detail, hermes.available == false {
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(Theme.textMuted)
+            }
+            Text("Esc × 2, a physical mouse move or typing always stops Hermes / cron desktop runs; OpenDive then refuses new desktop goals for 8 s.")
+                .font(.system(size: 11.5)).foregroundStyle(Theme.textMuted).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var standbyLabel: (String, StatusBadge.Tone) {
+        switch model.standbyPhase {
+        case .ready: return ("Connected", .ok)
+        case .unsupported: return ("Needs v1.4 daemon", .muted)
+        case .disconnected: return ("Disconnected", .amber)
+        }
+    }
+
+    private func commitURL() {
+        if let url = HermesSessionOptions.loopbackURL(urlDraft) {
+            settings.hermesURL = url
+            urlError = nil
+        } else {
+            urlError = "Must be http(s)://127.0.0.1 or localhost — kept \(settings.hermesURL)"
+            urlDraft = settings.hermesURL
+        }
+    }
+}
+
+/// Small label · value capsule used for live status in Settings.
+struct StatusBadge: View {
+    enum Tone { case ok, amber, muted }
+    let label: String
+    let value: String
+    let tone: Tone
+
+    var body: some View {
+        let color: Color = switch tone {
+        case .ok: Theme.ok
+        case .amber: Theme.guideText
+        case .muted: Theme.textMuted
+        }
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label).foregroundStyle(Theme.textSecondary)
+            Text(value).foregroundStyle(Theme.textPrimary).fontWeight(.medium)
+        }
+        .font(.system(size: 11.5))
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(Capsule().fill(Theme.surface0))
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+        .fixedSize()
+    }
+}
+
+/// The local MCP broker socket (contract §7): presence only, never opened by the app.
+enum MCPSocket {
+    static var path: String {
+        if let override = ProcessInfo.processInfo.environment["OPENDIVE_MCP_SOCKET"], !override.isEmpty { return override }
+        return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/OpenDive/mcp-broker.sock")
+    }
+
+    static func exists() -> Bool { FileManager.default.fileExists(atPath: path) }
 }
 
 private struct PrivacyPane: View {

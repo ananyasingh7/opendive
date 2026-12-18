@@ -148,11 +148,12 @@ def test_swift_codable_round_trip():
         )["payload"]
         # Swift omits nil optionals during re-encoding.
         payloads["start"]["action"].pop("keys")
-    # These two independent types are used by state/overlay payloads elsewhere
+    # These independent types are used by state/overlay payloads elsewhere
     # in Messages.swift. The action definitions themselves are compiled unchanged.
     harness = """
 import Foundation
 public typealias SessionState = String
+public enum MessageType {}
 public typealias JSONValue = String
 struct Commands: Codable {
     let batches: [ActionExecutePayload]
@@ -178,6 +179,7 @@ FileHandle.standardOutput.write(try JSONEncoder().encode(commands))
                 "-module-cache-path",
                 str(work / "modules"),
                 str(MESSAGES),
+                *map(str, sorted(MESSAGES.parent.glob("MessagesV1[34].swift"))),
                 *(["-D", "V11", str(extensions)] if has_extensions else []),
                 str(main),
                 "-o",

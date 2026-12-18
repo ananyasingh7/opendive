@@ -145,7 +145,10 @@ async def test_guide_read_redaction_and_stale_targets():
     s = await session()
     try:
         await emit(
-            s, "session.start", **(START | {"mode": "guide"}), capabilities=CAPABILITIES
+            s,
+            "session.start",
+            **(START | {"mode": "guide"}),
+            capabilities=CAPABILITIES[:7],
         )
         s.observed = frame()
         s.frame = (s.observed, b"frame")
@@ -220,7 +223,7 @@ async def test_inspection_requires_a_decision_before_input():
     )
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:])
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:7])
         await s.utterance("Insert a shape from the menu")
         task = s.task
         await capture(s, 1)
@@ -240,7 +243,7 @@ async def test_inspection_requires_a_decision_before_input():
 async def test_masked_targets_and_disabled_menu_fail_closed():
     s = await session()
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
         s.observed = frame(
             redacted_regions=[
                 {"reason": "secure_field", "bounds": [800, 400, 900, 450]}

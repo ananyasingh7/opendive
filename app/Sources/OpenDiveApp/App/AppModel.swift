@@ -56,11 +56,32 @@ final class AppModel: ObservableObject {
     @Published private(set) var hotkeyConflicts: [HotkeyConflict] = []
     /// The default hotkey (⌥ ⇧ + Space) clashes with nothing on this Mac, so the warning can offer a one-click switch.
     @Published private(set) var defaultHotkeyIsFree = true
+    // v1.4 Hermes bridge / presence.
+    /// Background Hermes jobs, gateway health and the post-stop lockout (independent of foreground screen state).
+    @Published private(set) var jobs = BackgroundJobStore()
+    /// Source pill, notice chips and the job ring around the orb.
+    @Published private(set) var orbAccents = OrbAccents()
+    /// Origin of the run on screen when it was not started by the person at this Mac (Hermes CLI / WebUI / cron / MCP).
+    @Published private(set) var autonomousSource: TaskSource?
+    /// Why the hands-free mic is paused by a presence gate, nil when it is not.
+    @Published private(set) var micPause: MicPauseReason?
+    /// The Activity & Jobs section of the orb controls is expanded.
+    @Published var jobsOpen = false
+    /// Standby control link to the daemon (negotiated while idle so Hermes / MCP can reach OpenDive).
+    @Published private(set) var standbyPhase: StandbyLink.Phase = .disconnected
+    /// The daemon's `OPENDIVE_READY` capabilities (nil until it is ready).
+    @Published private(set) var daemonCapabilities: [String]?
     /// Registers the global hotkey with the system (set by AppDelegate); returns the Carbon status.
     var registerHotkey: ((HotkeySpec) -> OSStatus)?
 
     /// OpenDive's voice is audible right now (published flag or the audio engine's live view, whichever is fresher).
     var isSpeakingNow: Bool { assistantSpeaking || audio.isPlayingTTS }
+
+    /// The daemon negotiated v1.4: v1.4 fields and messages may be sent.
+    var hermesBridge: Bool { Capability.hermesBridgeNegotiated(daemon: daemonCapabilities) }
+
+    /// An autonomous Hermes / MCP desktop run is in progress (every physical-input takeover path is armed).
+    var autonomousActive: Bool { AutonomousRunPolicy.isRunning(state: sessionState, source: autonomousSource) }
 
     var orbMood: OrbMood {
         OrbMood.resolve(state: sessionState, speaking: assistantSpeaking, reflexActive: reflexActive,
@@ -99,6 +120,12 @@ final class AppModel: ObservableObject {
     private let audio = AudioEngine()
     private lazy var overlay = OverlayController(model: overlayModel)
     private let takeoverChip = TakeoverChipController()
+    private let presenceMonitor = PresenceMonitor()
+    private var presence = PresenceGatePolicy()
+    /// The local session exists only because an autonomous run woke an idle app (capture on, mic never opened).
+    private var autonomousWokeFromIdle = false
+    private var lastHIDReportAt = Date.distantPast
+    private var standby = StandbyLink() { didSet { if standbyPhase != standby.phase { standbyPhase = standby.phase } } }
 
     private var pendingStart = false
     /// Last non-empty assistant text of the current turn (reset by the user's next utterance): a turn-end explanation.
@@ -142,6 +169,7 @@ final class AppModel: ObservableObject {
         wireCapture()
         wireReactive()
         wireHUD()
+        wirePresence()
         audio.setTTSEnabled(settings.ttsEnabled)
         audio.setVoiceBargeIn(enabled: settings.voiceBargeIn)
         settings.$blocklist
@@ -154,6 +182,9 @@ final class AppModel: ObservableObject {
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.refreshDisplays() }
             .store(in: &cancellables)
+        settings.$hermesEnabled.removeDuplicates()
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.refreshAccents() } }
+            .store(in: &cancellables)
     }
 
     // MARK: App lifecycle
@@ -161,6 +192,7 @@ final class AppModel: ObservableObject {
     func launch() {
         overlay.rebuild()
         supervisor.apiKeyProvider = { KeychainStore.loadAPIKey() }
+        supervisor.hermesKeyProvider = { KeychainStore.loadHermesAPIKey() }
         supervisor.daemonDirectoryOverride = { [weak self] in self?.settings.daemonDirectory ?? "" }
         supervisor.start()
         installTapIfPossible()
@@ -183,11 +215,25 @@ final class AppModel: ObservableObject {
 
     /// Hotkey / menu / dock: start if idle, end if active (SPEC §7.1).
     func toggleSession(trigger: SessionTrigger) {
+        // Mic paused by the listening window / lock: the hotkey is "I'm back, listen", not "end the session".
+        if sessionState.isActive, let pause = micPause, !pause.reopensAutomatically, !autonomousWokeFromIdle {
+            wakeMic(via: trigger.rawValue)
+            return
+        }
         // The wire reason stays "user_hotkey" for every toggle (IPC contract unchanged); the flight log has the trigger.
         sessionState.isActive ? stopSession(reason: "user_hotkey", trigger: trigger) : startSession(trigger: trigger)
     }
 
     func startSession(trigger: SessionTrigger) {
+        standby.userSessionStarted()
+        if sessionState.isActive, autonomousWokeFromIdle {
+            // The orb is up for a Hermes / MCP run: the person's own session starts on top of it (mic included).
+            autonomousWokeFromIdle = false
+            beginPresence()
+            startAudio()
+            if client.isConnected, let display = selectedDisplay { sendSessionStart(display: display) }
+            return
+        }
         guard !sessionState.isActive else { return }
         refreshDisplays()
         if !displayPinnedByUser, let front = DisplayCatalog.frontmostWindow(),
@@ -214,7 +260,9 @@ final class AppModel: ObservableObject {
         overlay.rebuild()
 
         restartPerception(on: display)
+        beginPresence()
         startAudio()
+        if !AXIsProcessTrusted() { flash(ControlPermissionCopy().missingHint) }
 
         if client.isConnected {
             sendSessionStart(display: display)
@@ -229,9 +277,9 @@ final class AppModel: ObservableObject {
     private func sendSessionStart(display: DisplayInfo) {
         pendingStart = false
         client.send(MessageType.sessionConfigUpdate, settings.configPayload(apiKey: KeychainStore.loadAPIKey()))
-        client.send(MessageType.sessionStart, SessionStartPayload(mode: mode, speed: speed, display: display.descriptor,
-                                                                  pttEnabled: settings.pttEnabled, ttsEnabled: settings.ttsEnabled,
-                                                                  capabilities: Capability.all))
+        client.send(MessageType.sessionStart, SessionStartPayload.make(
+            mode: mode, speed: speed, display: display.descriptor, pttEnabled: settings.pttEnabled,
+            ttsEnabled: settings.ttsEnabled, daemonCapabilities: daemonCapabilities, hermes: settings.hermesSessionOptions))
     }
 
     /// - Parameter trigger: what really toggled the session off (the wire `reason` stays `user_hotkey` for every toggle).
@@ -240,6 +288,8 @@ final class AppModel: ObservableObject {
         log.notice("session stop requested: reason=\(reason, privacy: .public) trigger=\(trigger?.rawValue ?? "-", privacy: .public) from state=\(self.sessionState.rawValue, privacy: .public)")
         Flight.rec("session", "stop", ["reason": .string(reason), "trigger": .of(trigger?.rawValue),
                                        "from_state": .string(sessionState.rawValue), "notify_daemon": .bool(notifyDaemon)])
+        // Any human stop of an autonomous Hermes / MCP run shows the 8 s lockout at once (Esc × 2 already noted it).
+        if reason != "app_quit" { noteHumanTookOver(kind: reason) }
         executor.abortCurrentBatch()
         reactive.abort(reason == "esc_esc" ? .escEsc : .sessionStop)
         audio.stopPlayback()
@@ -282,6 +332,13 @@ final class AppModel: ObservableObject {
         currentActivity = nil
         frameGeometry = nil
         followCandidate = nil
+        autonomousWokeFromIdle = false
+        autonomousSource = nil
+        presence.sessionEnded()
+        presenceMonitor.setMicPolling(false)
+        captionTracker.micPaused = nil
+        micPause = nil
+        refreshAccents()
     }
 
     /// Pill pause button: pause when running, resume when paused.
@@ -341,6 +398,10 @@ final class AppModel: ObservableObject {
 
     /// A plain click on the orb: stop talking if speaking, otherwise show / hide the controls.
     func orbClicked() {
+        if sessionState.isActive, let pause = micPause, !pause.reopensAutomatically, !isSpeakingNow {
+            wakeMic(via: "orb")
+            return
+        }
         let speaking = isSpeakingNow
         Flight.rec("orb", "click", ["speaking": .bool(speaking), "state": .string(sessionState.rawValue)])
         switch OrbClickPolicy.intent(speaking: speaking) {
@@ -384,7 +445,9 @@ final class AppModel: ObservableObject {
         audio.setMuted(micMuted)
         captionTracker.muted = micMuted
         // Unmuting retries audio if it stopped (e.g. the restart circuit breaker opened on an unstable route).
-        if !micMuted, sessionState.isActive, !audio.isRunning { startAudio() }
+        if !micMuted, sessionState.isActive, !audio.isRunning {
+            if let pause = micPause, !pause.reopensAutomatically { wakeMic(via: "unmute") } else { startAudio() }
+        }
         refreshCaption()
         client.send(MessageType.sessionConfigUpdate, SessionConfigUpdatePayload(micMuted: micMuted))
     }
@@ -396,6 +459,8 @@ final class AppModel: ObservableObject {
         if voiceCaption.isTurnEndNotice { dismissTurnEnd(via: "typed_command") }
         // A typed command while paused is an implicit Resume (mirrors voice auto-resume).
         if sessionState == .pausedUserTakeover { resume(reason: "text_command") }
+        presence.commandAccepted(at: Date())
+        if let pause = micPause, !pause.reopensAutomatically, !autonomousWokeFromIdle { wakeMic(via: "typed_command") }
         client.send(MessageType.userTextInput, UserTextInputPayload(text: text))
     }
 
@@ -476,12 +541,13 @@ final class AppModel: ObservableObject {
         }
         updateOwnUIRects()
         if state == .idle, previous.isActive { teardownLocalSession() }
+        presence.setBusy(presenceBusy, at: Date())
         refreshCaption()
     }
 
     private func updateTapArming() {
-        tap.setArming(mouseTakeover: (sessionState.armsMouseTakeover || reactiveArmed) && mode == .act,
-                      kill: sessionState.isActive || reactiveArmed)
+        let arming = TakeoverArming.resolve(state: sessionState, mode: mode, reflexActive: reactiveArmed, autonomous: autonomousActive)
+        tap.setArming(mouseTakeover: arming.mouse, kill: arming.kill, keyboardTakeover: arming.keyboard)
     }
 
     private func flash(_ message: String) {
@@ -506,6 +572,9 @@ final class AppModel: ObservableObject {
                 Flight.rec("daemon", "failed", ["reason": .string(reason)])
             case .ready(let info):
                 self.daemonStatus = "Ready"
+                self.daemonCapabilities = info.capabilities
+                Flight.rec("daemon", "capabilities", ["capabilities": .of(info.capabilities ?? []),
+                                                      "hermes_bridge": .bool(self.hermesBridge)])
                 self.client.connect(info: info, token: self.supervisor.token)
             }
         }
@@ -520,9 +589,16 @@ final class AppModel: ObservableObject {
                 self.daemonStatus = "Connected"
                 self.pushSettingsToDaemon(includeAPIKey: true)
                 self.client.send(MessageType.modelsStatusRequest, EmptyPayload())
-                if (self.pendingStart || self.sessionState.isActive), let display = self.selectedDisplay {
+                let userSession = self.pendingStart || self.sessionState.isActive
+                if userSession, let display = self.selectedDisplay {
                     self.sendSessionStart(display: display)
                 }
+                // Standby: the open socket is the link Hermes / MCP reach OpenDive through (no mic, no capture). The
+                // daemon registers it with its MCP broker on connect; nothing else is sent until the person starts.
+                self.standby.connected(daemonCapabilities: self.daemonCapabilities)
+                Flight.rec("standby", "link", ["phase": .string(self.standby.phase.rawValue), "user_session": .bool(userSession)])
+            } else if state == .disconnected {
+                self.applyStandby(self.standby.disconnected())
             }
         }
         client.onHeartbeatLost = { [weak self] in
@@ -557,12 +633,40 @@ final class AppModel: ObservableObject {
             switch type {
             case MessageType.stateChanged:
                 let p = try EnvelopeCodec.payload(StateChangedPayload.self, from: text)
+                let standbyEffects = standby.stateChanged(p, localState: sessionState)
                 let turnEnded = [.thinking, .acting, .guiding].contains(sessionState) && p.state == .listening
+                let wake = standbyEffects.contains { if case .wakeOrb = $0 { return true } else { return false } }
+                noteRunSource(p)
+                if autonomousWokeFromIdle, p.state == .listening, autonomousSource == nil {
+                    // The run that woke an idle app is over and the person never started a session: back to standby.
+                    Flight.rec("autonomous", "ended", ["reason": .of(p.reason)])
+                    // The caption hides with the session, so the run's result goes to the orb's notice instead.
+                    let summary = pendingOutcome?.outcome.message ?? p.message
+                    pendingOutcome = nil
+                    applyLocalState(.idle)
+                    if let summary, !summary.isEmpty { flash(summary) }
+                    return
+                }
                 applyLocalState(p.state) // IDLE triggers local teardown inside applyLocalState
+                if wake { wakeForAutonomousRun(source: p.sourceValue) }
                 if turnEnded { explainTurnEnd(p) }
+
+            case MessageType.jobUpdate:
+                applyJobUpdate(try EnvelopeCodec.payload(JobUpdatePayload.self, from: text))
+
+            case MessageType.hermesStatus:
+                let p = try EnvelopeCodec.payload(HermesStatusPayload.self, from: text)
+                let wasAvailable = jobs.hermes.available
+                jobs.apply(p)
+                Flight.rec("hermes", "status", ["available": .bool(p.available), "mcp_active": .of(p.mcpActive),
+                                                "rate_limited": .of(p.rateLimited), "detail": .of(p.detail)])
+                if wasAvailable == false, p.available, settings.hermesEnabled { flash("Hermes back online") }
+                refreshAccents()
 
             case MessageType.perceptionRequestFrame:
                 let p = try EnvelopeCodec.payload(RequestFramePayload.self, from: text)
+                // Read-only observe in standby (MCP desktop_observe): short-lived capture, never the mic.
+                applyStandby(standby.frameRequested(at: Date(), sessionActive: sessionState.isActive || autonomousWokeFromIdle))
                 let roi = NormalizedROI(p.roi).flatMap { $0.isFull ? nil : $0 }
                 let trigger: FrameTrigger = roi != nil || p.reason == "roi" ? .roi : (p.reason == "post_action" ? .postAction : .onDemand)
                 var request = FrameRequest(trigger: trigger, maxEdge: p.maxEdge, quality: p.quality)
@@ -654,6 +758,9 @@ final class AppModel: ObservableObject {
         if let telemetryUpdate = p.telemetry { telemetry.merge(telemetryUpdate) }
         switch p.role {
         case .user:
+            // An accepted command: the listening window restarts, and the daemon gets a fresh HID-idle reading.
+            presence.commandAccepted(at: Date())
+            reportHIDIdle(force: true)
             turnAssistantEntryId = nil
             pinnedTurnEnd = nil // a new turn: the last stop reason is no longer current
         case .assistant where p.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false:
@@ -882,7 +989,10 @@ final class AppModel: ObservableObject {
             let aborted = self.executor.abortCurrentBatch()
             self.client.send(MessageType.userOverride, UserOverridePayload(kind: kind, abortedBatchId: aborted?.batchId,
                                                                            lastCompletedIndex: aborted?.lastCompletedIndex))
-            Task { @MainActor in self.applyLocalState(.pausedUserTakeover) }
+            Task { @MainActor in
+                self.noteHumanTookOver(kind: kind.rawValue)
+                self.applyLocalState(.pausedUserTakeover)
+            }
         }
         tap.onEmergencyKill = { [weak self] in
             guard let self else { return }
@@ -891,7 +1001,10 @@ final class AppModel: ObservableObject {
             self.audio.stopPlayback()
             self.client.send(MessageType.userOverride, UserOverridePayload(kind: .escEsc, abortedBatchId: aborted?.batchId,
                                                                            lastCompletedIndex: aborted?.lastCompletedIndex))
-            Task { @MainActor in self.stopSession(reason: "esc_esc") }
+            Task { @MainActor in
+                self.noteHumanTookOver(kind: OverrideKind.escEsc.rawValue)
+                self.stopSession(reason: "esc_esc")
+            }
         }
         // A single physical Esc while OpenDive is talking silences it (Esc × 2 still ends the session).
         tap.onEscape = { [weak self] in
@@ -905,6 +1018,12 @@ final class AppModel: ObservableObject {
         tap.onPushToTalk = { [weak self] down in
             guard let self else { return }
             Task { @MainActor in
+                // Hands-free with the mic paused by the listening window / lock: holding Fn brings it back.
+                if down, !self.settings.pttEnabled, self.sessionState.isActive, let pause = self.micPause,
+                   !pause.reopensAutomatically, !self.autonomousWokeFromIdle {
+                    self.wakeMic(via: "fn")
+                    return
+                }
                 guard self.settings.pttEnabled, self.sessionState.isActive else { return }
                 self.audio.setPushToTalkActive(down)
                 self.client.send(MessageType.sessionConfigUpdate, SessionConfigUpdatePayload(pttActive: down))
@@ -1007,6 +1126,7 @@ final class AppModel: ObservableObject {
                 self.refreshCaption()
                 self.updateOwnUIRects() // the pill moves/resizes (drawer, caption, grip drag)
                 self.followFrontmostDisplayIfIdle()
+                self.presenceTick()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1015,6 +1135,8 @@ final class AppModel: ObservableObject {
 
     private func startAudio() {
         startCaptionTimer()
+        // A presence gate holds the mic closed; it reopens through `wakeMic` / the gate lifting.
+        guard micPause == nil, !autonomousWokeFromIdle else { return }
         captionTracker.muted = micMuted
         captionTracker.models = modelsStatus
         guard PermissionCenter.microphoneStatus() == .granted else {
@@ -1261,3 +1383,330 @@ extension AppModel {
     }
 }
 #endif
+
+// MARK: - v1.4 Hermes bridge: background jobs, autonomous runs, takeover lockout
+
+extension AppModel {
+    /// Something the person should see even with the standby orb hidden: an autonomous run or its post-stop lockout.
+    var orbNeedsAttention: Bool { autonomousActive || jobs.lockoutUntilMs != nil }
+
+    /// `state.changed.source` / `lockout_until_ms`: remember who is driving and any lockout, before the state applies.
+    fileprivate func noteRunSource(_ p: StateChangedPayload) {
+        if p.source != nil {
+            let source = p.sourceValue
+            autonomousSource = source?.isAutonomous == true ? source : nil
+        } else if p.state == .listening || p.state == .idle || p.state == .pausedUserTakeover {
+            autonomousSource = nil
+        }
+        if let until = p.lockoutUntilMs {
+            jobs.noteLockout(untilMs: until)
+            scheduleLockoutExpiry()
+        }
+        if p.source != nil || p.activeJobId != nil {
+            Flight.rec("autonomous", "state", ["state": .string(p.state.rawValue), "source": .of(p.source),
+                                               "active_job_id": .of(p.activeJobId), "lockout_until_ms": .of(p.lockoutUntilMs.map(Int.init))])
+        }
+        refreshAccents()
+    }
+
+    /// An autonomous run reached an idle app: show the orb where the user left it, start capture for the daemon's
+    /// frames, arm every takeover path. Never opens the microphone.
+    fileprivate func wakeForAutonomousRun(source: TaskSource?) {
+        autonomousWokeFromIdle = true
+        guard let display = selectedDisplay else { return }
+        frameGeometry = nil
+        overlayModel.setDisplay(display)
+        overlay.rebuild()
+        restartPerception(on: display)
+        startCaptionTimer()
+        client.send(MessageType.sessionConfigUpdate, SessionConfigUpdatePayload(display: display.descriptor))
+        let badge = OrbSourceBadge.label(for: source) ?? "Hermes Task"
+        log.notice("autonomous wake: source=\(source?.rawValue ?? "-", privacy: .public) display=\(display.id, privacy: .public)")
+        Flight.rec("autonomous", "wake", ["source": .of(source?.rawValue), "display_id": .of(display.id)])
+        flash("\(badge) · move the mouse or press Esc twice to take over")
+        updateTapArming()
+        refreshAccents()
+    }
+
+    /// A physical takeover / Esc × 2: during an autonomous run the 8 s lockout shows at once ("Taken over — returned to
+    /// you"); the daemon's `lockout_until_ms` replaces it when it arrives.
+    fileprivate func noteHumanTookOver(kind: String) {
+        guard autonomousActive else { return }
+        Flight.rec("autonomous", "taken_over", ["kind": .string(kind), "source": .of(autonomousSource?.rawValue)])
+        jobs.beginLocalLockout(nowMs: Date().epochMs)
+        autonomousSource = nil
+        scheduleLockoutExpiry()
+        refreshAccents()
+    }
+
+    private func scheduleLockoutExpiry() {
+        guard let until = jobs.lockoutUntilMs else { return }
+        let delay = max(0.05, Double(until - Date().epochMs) / 1000 + 0.05)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshAccents() }
+    }
+
+    fileprivate func applyJobUpdate(_ p: JobUpdatePayload) {
+        let transition = jobs.apply(p)
+        Flight.rec("job", "update", ["job_id": .string(p.jobId), "status": .string(p.status), "title": .string(p.title),
+                                     "progress_pct": .of(p.progressPct), "source": .of(p.source), "error": .of(p.error),
+                                     "artifacts": .of(p.artifactPaths.count), "transition": .string(String(describing: transition))])
+        switch transition {
+        case .started:
+            flash("Hermes started · \(p.title)")
+        case .finished(.completed):
+            Earcons.play(.jobDone)
+            orbPulse &+= 1
+            flash("Hermes finished · \(p.title)")
+        case .finished(.failed):
+            flash("Hermes job failed · \(p.title)")
+        case .finished(.cancelled):
+            flash("Cancelled · \(p.title)")
+        case .updated where p.statusValue == .needsInput:
+            jobsOpen = true
+            flash("Hermes needs your input · \(p.title)")
+        default:
+            break
+        }
+        refreshAccents()
+    }
+
+    /// Drawer Cancel: sends `job.cancel`; the row shows "Cancelling…" until the terminal `job.update` arrives.
+    func cancelJob(_ jobId: String) {
+        guard hermesBridge, client.isConnected else {
+            flash("Hermes bridge unavailable — the daemon is not connected")
+            return
+        }
+        guard jobs.markCancelRequested(jobId) else { return }
+        Flight.rec("job", "cancel", ["job_id": .string(jobId)])
+        client.send(MessageType.jobCancel, JobCancelPayload(jobId: jobId, reason: "user_cancel"))
+    }
+
+    /// Drawer Steer: sends `job.steer` to the running job (never a duplicate run). Returns false when not sent.
+    @discardableResult
+    func steerJob(_ jobId: String, instruction: String) -> Bool {
+        guard hermesBridge, client.isConnected else {
+            flash("Hermes bridge unavailable — the daemon is not connected")
+            return false
+        }
+        let text = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard jobs.noteSteer(jobId, instruction: text) else { return false }
+        Flight.rec("job", "steer", ["job_id": .string(jobId), "chars": .of(text.count)])
+        client.send(MessageType.jobSteer, JobSteerPayload(jobId: jobId, instruction: text))
+        return true
+    }
+
+    func clearCompletedJobs() {
+        jobs.clearCompleted()
+        refreshAccents()
+    }
+
+    /// Artifact chip: reveal (never open or run) the file in Finder. Only absolute, existing paths.
+    func revealArtifact(_ path: String) {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return }
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            flash("File not found · \(url.lastPathComponent)")
+            return
+        }
+        Flight.rec("job", "reveal_artifact", ["name": .string(url.lastPathComponent)])
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    /// Recomputes the orb's source pill / chips / job ring (cheap; called on every relevant change and the 5 Hz tick).
+    func refreshAccents() {
+        let now = Date().epochMs
+        if let until = jobs.lockoutUntilMs, until <= now { jobs.expireLockout(nowMs: now) }
+        let accents = OrbAccents.resolve(
+            autonomousSource: autonomousActive ? autonomousSource : nil, hermesEnabled: settings.hermesEnabled && hermesBridge,
+            hermes: jobs.hermes, lockoutRemainingS: jobs.lockoutRemainingS(nowMs: now), micPause: micPause,
+            activeJobs: jobs.activeCount, jobProgress: jobs.aggregateProgress)
+        if accents != orbAccents { orbAccents = accents }
+    }
+}
+
+// MARK: - Presence gates + listening window
+
+extension AppModel {
+    /// The listening window is frozen while OpenDive works, an autonomous run drives the desktop, or it is talking.
+    fileprivate var presenceBusy: Bool { isWorking || sessionState == .guiding || autonomousActive || assistantSpeaking }
+
+    fileprivate func wirePresence() {
+        presence = PresenceGatePolicy(windowSeconds: settings.listeningWindowSeconds, ambientGateEnabled: settings.ambientGateEnabled,
+                                      pttEnabled: settings.pttEnabled)
+        presenceMonitor.onScreenLocked = { [weak self] locked in
+            guard let self else { return }
+            self.applyPresence(self.presence.setScreenLocked(locked, at: Date()))
+        }
+        presenceMonitor.onDisplayAsleep = { [weak self] asleep in
+            guard let self else { return }
+            self.applyPresence(self.presence.setDisplayAsleep(asleep, at: Date()))
+        }
+        presenceMonitor.onOtherMicActive = { [weak self] active in
+            guard let self else { return }
+            self.applyPresence(self.presence.setOtherMicActive(active, at: Date()))
+        }
+        presenceMonitor.start()
+        Publishers.Merge3(settings.$listeningWindowSeconds.map { _ in () }, settings.$ambientGateEnabled.map { _ in () },
+                          settings.$pttEnabled.map { _ in () })
+            .dropFirst(3)
+            .sink { [weak self] in DispatchQueue.main.async { self?.presenceSettingsChanged() } }
+            .store(in: &cancellables)
+    }
+
+    private func presenceSettingsChanged() {
+        let before = presence.pauseReason
+        presence.windowSeconds = settings.listeningWindowSeconds
+        presence.ambientGateEnabled = settings.ambientGateEnabled
+        presence.pttEnabled = settings.pttEnabled
+        if sessionState.isActive, !autonomousWokeFromIdle { presenceMonitor.setMicPolling(settings.ambientGateEnabled) }
+        applyPresence(before != nil && presence.pauseReason == nil ? [.reopenMic] : [])
+    }
+
+    /// Session start (by the person): fresh window, mic-user polling, an initial HID-idle reading for the daemon.
+    fileprivate func beginPresence() {
+        presence.windowSeconds = settings.listeningWindowSeconds
+        presence.ambientGateEnabled = settings.ambientGateEnabled
+        presence.pttEnabled = settings.pttEnabled
+        applyPresence(presence.sessionStarted(at: Date()))
+        presenceMonitor.setMicPolling(settings.ambientGateEnabled)
+        reportHIDIdle(force: true)
+    }
+
+    /// Hotkey / Fn / orb / typed command while the window or a lock paused the mic.
+    fileprivate func wakeMic(via source: String) {
+        Flight.rec("presence", "wake", ["via": .string(source), "reason": .of(micPause?.rawValue)])
+        applyPresence(presence.wake(at: Date()))
+    }
+
+    fileprivate func applyPresence(_ effects: [PresenceEffect]) {
+        let reason = presence.pauseReason
+        if reason != micPause { micPause = reason }
+        captionTracker.micPaused = reason?.caption
+        for effect in effects {
+            switch effect {
+            case .closeMic(let why):
+                log.notice("hands-free mic paused: \(why.rawValue, privacy: .public)")
+                Flight.rec("presence", "mic_paused", ["reason": .string(why.rawValue)])
+                audio.stop()
+                if why == .listeningWindow { Earcons.play(.micPaused) }
+            case .reopenMic:
+                guard sessionState.isActive, !autonomousWokeFromIdle, micPause == nil else { continue }
+                log.notice("hands-free mic resumed")
+                Flight.rec("presence", "mic_resumed", [:])
+                Earcons.play(.micResumed)
+                startAudio()
+            case .report(var payload):
+                guard hermesBridge, client.isConnected else { continue }
+                if payload.hidIdleS == nil { payload.hidIdleS = PresenceMonitor.hidIdleSeconds() }
+                client.send(MessageType.presenceUpdate, payload)
+            }
+        }
+        refreshAccents()
+        refreshCaption()
+    }
+
+    /// 5 Hz while a session runs: busy edges, window expiry, periodic HID idle, lockout countdown.
+    fileprivate func presenceTick() {
+        let now = Date()
+        presence.setBusy(presenceBusy, at: now)
+        let effects = presence.tick(at: now)
+        if !effects.isEmpty { applyPresence(effects) }
+        reportHIDIdle(force: false)
+        refreshAccents()
+    }
+
+    /// `presence.update {hid_idle_s}` at utterance start and every 10 s while listening (v1.4 daemons only).
+    fileprivate func reportHIDIdle(force: Bool) {
+        let now = Date()
+        guard hermesBridge, client.isConnected, sessionState.isActive, micPause == nil,
+              force || now.timeIntervalSince(lastHIDReportAt) >= 10 else { return }
+        lastHIDReportAt = now
+        client.send(MessageType.presenceUpdate, PresenceUpdatePayload(hidIdleS: PresenceMonitor.hidIdleSeconds(), tsMs: now.epochMs))
+    }
+}
+
+#if DEBUG
+extension AppModel {
+    /// `--render-previews`: sample Hermes jobs, gateway status and accents (v1.4 surfaces) without a daemon.
+    func seedHermesPreview() {
+        daemonCapabilities = Capability.all
+        let t = Date().epochMs
+        for update in [
+            JobUpdatePayload(jobId: "j1", status: .progress, title: "Compare Thunderbolt 5 docks", detail: "Checking 140W charging specs",
+                             progressPct: 45, source: .opendive, tsMs: t),
+            JobUpdatePayload(jobId: "j2", status: .running, title: "Nightly inbox digest", detail: "Summarising 38 unread threads",
+                             canSteer: false, source: .hermesCron, tsMs: t),
+            JobUpdatePayload(jobId: "j3", status: .completed, title: "Draft reply to Priya", summary: "Draft saved: reply-priya.md",
+                             artifactPaths: ["/Users/Shared/reply-priya.md"], source: .opendive, tsMs: t),
+        ] { jobs.apply(update) }
+        jobs.noteSteer("j1", instruction: "Only docks under $300 with 140W PD")
+        jobs.apply(HermesStatusPayload(available: true, url: HermesSessionOptions.defaultURL, model: "deepseek/deepseek-v4.1-flash-1214",
+                                       mcpActive: true, rateLimited: true))
+        autonomousSource = .hermesCron
+        jobsOpen = true
+        orbAccents = OrbAccents.resolve(autonomousSource: .hermesCron, hermesEnabled: true, hermes: jobs.hermes, lockoutRemainingS: nil,
+                                        micPause: .otherMicActive, activeJobs: jobs.activeCount, jobProgress: jobs.aggregateProgress)
+    }
+}
+#endif
+
+// MARK: - Standby link (Batch 2)
+
+extension AppModel {
+    fileprivate func applyStandby(_ effects: [StandbyEffect]) {
+        for effect in effects {
+            switch effect {
+            case .startCapture:
+                startStandbyCapture()
+            case .stopCapture:
+                stopStandbyCapture()
+            case .wakeOrb, .settle:
+                break // applied by the state.changed route (wakeForAutonomousRun / teardown)
+            }
+        }
+    }
+
+    private func startStandbyCapture() {
+        guard let display = selectedDisplay else { return }
+        Flight.rec("standby", "capture_start", ["display_id": .of(display.id)])
+        frameGeometry = nil
+        captureRestartedAt = Date()
+        let previous = perceptionTask
+        perceptionTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            await self.startPerception(on: display)
+        }
+        scheduleStandbyCaptureCheck()
+    }
+
+    private func scheduleStandbyCaptureCheck() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + StandbyLink.captureGrace + 0.1) { [weak self] in
+            guard let self else { return }
+            let effects = self.standby.tick(at: Date())
+            if effects.isEmpty, self.standby.standbyCaptureActive { self.scheduleStandbyCaptureCheck() }
+            self.applyStandby(effects)
+        }
+    }
+
+    private func stopStandbyCapture() {
+        guard !sessionState.isActive, !autonomousWokeFromIdle else { return } // a session / run owns capture now
+        Flight.rec("standby", "capture_stop", [:])
+        let pending = perceptionTask
+        perceptionTask = nil
+        frameGeometry = nil
+        let capture = self.capture
+        Task { await pending?.value; await capture.stop() }
+    }
+
+    /// Settings saved or cleared the Hermes key: it travels in the launch line, so restart the daemon when idle.
+    func hermesKeyChanged() {
+        if sessionState.isActive {
+            flash("Hermes key saved · applies when the daemon restarts")
+        } else {
+            flash("Hermes key saved · restarting the local daemon")
+            restartDaemon()
+        }
+    }
+}

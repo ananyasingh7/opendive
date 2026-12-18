@@ -8,6 +8,8 @@ import OpenDiveCore
 @MainActor
 final class SettingsStore: ObservableObject {
     static let defaultModel = "deepseek/deepseek-v4.1-flash-1214"
+    /// OpenRouter Decisions routing models offered in Settings (free text is not offered: the router validates these).
+    static let decisionModels = ["typesafe/jev-1.16", "nvidia/nemotron-3.5-decision-8b", "google/gemini-decision-1"]
     static let voices = ["af_heart", "af_bella", "af_nicole", "af_sky", "am_adam", "am_michael", "bf_emma", "bm_george"]
 
     private let defaults: UserDefaults
@@ -48,6 +50,19 @@ final class SettingsStore: ObservableObject {
     /// Explicit daemon project dir override (else auto-discovered).
     @Published var daemonDirectory: String { didSet { defaults.set(daemonDirectory, forKey: Keys.daemonDir); Self.recordChange(Keys.daemonDir, daemonDirectory) } }
 
+    // v1.4 Hermes bridge + presence (sent in `session.start` to a daemon that negotiated `hermes_bridge`).
+    /// Background Hermes jobs via the local gateway.
+    @Published var hermesEnabled: Bool { didSet { defaults.set(hermesEnabled, forKey: Keys.hermesEnabled); Self.recordChange(Keys.hermesEnabled, hermesEnabled) } }
+    /// Local Hermes Runs API base URL (loopback).
+    @Published var hermesURL: String { didSet { defaults.set(hermesURL, forKey: Keys.hermesURL); Self.recordChange(Keys.hermesURL, hermesURL) } }
+    /// OpenRouter Decisions turn routing (instant / screen / Hermes / hybrid).
+    @Published var decisionEnabled: Bool { didSet { defaults.set(decisionEnabled, forKey: Keys.decisionEnabled); Self.recordChange(Keys.decisionEnabled, decisionEnabled) } }
+    @Published var decisionModel: String { didSet { defaults.set(decisionModel, forKey: Keys.decisionModel); Self.recordChange(Keys.decisionModel, decisionModel) } }
+    /// Ambient speech gate: directedness check in the daemon + local presence gates and listening window in the app.
+    @Published var ambientGateEnabled: Bool { didSet { defaults.set(ambientGateEnabled, forKey: Keys.ambientGate); Self.recordChange(Keys.ambientGate, ambientGateEnabled) } }
+    /// Hands-free listening window: 15 / 45 / 120 s, 0 = Off.
+    @Published var listeningWindowSeconds: Int { didSet { defaults.set(listeningWindowSeconds, forKey: Keys.listeningWindow); Self.recordChange(Keys.listeningWindow, listeningWindowSeconds) } }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         model = defaults.string(forKey: Keys.model) ?? Self.defaultModel
@@ -73,6 +88,21 @@ final class SettingsStore: ObservableObject {
         }
         onboardingCompleted = DefaultsValue.bool(defaults, Keys.onboarded, default: false)
         daemonDirectory = defaults.string(forKey: Keys.daemonDir) ?? ""
+        hermesEnabled = DefaultsValue.bool(defaults, Keys.hermesEnabled, default: true)
+        hermesURL = HermesSessionOptions.loopbackURL(defaults.string(forKey: Keys.hermesURL)) ?? HermesSessionOptions.defaultURL
+        decisionEnabled = DefaultsValue.bool(defaults, Keys.decisionEnabled, default: true)
+        let decision = defaults.string(forKey: Keys.decisionModel)?.trimmingCharacters(in: .whitespaces) ?? ""
+        decisionModel = decision.isEmpty ? HermesSessionOptions.defaultDecisionModel : decision
+        ambientGateEnabled = DefaultsValue.bool(defaults, Keys.ambientGate, default: true)
+        listeningWindowSeconds = PresenceGatePolicy.snapWindow(DefaultsValue.double(defaults, Keys.listeningWindow,
+                                                                        default: Double(PresenceGatePolicy.defaultWindowS)))
+    }
+
+    /// v1.4 `session.start` options.
+    var hermesSessionOptions: HermesSessionOptions {
+        HermesSessionOptions(hermesEnabled: hermesEnabled, hermesUrl: hermesURL, decisionEnabled: decisionEnabled,
+                             decisionModel: decisionModel, ambientGateEnabled: ambientGateEnabled,
+                             listeningWindowS: listeningWindowSeconds)
     }
 
     private static func recordChange<T>(_ key: String, _ value: T) {
@@ -105,5 +135,11 @@ final class SettingsStore: ObservableObject {
         static let hotkey = "globalHotkey"
         static let onboarded = "onboardingCompleted"
         static let daemonDir = "daemonDirectory"
+        static let hermesEnabled = "hermesEnabled"
+        static let hermesURL = "hermesURL"
+        static let decisionEnabled = "decisionEnabled"
+        static let decisionModel = "decisionModel"
+        static let ambientGate = "ambientGateEnabled"
+        static let listeningWindow = "listeningWindowSeconds"
     }
 }

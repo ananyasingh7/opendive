@@ -168,7 +168,7 @@ async def test_process():
         )
         line = await asyncio.wait_for(proc.stdout.readline(), 5)
         match = re.fullmatch(
-            rb'OPENDIVE_READY {"host":"127\.0\.0\.1","port":(\d+),"protocol_version":1,"capabilities":\["post_action_push","roi_capture","frame_timing","reactive_reflex","turn_outcomes","app_introspection","native_commands"\]}\n',
+            rb'OPENDIVE_READY {"host":"127\.0\.0\.1","port":(\d+),"protocol_version":1,"capabilities":\["post_action_push","roi_capture","frame_timing","reactive_reflex","turn_outcomes","app_introspection","native_commands","hermes_bridge","mcp_broker"\]}\n',
             line,
         )
         assert match

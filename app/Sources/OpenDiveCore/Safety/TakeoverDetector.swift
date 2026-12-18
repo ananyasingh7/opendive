@@ -62,6 +62,10 @@ public final class TakeoverDetector {
         didSet { if !mouseTakeoverArmed { anchor = nil } }
     }
 
+    /// Physical typing (any non-Esc, non-repeat key) takes over too. Armed only during autonomous Hermes / MCP runs,
+    /// where nobody at the Mac asked for the run, so a keystroke means the person wants their machine back.
+    /// Reported as `mouse_click` (the v1.4 `user.override` kind enum has no keyboard value; see handoff proposal).
+    public var keyboardTakeoverArmed: Bool = false
     /// Whether Esc+Esc kill is armed (any non-IDLE session).
     public var killArmed: Bool = false {
         didSet { if !killArmed { lastEscTimestamp = nil } }
@@ -108,6 +112,9 @@ public final class TakeoverDetector {
 
         switch event.kind {
         case .keyDown(let keyCode, let isAutorepeat):
+            if keyboardTakeoverArmed, keyCode != Self.escapeKeyCode, !isAutorepeat, !event.insideOwnUI {
+                return .takeover(.mouseClick)
+            }
             return processKey(keyCode: keyCode, isAutorepeat: isAutorepeat, timestamp: event.timestamp)
 
         case .mouseDown:

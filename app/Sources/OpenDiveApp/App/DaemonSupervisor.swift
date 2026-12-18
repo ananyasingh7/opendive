@@ -26,6 +26,11 @@ final class DaemonSupervisor {
     var onPhaseChange: ((Phase) -> Void)?
     /// Supplies the API key at launch time (Keychain read happens on demand, never cached here).
     var apiKeyProvider: () -> String? = { nil }
+    /// Optional local Hermes gateway key, sent as `Launch.hermes_api_key` over stdin (never via the environment).
+    var hermesKeyProvider: () -> String? = { nil }
+    /// An offline-flagged launch died before READY: the next attempts go online (first-run downloads, new deps).
+    private var offlineLaunchFailed = false
+    private var offlineFlagsApplied = false
     var daemonDirectoryOverride: () -> String = { "" }
 
     private var process: Process?
@@ -70,8 +75,20 @@ final class DaemonSupervisor {
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
         env["PATH"] = Self.augmentedPATH(env["PATH"])
-        // Never leak the key via the environment; it travels over stdin only.
+        // Never leak the keys via the environment; they travel over stdin only.
         env.removeValue(forKey: "OPENROUTER_API_KEY")
+        env.removeValue(forKey: "OPENDIVE_HERMES_API_KEY")
+        // Skip uv / Hugging Face network checks only when everything is already on disk (avoids long cold-start hangs).
+        let hub = DaemonLaunchEnvironment.hubCacheDirectory(env: env, home: NSHomeDirectory())
+        let modelsCached = DaemonLaunchEnvironment.modelsCached(hubDirectory: hub)
+        let synced = DaemonLaunchEnvironment.environmentSynced(daemonDirectory: daemonDir.path)
+        let flagged = DaemonLaunchEnvironment.apply(to: env, modelsCached: modelsCached, environmentSynced: synced,
+                                                    offlineAllowed: !offlineLaunchFailed)
+        offlineFlagsApplied = flagged["UV_OFFLINE"] != env["UV_OFFLINE"] || flagged["HF_HUB_OFFLINE"] != env["HF_HUB_OFFLINE"]
+        env = flagged
+        Flight.rec("daemon", "launch_env", ["models_cached": .bool(modelsCached), "venv_synced": .bool(synced),
+                                            "uv_offline": .of(env["UV_OFFLINE"]), "hf_hub_offline": .of(env["HF_HUB_OFFLINE"]),
+                                            "offline_retry": .bool(offlineLaunchFailed)])
         proc.environment = env
 
         let stdinPipe = Pipe()
@@ -127,7 +144,7 @@ final class DaemonSupervisor {
         Flight.rec("daemon", "spawned", ["pid": .of(proc.processIdentifier), "dir": .string(daemonDir.path), "uv": .string(uv.path),
                                          "args": .of(proc.arguments ?? []), "attempt": .of(restartAttempts)])
 
-        let line = Handshake.stdinLine(token: token, openRouterAPIKey: apiKeyProvider())
+        let line = Handshake.stdinLine(token: token, openRouterAPIKey: apiKeyProvider(), hermesAPIKey: hermesKeyProvider())
         do {
             try stdinPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
         } catch {
@@ -181,6 +198,14 @@ final class DaemonSupervisor {
         Flight.rec("daemon", "exited", ["status": .of(status), "intentional": .bool(intentionalStop), "attempt": .of(restartAttempts)])
         guard !intentionalStop else {
             phase = .stopped
+            return
+        }
+        if case .launching = phase, offlineFlagsApplied, !offlineLaunchFailed {
+            // Died before READY with our offline flags: retry online right away (missing cache / new dependencies).
+            offlineLaunchFailed = true
+            log.notice("daemon exited before READY with offline flags; retrying online")
+            Flight.rec("daemon", "offline_launch_failed", ["status": .of(status)])
+            launch()
             return
         }
         if case .failed = phase { return }

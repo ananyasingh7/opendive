@@ -25,9 +25,10 @@ LOG = logging.getLogger(__name__)
 class Launch(Schema):
     token: str = Field(pattern="^[a-fA-F0-9]{64}$", repr=False)
     openrouter_api_key: str = Field(repr=False)
+    hermes_api_key: str = Field(default="", repr=False)
 
 
-def create_app(token, api_key="", session_factory=Session):
+def create_app(token, api_key="", session_factory=Session, *, hermes_api_key=""):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.state.shutdown = asyncio.Event()
     app.state.deadline = None
@@ -48,7 +49,8 @@ def create_app(token, api_key="", session_factory=Session):
         loop = asyncio.get_running_loop()
         app.state.deadline = loop.time() + TIMEOUT
         session = session_factory(ws, Settings(openrouter_api_key=api_key))
-        session.recorder.protect(token, api_key)
+        session.hermes_api_key = hermes_api_key
+        session.recorder.protect(token, api_key, hermes_api_key)
         app.state.session = session
         try:
             await ws.accept()
@@ -86,7 +88,7 @@ async def run(port, launch):
         or os.getenv("OPENROUTER_API_KEY")
         or dotenv_values(Path.cwd() / ".env").get("OPENROUTER_API_KEY", "")
     )
-    app = create_app(launch.token, key or "")
+    app = create_app(launch.token, key or "", hermes_api_key=launch.hermes_api_key)
     loop = asyncio.get_running_loop()
 
     def watch_stdin():
@@ -149,7 +151,9 @@ def main():
         launch = Launch.model_validate_json(sys.stdin.buffer.readline(65537))
     except ValueError:
         parser.error("Invalid launch credentials")
-    asyncio.run(run(args.port, launch))
+    from .server import serve
+
+    asyncio.run(serve(args.port, launch, run))
 
 
 if __name__ == "__main__":

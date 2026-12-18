@@ -139,7 +139,7 @@ async def test_read_only_rounds_are_nudged_not_killed():
     )
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:])
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:7])
         await s.utterance("Insert a shape from the menu")
         task = s.task
         await capture(s, 1)
@@ -168,7 +168,7 @@ async def test_endless_read_only_rounds_still_stop():
     router, requests = scripted(*[response(discover)] * 14)
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:])
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[4:7])
         await s.utterance("Insert a shape from the menu")
         task = s.task
         await capture(s, 1)

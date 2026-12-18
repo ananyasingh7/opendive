@@ -58,7 +58,7 @@ async def test_self_focus_recovers_on_new_observation():
     )
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
         await s.utterance("Check the Calendar window")
         task = s.task
         for i in (1, 2):
@@ -251,7 +251,7 @@ async def test_palette_and_stroke_never_run_on_same_observation(streamed):
     router, reqs = scripted(raw, response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
         await s.utterance("Draw a line")
         task = s.task
         await nth(s, "perception.request_frame", 1)

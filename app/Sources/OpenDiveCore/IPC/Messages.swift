@@ -42,21 +42,43 @@ public struct SessionStartPayload: Codable, Equatable, Sendable {
     public var ttsEnabled: Bool?
     /// v1.1 (§6.1): extensions this app supports; the daemon only sends what is advertised here.
     public var capabilities: [String]?
+    // v1.4 (`hermes_bridge`, §6.1): nil fields are omitted, so v1.0–v1.3 daemons see the payload they always did.
+    public var hermesEnabled: Bool?
+    public var hermesUrl: String?
+    public var decisionEnabled: Bool?
+    public var decisionModel: String?
+    public var ambientGateEnabled: Bool?
+    /// 0 = listening window off.
+    public var listeningWindowS: Int?
 
     enum CodingKeys: String, CodingKey {
         case mode, speed, display, capabilities
         case pttEnabled = "ptt_enabled"
         case ttsEnabled = "tts_enabled"
+        case hermesEnabled = "hermes_enabled"
+        case hermesUrl = "hermes_url"
+        case decisionEnabled = "decision_enabled"
+        case decisionModel = "decision_model"
+        case ambientGateEnabled = "ambient_gate_enabled"
+        case listeningWindowS = "listening_window_s"
     }
 
     public init(mode: SessionMode, speed: SpeedMode, display: DisplayDescriptor, pttEnabled: Bool,
-                ttsEnabled: Bool? = nil, capabilities: [String]? = nil) {
+                ttsEnabled: Bool? = nil, capabilities: [String]? = nil, hermesEnabled: Bool? = nil, hermesUrl: String? = nil,
+                decisionEnabled: Bool? = nil, decisionModel: String? = nil, ambientGateEnabled: Bool? = nil,
+                listeningWindowS: Int? = nil) {
         self.mode = mode
         self.speed = speed
         self.display = display
         self.pttEnabled = pttEnabled
         self.ttsEnabled = ttsEnabled
         self.capabilities = capabilities
+        self.hermesEnabled = hermesEnabled
+        self.hermesUrl = hermesUrl
+        self.decisionEnabled = decisionEnabled
+        self.decisionModel = decisionModel
+        self.ambientGateEnabled = ambientGateEnabled
+        self.listeningWindowS = listeningWindowS
     }
 }
 
@@ -367,23 +389,34 @@ public struct StateChangedPayload: Codable, Equatable, Sendable {
     public var state: SessionState
     public var previous: SessionState?
     public var reason: String?
-    /// Forward-compatible (proposal P23, not yet sent by the daemon): human-readable explanation of why a turn ended.
+    /// Human-readable explanation of why a turn ended (shown even when TTS is muted).
     public var message: String?
-    /// Forward-compatible (proposal P23): the turn ended waiting for the user's answer.
+    /// The turn ended waiting for the user's answer.
     public var needsInput: Bool?
+    /// v1.4: who started the run (`TaskSource` raw value). nil = unspecified / legacy daemon.
+    public var source: String?
+    /// v1.4: background Hermes job tied to this state, if any.
+    public var activeJobId: String?
+    /// v1.4: epoch ms until which the daemon refuses new desktop goals after a human stop (8 s post-stop lockout).
+    public var lockoutUntilMs: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case state, previous, reason, message
+        case state, previous, reason, message, source
         case needsInput = "needs_input"
+        case activeJobId = "active_job_id"
+        case lockoutUntilMs = "lockout_until_ms"
     }
 
     public init(state: SessionState, previous: SessionState? = nil, reason: String? = nil, message: String? = nil,
-                needsInput: Bool? = nil) {
+                needsInput: Bool? = nil, source: TaskSource? = nil, activeJobId: String? = nil, lockoutUntilMs: Int64? = nil) {
         self.state = state
         self.previous = previous
         self.reason = reason
         self.message = message
         self.needsInput = needsInput
+        self.source = source?.rawValue
+        self.activeJobId = activeJobId
+        self.lockoutUntilMs = lockoutUntilMs
     }
 }
 

@@ -677,6 +677,7 @@ class Router:
 
     def __init__(self, client=None):
         self.client = client or self.new_client()
+        self.foreground_429 = None
         self.warmup = None
         self.network_client = client is None
         self.capabilities = frozenset()
@@ -820,6 +821,8 @@ class Router:
                 headers=headers,
             ) as response:
                 trace["http_status"] = response.status_code
+                if response.status_code == 429 and self.foreground_429:
+                    await self.foreground_429(response.headers.get("retry-after"))
                 if recorder and response.is_error:
                     await response.aread()
                     try:

@@ -26,6 +26,8 @@ public enum VoiceCaption: Equatable, Sendable {
     case stopped(reason: TurnEndReason, text: String, hint: String?, status: TurnOutcomePayload.Status? = nil)
     /// The daemon connection dropped mid-session (it restarts and reconnects on its own).
     case backendDown(String)
+    /// v1.4 presence gate closed the hands-free mic (listening window, screen lock, display sleep, a call).
+    case micPaused(String)
 
     public var isVisible: Bool { self != .hidden }
 
@@ -70,6 +72,8 @@ public struct VoiceCaptionTracker: Sendable {
     public var muted = false
     /// Set while the daemon connection is down during a session; outranks everything but a mic failure.
     public var backendDown: String?
+    /// Presence gate text while the hands-free mic is paused (nil = not paused).
+    public var micPaused: String?
     public var models: ModelsStatusPayload?
     /// Label of the action being executed (nil → generic "Thinking…" / "Working…").
     public var activity: String?
@@ -218,6 +222,7 @@ public struct VoiceCaptionTracker: Sendable {
             if t.notice.severity == .question { return .needsYou(t.notice.text) }
             return .stopped(reason: t.notice.reason, text: t.notice.text, hint: t.notice.hint, status: t.notice.status)
         }
+        if let micPaused { return .micPaused(micPaused) }
         if muted { return heard.map { .heard($0.text) } ?? .muted }
         if let partial { return .transcribing(partial.text) }
         if isSpeaking(at: now) { return .listening }

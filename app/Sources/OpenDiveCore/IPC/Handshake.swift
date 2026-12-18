@@ -46,20 +46,26 @@ public enum Handshake {
     }
 
     /// The single JSON line written to the daemon's stdin (newline-terminated).
-    public static func stdinLine(token: String, openRouterAPIKey: String?) -> String {
+    /// - Parameter hermesAPIKey: optional local Hermes gateway key (`Launch.hermes_api_key`). Omitted when empty, so a
+    ///   daemon whose `Launch` predates the field (strict `extra="forbid"`) still accepts the line.
+    public static func stdinLine(token: String, openRouterAPIKey: String?, hermesAPIKey: String? = nil) -> String {
         struct Line: Encodable {
             let token: String
             let openRouterAPIKey: String
+            let hermesAPIKey: String?
 
             enum CodingKeys: String, CodingKey {
                 case token
                 case openRouterAPIKey = "openrouter_api_key"
+                case hermesAPIKey = "hermes_api_key"
             }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        // Encoding two plain strings cannot fail.
-        let data = (try? encoder.encode(Line(token: token, openRouterAPIKey: openRouterAPIKey ?? ""))) ?? Data()
+        let hermes = hermesAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Encoding plain strings cannot fail.
+        let data = (try? encoder.encode(Line(token: token, openRouterAPIKey: openRouterAPIKey ?? "",
+                                             hermesAPIKey: hermes?.isEmpty == false ? hermes : nil))) ?? Data()
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 

@@ -144,7 +144,7 @@ async def test_streamed_pixel_batch_is_validated_and_normalized_once():
     router, reqs = scripted(raw, response(DONE))
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
         await s.utterance("Resize the selection")
         task = s.task
         await nth(s, "perception.request_frame", 1)
@@ -223,7 +223,7 @@ async def test_circle_alone_cannot_finish_clock(goal):
     )
     s = await session(router, openrouter_api_key="mock")
     try:
-        await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+        await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
         await s.utterance(goal)
         task = s.task
 

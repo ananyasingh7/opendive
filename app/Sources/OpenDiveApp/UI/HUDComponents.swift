@@ -101,6 +101,7 @@ struct VoiceCaptionChip: View {
         case .noInput, .micUnavailable: return Theme.dangerText
         case .needsYou, .stopped: return TurnEndNoticeChip.tint(caption.turnEndSeverity ?? .info)
         case .backendDown: return Theme.dangerText
+        case .micPaused: return Theme.guideText
         }
     }
 
@@ -147,6 +148,9 @@ struct VoiceCaptionChip: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(tint).font(.system(size: 11))
         case .backendDown:
             ProgressView().controlSize(.mini).tint(tint)
+        case .micPaused(let text):
+            Image(systemName: text == MicPauseReason.otherMicActive.caption ? "phone.fill" : "mic.slash")
+                .foregroundStyle(tint).font(.system(size: 11.5))
         case .hidden, .needsYou, .stopped:
             EmptyView()
         }
@@ -182,6 +186,8 @@ struct VoiceCaptionChip: View {
         case .modelsNotReady(let detail), .micUnavailable(let detail):
             Text(detail).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
         case .backendDown(let detail):
+            Text(detail).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.textPrimary)
+        case .micPaused(let detail):
             Text(detail).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.textPrimary)
         case .hidden, .needsYou, .stopped:
             EmptyView()

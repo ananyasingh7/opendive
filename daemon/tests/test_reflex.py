@@ -119,7 +119,7 @@ async def begin(plan=PLAN):
         response(("reactive_click", plan), CLICK, DONE), response(DONE)
     )
     s = await session(router, openrouter_api_key="fixture")
-    await emit(s, "session.start", **START, capabilities=CAPABILITIES)
+    await emit(s, "session.start", **START, capabilities=CAPABILITIES[:7])
     await s.utterance("Click each blue target")
     task = s.task
     m = await capture(s, 1)

@@ -1,13 +1,33 @@
 """One public, credential-safe conclusion per accepted input."""
 
+import re
 from dataclasses import dataclass, field
 from time import monotonic
 
 from .protocol import TurnOutcome
 from .recorder import clean_text
 
+
 # The wire codes are intentionally coarser than the recorder's reason strings.
+def requires_readback(goal, app):
+    return app.casefold() in {"calculator", "com.apple.calculator"} or bool(
+        re.search(r"(?i)\b(?:calculator|save[ -]as|save\b.{0,80}\bas)\b", goal)
+    )
+
+
 FAILURES = {
+    "unverified": (
+        "missing_frame",
+        "I couldn't verify the result. Check the screen before retrying.",
+    ),
+    "gateway_failed": (
+        "network_error",
+        "Hermes is unavailable. Check the local gateway.",
+    ),
+    "draft_ready": (
+        "needs_input",
+        "The draft is in Jobs. Check the destination before inserting it.",
+    ),
     "network_error": (
         "network_error",
         "I lost the model connection. Check the screen before retrying.",
@@ -135,6 +155,10 @@ class Outcome:
     completed: list[str] = field(default_factory=list)
     remaining: list[str] = field(default_factory=list)
     finalized: bool = False
+    result: TurnOutcome | None = None
+    route: str | None = None
+    source: str | None = None
+    job_id: str | None = None
 
     def finish(self, reason, actions, secrets, *, guide=False, acknowledged=0):
         if self.finalized:
@@ -175,7 +199,7 @@ class Outcome:
         elif acknowledged and not self.message and status in ("blocked", "failed"):
             noun = "input" if acknowledged == 1 else "inputs"
             message += f" The app accepted {acknowledged} {noun}. The final result is unverified."
-        return TurnOutcome(
+        self.result = TurnOutcome(
             turn_id=self.turn_id,
             status=status,
             code=code,
@@ -185,4 +209,10 @@ class Outcome:
             retryable=status not in ("completed", "cancelled"),
             actions=actions,
             elapsed_ms=max(0, round((monotonic() - self.started) * 1000)),
+            **(
+                {"source": self.source, "route": self.route, "job_id": self.job_id}
+                if self.source
+                else {}
+            ),
         )
+        return self.result

@@ -12,6 +12,7 @@ from contextlib import aclosing
 from difflib import SequenceMatcher
 from time import monotonic
 
+from .decisions import STOP
 from .protocol import TTS, State, pack
 from .worker import ERRORS, clauses
 
@@ -42,6 +43,17 @@ NAMES = {
 }
 WORKER_FAILURES = (OSError, EOFError, RuntimeError, ValueError, struct.error)
 THRESHOLD = 0.30
+HANDS_FREE = 0.50
+HEARD = 10 ** (-55 / 20)
+NOISE = re.compile(
+    r"(?i)[♪♫♬]+|[\[(]\s*(?:blank[_ ]audio|no speech|silence|background noise|noise|music|cough(?:ing|s)?|applause|laughter|inaudible)\s*[\])]"
+)
+
+
+def clean_transcript(text):
+    return " ".join(NOISE.sub(" ", text).split())
+
+
 BUFFER_CHUNKS = 320  # ~10 seconds of mono PCM during local warm-up.
 
 
@@ -206,10 +218,21 @@ class Endpoint:
         self.peak_rms = self.vad_peak = 0.0
         self.last_signal = None
 
-    def feed(self, pcm, prob, rms, end, ptt, *, active=False, speed="normal"):
+    def feed(
+        self,
+        pcm,
+        prob,
+        rms,
+        end,
+        ptt,
+        *,
+        active=False,
+        speed="normal",
+        threshold=THRESHOLD,
+    ):
         # Allow brief dips, but require 352 ms of speech to interrupt an
         # active turn. Pre-roll and trailing silence do not count as speech.
-        talking = prob >= THRESHOLD
+        talking = prob >= threshold
         self.recent.append(talking)
         evidence = sum(self.recent) if active else sum(list(self.recent)[-8:])
         trigger = evidence >= (11 if active else 6) and not self.audio and not ptt
@@ -528,6 +551,8 @@ class Voice:
                     "safety",
                     "Microphone buffer filled during processing. Please repeat your command.",
                 )
+            modern = self.session.v14
+            threshold = HANDS_FREE if modern and not ptt else THRESHOLD
             prob = rms = 0.0
             if pcm:
                 samples = array("h", pcm)
@@ -562,7 +587,7 @@ class Voice:
                         "audio.level",
                         rms=rms,
                         speech_prob=prob,
-                        is_speaking=prob >= THRESHOLD,
+                        is_speaking=prob >= threshold,
                     )
                     self.last_level = max(now - 1 / 30, self.last_level + 1 / 30)
             # Speech resumption invalidates even a completed preview. Be
@@ -572,12 +597,20 @@ class Voice:
             starting = not self.endpoint.audio
             active = self.session.state in (State.THINKING, State.ACTING)
             trigger, audio = self.endpoint.feed(
-                pcm, prob, rms, end, ptt, active=active, speed=self.session.cfg.speed
+                pcm,
+                prob,
+                rms,
+                end,
+                ptt,
+                active=active,
+                speed=self.session.cfg.speed,
+                threshold=threshold,
             )
             lead_ms = 384 if self.session.cfg.speed == "fastest" else 416
             if (
                 not ptt
                 and self.endpoint.silence == lead_ms
+                and (not modern or self.endpoint.peak_rms >= HEARD)
                 and self.models["stt"].ready
                 and self.preview is None
                 and prob < THRESHOLD / 2
@@ -615,7 +648,9 @@ class Voice:
                 )
                 LOG.info("vad.start ptt=%s state=%s", ptt, self.session.state)
                 if trigger:
-                    if active and 0 < rms < 0.009:
+                    if modern:
+                        self.recorder.event("barge.deferred", reason="directed_final")
+                    elif active and 0 < rms < 0.009:
                         self.recorder.event("barge.deferred", reason="quiet_onset")
                     elif (
                         self.spoken and monotonic() < self.playback_until + MATCH_WINDOW
@@ -694,6 +729,12 @@ class Voice:
         epoch = self.capture_epoch if segment is None else segment
         if self.stale_segment(epoch, segment):
             return
+        if self.session.v14 and signal and signal[0] < HEARD:
+            self.recorder.event(
+                "voice.gate", reason="below_noise_floor", peak_rms=signal[0]
+            )
+            await self.interim("")
+            return
         if clip is None:
             clip = self.recorder.clip(
                 audio, "user", ptt=ptt, duration_ms=len(audio) // 32
@@ -711,7 +752,7 @@ class Voice:
                     self.recorder.event("whisper.reuse", generation=self.generation)
                 else:
                     result = await self.models["stt"].infer(audio)
-                text = result.decode().strip()
+                text = clean_transcript(result.decode())
         except WORKER_FAILURES as exc:
             await self.failure("stt", "transcription", exc)
             await self.interim("Transcription failed. Retry local models.")
@@ -768,7 +809,12 @@ class Voice:
             await self.interim(message)
             await self.session.entry("safety", message)
             return
-        if not ptt and signal and phantom(text, *signal):
+        if (
+            not ptt
+            and signal
+            and phantom(text, *signal)
+            and not (self.session.v14 and STOP.fullmatch(text))
+        ):
             self.recorder.event(
                 "whisper.phantom",
                 peak_rms=signal[0],
@@ -783,6 +829,8 @@ class Voice:
             self.last_published = segment
         if self.recognition is asyncio.current_task():
             self.recognizing_audio = b""
+        if self.session.v14 and STOP.fullmatch(text):
+            prefix = ""
         if prefix and not self.session.progress.dispatched:
             merged = merge_command(prefix, text)
             self.recorder.event(
@@ -795,6 +843,9 @@ class Voice:
             if merged != text:
                 LOG.info("whisper.continuation merged=true")
             text = merged
+        if self.session.ambient_gate and not ptt:
+            await self.session.utterance(text, hands_free=True, latency=latency)
+            return
         await self.session.send(
             "audio.stt_transcript",
             text=text,

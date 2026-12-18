@@ -34,9 +34,10 @@ final class HumanOverrideTap: @unchecked Sendable {
 
     // MARK: Arming (any thread)
 
-    func setArming(mouseTakeover: Bool, kill: Bool) {
+    func setArming(mouseTakeover: Bool, kill: Bool, keyboardTakeover: Bool = false) {
         lock.withLock {
             detector.mouseTakeoverArmed = mouseTakeover
+            detector.keyboardTakeoverArmed = keyboardTakeover
             detector.killArmed = kill
         }
     }
@@ -182,11 +183,15 @@ final class HumanOverrideTap: @unchecked Sendable {
         switch decision {
         case .none: break
         case .takeover(let overrideKind):
-            lock.withLock { detector.mouseTakeoverArmed = false }
+            lock.withLock {
+                detector.mouseTakeoverArmed = false
+                detector.keyboardTakeoverArmed = false
+            }
             onTakeover?(overrideKind)
         case .emergencyKill:
             lock.withLock {
                 detector.mouseTakeoverArmed = false
+                detector.keyboardTakeoverArmed = false
                 detector.killArmed = false
             }
             onEmergencyKill?()

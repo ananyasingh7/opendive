@@ -42,6 +42,8 @@ enum Theme {
     static let guideText = Color(hex: 0xFCD34D)
     static let ok = Color(hex: 0x10B981)
     static let okSoft = Color(hex: 0x10B981, alpha: 0.15)
+    /// Hermes background-job accent (emerald → gold, mockups/hermes-v003.html).
+    static let hermesGold = Color(hex: 0xF5B83D)
     static let danger = Color(hex: 0xEF4444)
     static let dangerSoft = Color(hex: 0xEF4444, alpha: 0.15)
     static let dangerText = Color(hex: 0xF87171)

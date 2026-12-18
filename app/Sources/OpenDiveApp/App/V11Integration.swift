@@ -131,7 +131,7 @@ enum V11Integration {
             return false
         }
         let caps = Set(ready.capabilities ?? [])
-        check(caps.isSuperset(of: Set(Capability.all)),
+        check(caps.isSuperset(of: Set(Capability.core)),
               "OPENDIVE_READY capabilities parsed: \(ready.capabilities ?? []) (protocol \(ready.protocolVersion))")
 
         // 3. App side: production capture/AX/executor/client.
@@ -159,10 +159,10 @@ enum V11Integration {
 
         client.send(MessageType.sessionConfigUpdate, SessionConfigUpdatePayload(localTextLog: true))
         client.send(MessageType.sessionStart, SessionStartPayload(mode: .act, speed: .fastest, display: display.descriptor,
-                                                                  pttEnabled: false, capabilities: Capability.all))
+                                                                  pttEnabled: false, capabilities: Capability.core))
         for _ in 0..<100 where session.states.isEmpty { try? await Task.sleep(nanoseconds: 50_000_000) }
         check(session.states.first?.state == .listening,
-              "session.start with capabilities \(Capability.all) accepted (state.changed → \(session.states.first.map { "\($0.state.rawValue)/\($0.reason ?? "-")" } ?? "none"))")
+              "session.start with capabilities \(Capability.core) accepted (state.changed → \(session.states.first.map { "\($0.state.rawValue)/\($0.reason ?? "-")" } ?? "none"))")
 
         client.send(MessageType.userTextInput, UserTextInputPayload(text: "v1.1 integration check: inspect the middle, wait, then finish."))
         let turnDeadline = Date().addingTimeInterval(45)
