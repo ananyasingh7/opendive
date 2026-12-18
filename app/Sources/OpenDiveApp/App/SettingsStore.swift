@@ -51,27 +51,27 @@ final class SettingsStore: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         model = defaults.string(forKey: Keys.model) ?? Self.defaultModel
-        sortLatency = defaults.object(forKey: Keys.sortLatency) as? Bool ?? true
-        zdrOnly = defaults.object(forKey: Keys.zdrOnly) as? Bool ?? false
-        let cap = defaults.object(forKey: Keys.spendCap) as? Double ?? -1
+        sortLatency = DefaultsValue.bool(defaults, Keys.sortLatency, default: true)
+        zdrOnly = DefaultsValue.bool(defaults, Keys.zdrOnly, default: false)
+        let cap = DefaultsValue.double(defaults, Keys.spendCap, default: -1)
         spendCapUsd = cap > 0 ? cap : nil
         voice = defaults.string(forKey: Keys.voice) ?? "af_heart"
-        aecEnabled = defaults.object(forKey: Keys.aec) as? Bool ?? true
-        pttEnabled = defaults.object(forKey: Keys.ptt) as? Bool ?? false
-        ttsEnabled = defaults.object(forKey: Keys.tts) as? Bool ?? true
-        voiceBargeIn = defaults.object(forKey: Keys.voiceBargeIn) as? Bool ?? true
-        showOrbWhenIdle = defaults.object(forKey: Keys.showOrbIdle) as? Bool ?? true
-        let fullLogging = defaults.object(forKey: Keys.fullLocalLogging) as? Bool ?? true
+        aecEnabled = DefaultsValue.bool(defaults, Keys.aec, default: true)
+        pttEnabled = DefaultsValue.bool(defaults, Keys.ptt, default: false)
+        ttsEnabled = DefaultsValue.bool(defaults, Keys.tts, default: true)
+        voiceBargeIn = DefaultsValue.bool(defaults, Keys.voiceBargeIn, default: true)
+        showOrbWhenIdle = DefaultsValue.bool(defaults, Keys.showOrbIdle, default: true)
+        let fullLogging = DefaultsValue.bool(defaults, Keys.fullLocalLogging, default: true)
         localTextLog = fullLogging
         FlightRecorder.app.isEnabled = fullLogging
-        maskSecureFields = defaults.object(forKey: Keys.maskSecure) as? Bool ?? true
+        maskSecureFields = DefaultsValue.bool(defaults, Keys.maskSecure, default: true)
         blocklist = defaults.stringArray(forKey: Keys.blocklist) ?? SensitiveAppBlocklist.defaultNames
         if let data = defaults.data(forKey: Keys.hotkey), let spec = try? JSONDecoder().decode(HotkeySpec.self, from: data), spec.isValid {
             hotkey = spec
         } else {
             hotkey = .default
         }
-        onboardingCompleted = defaults.bool(forKey: Keys.onboarded)
+        onboardingCompleted = DefaultsValue.bool(defaults, Keys.onboarded, default: false)
         daemonDirectory = defaults.string(forKey: Keys.daemonDir) ?? ""
     }
 

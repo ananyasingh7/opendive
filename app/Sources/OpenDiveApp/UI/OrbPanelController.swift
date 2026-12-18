@@ -157,7 +157,8 @@ final class OrbPanelController: NSObject {
         let hover = self.hover
         let input: () -> OrbFrameInput = { [weak model] in
             guard let model else { return OrbFrameInput(mood: .idle, level: 0, pulse: 0, hovering: false) }
-            return OrbFrameInput(mood: model.orbMood, level: model.orbAudioLevel(), pulse: model.orbPulse, hovering: hover.hovering)
+            return OrbFrameInput(mood: model.orbMood, level: model.orbAudioLevel(), pulse: model.orbPulse, hovering: hover.hovering,
+                                 ttsMuted: !model.settings.ttsEnabled)
         }
         orbInput = input
         orbHost = NSHostingView(rootView: OrbView(input: input))
@@ -245,6 +246,8 @@ final class OrbPanelController: NSObject {
             captionPanel.orderOut(nil)
             return
         }
+        // Clickable only while a turn-end notice (with its dismiss button) is up; otherwise clicks pass through.
+        captionPanel.ignoresMouseEvents = model.notice != nil || !model.voiceCaption.isTurnEndNotice
         relayoutSoon()
         captionPanel.orderFrontRegardless()
     }

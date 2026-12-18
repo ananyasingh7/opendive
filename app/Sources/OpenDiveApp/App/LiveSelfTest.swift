@@ -184,7 +184,8 @@ enum LiveSelfTest {
             check(false, "no Calendar window found")
             return finish(failures: failures, previousApp: previousApp, note: note)
         }
-        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil,
+                                                framing: .tight)
         let mapper = CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds)
         let frame = FrameComposer.targetSize(source: region.size, maxEdge: 1440)
         let fullFrame = FrameComposer.targetSize(source: display.quartzBounds.size, maxEdge: 1440)
@@ -359,7 +360,8 @@ enum LiveSelfTest {
             note("AX survey \(app): no window")
             return
         }
-        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+        let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil,
+                                                framing: .tight)
         let snapshot = ax.snapshot(display: CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds),
                                    blocklist: SensitiveAppBlocklist())
         var roles: [String: Int] = [:]

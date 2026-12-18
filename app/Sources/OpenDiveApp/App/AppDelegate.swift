@@ -2,6 +2,7 @@
 // ABOUTME: and clean shutdown (session stop → daemon stdin EOF → terminate) on quit.
 
 import AppKit
+import Carbon.HIToolbox
 import OpenDiveCore
 import SwiftUI
 
@@ -34,8 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar = MenuBarController(model: model,
                                     openSettings: { [weak self] in self?.showSettings() },
                                     openOnboarding: { [weak self] in self?.showOnboarding() })
-        hotkey = GlobalHotkey { [weak self] in self?.model.toggleSession() }
-        hotkey?.register(settings.hotkey)
+        hotkey = GlobalHotkey { [weak self] in self?.model.toggleSession(trigger: .hotkey) }
+        model.registerHotkey = { [weak self] spec in self?.hotkey?.register(spec) ?? OSStatus(eventNotHandledErr) }
+        model.applyHotkey(settings.hotkey) // registers, logs the status, and checks other apps' shortcuts
 
         permissions.refresh()
         if !settings.onboardingCompleted || !permissions.allSystemPermissionsGranted || KeychainStore.loadAPIKey() == nil {
@@ -46,12 +48,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Dock click: finish setup if needed, otherwise toggle the session (mockup flow 02).
         permissions.refresh()
+        let sender = Self.reopenSender()
+        let decision = ReopenPolicy.decide(senderPid: sender.pid, ownPid: ProcessInfo.processInfo.processIdentifier,
+                                           senderBundleId: sender.bundleId)
+        Flight.rec("app", "reopen", ["sender_pid": .of(sender.pid), "sender_bundle": .of(sender.bundleId),
+                                     "has_visible_windows": .bool(flag), "decision": .string(String(describing: decision))])
+        guard case .toggle(let trigger) = decision else { return false } // our own focus_app must never stop a session
         if !settings.onboardingCompleted || !permissions.allSystemPermissionsGranted {
             showOnboarding()
         } else {
-            model.toggleSession()
+            model.toggleSession(trigger: trigger)
         }
         return false
+    }
+
+    /// Who sent the current reopen Apple event ('rapp'): Dock, another app, or OpenDive itself.
+    private static func reopenSender() -> (pid: Int32?, bundleId: String?) {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let pidDescriptor = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr)) else { return (nil, nil) }
+        let pid = pidDescriptor.int32Value
+        guard pid > 0 else { return (nil, nil) }
+        return (pid, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -81,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(model: model, settings: settings,
-                                    onHotkeyChange: { [weak self] spec in self?.hotkey?.register(spec) },
+                                    onHotkeyChange: { [weak self] spec in self?.model.applyHotkey(spec) },
                                     onDone: { [weak self] in self?.settingsWindow?.close() },
                                     onResetOrb: { [weak self] in self?.resetOrbPosition() })
             settingsWindow = makeWindow(title: "OpenDive settings", content: view)
@@ -151,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return main
     }
 
-    @objc private func toggleSession() { model.toggleSession() }
+    @objc private func toggleSession() { model.toggleSession(trigger: .menu) }
     @objc private func toggleDrawer() {
         model.drawerOpen.toggle()
         if model.drawerOpen { model.controlsOpen = true }

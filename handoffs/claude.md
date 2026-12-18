@@ -8,7 +8,7 @@
 
 ## Mission Checklist
 - [x] Scaffold `app/` as a native macOS SwiftPM project (`Package.swift`, macOS 14+ deployment target, bundle helper script to produce `OpenDive.app` with proper `Info.plist` usage descriptions for Screen Recording, Accessibility, Microphone)
-- [x] Implement `AppDelegate`, Menu Bar status item + popover, Dock icon behavior, customizable global hotkey (`⌥ + Space` default), Keychain OpenRouter API key store (`com.opendive.openrouter`), and `DaemonSupervisor` (spawns `uv run --project ../daemon opendive-daemon --port 0 --token-stdin`, parses `OPENDIVE_READY`, maintains authenticated loopback WS + 2s heartbeat)
+- [x] Implement `AppDelegate`, Menu Bar status item + popover, Dock icon behavior, customizable global hotkey (`⌥ ⇧ + Space` default since 2026-12-15; was `⌥ + Space`), Keychain OpenRouter API key store (`com.opendive.openrouter`), and `DaemonSupervisor` (spawns `uv run --project ../daemon opendive-daemon --port 0 --token-stdin`, parses `OPENDIVE_READY`, maintains authenticated loopback WS + 2s heartbeat)
 - [x] Implement WebSocket client & big-endian binary codec matching `docs/IPC_CONTRACT.md` 100% (`0x01` mic PCM, `0x02` TTS PCM, `0x03` screen frame)
 - [x] Implement Guided Permission Onboarding SwiftUI sheet (Screen Recording, Accessibility, Microphone, Keychain API key test, MLX voice model status/download trigger)
 - [x] Implement Perception Engine:
@@ -1282,3 +1282,199 @@ Source: `/tmp/freeform-globe-forensics.md` §§4, 8, 9 (globe-in-Freeform run: 5
 
 ### Proposals (daemon/contract owners)
 - **22.** Treat `error` beginning with `"off_target:"` like D2: feed it back verbatim to the model (it already says "0..1000" and "focus_app"), and count it toward D3's repeated-focus-loss escalation rather than as a generic rejection.
+
+## v0.0.2 Batch 1 — Never Stop Silently, Hotkey Hygiene, Tight Ultrawide Framing (2026-12-15)
+
+Audit: `/tmp/opus-app-audit.md`. No wire change: `state.changed` `message` / `needs_input` are decoded when present (already in the contract) and otherwise ignored; session-stop reasons are unchanged.
+
+**Issue 1 — ChatGPT ⌥Space clash.**
+- Default hotkey is now `⌥ ⇧ + Space`. On this Mac it is free:
+  - macOS: Space is used only by ids 60 and 61, and both are disabled.
+  - ChatGPT: ⌥Space launcher and ⌥⇧1 attached launcher.
+  - Raycast and Alfred are not installed; Claude desktop stores no global shortcut.
+- Users with no saved hotkey move to the new default automatically (this user had none saved).
+- `HotkeyConflictScanner` (App) and `HotkeyConflicts` parsers (Core) read ChatGPT/Claude `KeyboardShortcuts_*`, Raycast, Alfred, Claude JSON accelerators and enabled `com.apple.symbolichotkeys`.
+  - The scan runs at launch, on Settings open and on hotkey change, never on input.
+  - A clash shows a non-blocking banner in Settings and in the orb popover, with a one-click switch to ⌥⇧Space when the default itself is free.
+- New flight events:
+  - `hotkey/register` records the Carbon status, including -9878.
+  - `hotkey/conflicts` lists the clashes.
+  - `session/start` gains `trigger` (hotkey|menu|orb|dock|text).
+
+**Issue 2 — never stop silently.**
+- `TurnEndNotice` (Core) maps every THINKING/ACTING → LISTENING reason (TTS on or muted) to a caption:
+  - `.needsYou(text)`: a question; stays until the user's words, a typed command, Esc or ×.
+  - `.stopped(reason, text, hint)`:
+    - `action_limit`, `off_target_limit` and unknown reasons hold 12 s;
+    - errors (`unexpected/network/model/request`) hold 12 s and use the daemon `message` or a synthesized text, never stale reply text;
+    - `barge_in` shows "Stopped — go ahead" for 6 s or until the user's words.
+  - A finished reply is shown only when TTS is off.
+- Stop and error notices are pinned at the top of the drawer until the next user turn.
+- Orb cues:
+  - `needsYou`: amber with a breathing beacon ring;
+  - `stopped`: cool slate;
+  - `error`: red, with a flash pulse and a steady ring;
+  - speaker-slash badge whenever TTS is off.
+- New flight events: `turn/end` (reason, severity, text, synthesized) and `turn/notice.dismissed`.
+- Not wired yet: `turn.outcome` codes beyond the reason list (`no_progress`, `loop_detected`, …) fall back to "Stopped (no progress)…". Wiring `turn.outcome` itself is Batch 2.
+
+**A6 — tight ultrawide framing.**
+- `CaptureViewport.Framing.tight`: focus window plus 32 pt margin, at least 960×600, aspect between 3:4 and 16:9, sticky up to 1.6× the ideal area, minimal pan.
+  - Production, PerfBench and LiveSelfTest use `.tight`.
+  - `.fullHeight` (the old behaviour and its tests) is unchanged.
+- Freeform 1000×700 → 1064×764 viewport, about 1.04 pt per frame pixel (was 2.5).
+- Trade-off: the menu bar strip is no longer in ultrawide frames; menus need ⌘-shortcuts until Batch 2's `menu_select`.
+
+**Pointer diagnostics.** `action/pointer` gains `ax_role`, `ax_subrole`, `ax_label` and `ax_app_pid`.
+- The AX hit test (50 ms timeout) runs on the existing diagnostics queue after input, adding 0 ms to the click.
+- The label is withheld for secure fields and sensitive (blocklisted) apps.
+
+**Results.**
+- 304 tests, 303 pass at the end of Batch 1. The one failure was the daemon/app capability cross-check (the daemon already advertised the v1.3 capabilities); Batch 2 below fixed it.
+- 0 build warnings; signed release bundle (Terminal Local Signing, `--verify --strict` OK).
+- Previews rendered with a scratch `OPENDIVE_LOG_DIR`.
+- Live `--perf-bench` / `--live-selftest` not run.
+
+## v0.0.2 Batch 2 — IPC v1.3: `turn_outcomes`, `app_introspection`, `native_commands` (2026-12-15)
+
+`Capability.all` now advertises all three. The field shapes are taken from `daemon/src/opendive_daemon/protocol.py` / `tools.py` / `discovery.py`.
+
+**turn.outcome.**
+- `TurnOutcomePayload` decodes leniently: an unknown status still decodes, and missing fields get defaults.
+- The outcome arrives before the `state.changed` that ends the turn. It is kept and used at that transition; if it arrives late (≤2 s), it replaces the explanation already shown.
+- `TurnEndNotice.make(outcome:)`:
+  - the daemon message always wins over synthesized text;
+  - `completed` is shown only when TTS is off, and the orb gives a "done" pulse;
+  - `partial` adds "Done: … · Left: …" plus "Say “continue” to finish." when retryable;
+  - `failed`/`blocked` add a next step;
+  - `interrupted`/`cancelled` hold 6 s.
+- Chip titles, icons and tints differ for each of the 7 statuses. The drawer pin uses the same style.
+- New codes get their own texts: `no_progress`, `loop_detected`, `action_timeout`, `missing_frame`, `user_override`, `spend_cap`.
+
+**Backend disconnect.** While a session is active and the WebSocket is not connected, the caption shows `backendDown`: "OpenDive backend disconnected — reconnecting…", with an error-red orb.
+- It outranks everything except a mic failure and cannot be dismissed.
+- On reconnect it shows "Backend reconnected".
+- Flight events: `ipc/backend.lost` and `ipc/backend.restored`.
+
+**app_introspection.** `IntrospectionService` runs on its own `com.opendive.introspect` queue (QoS userInitiated), never on the AX snapshot queue or the executor task.
+- `FramePipeline` keeps a reference to the last full-viewport **redacted** JPEG: one lock and one retain, no copy, no work on the frame path.
+- Every result names that frame's `frontmost_app`, as `discovery.py` requires. A request is refused when:
+  - the frontmost app changed since the last frame;
+  - the app is blocklisted;
+  - AX is not trusted.
+- Budgets (`status: partial`, `complete: false` when hit):
+
+  | Kind | Budget |
+  |---|---|
+  | `menu_bar` | 250 ms |
+  | `ax_subtree` | 150 ms |
+  | `visual_ocr` | 400 ms |
+
+- `menu_bar`: walks `AXMenuBar` of the frontmost pid (works with zero windows) and skips the Apple menu.
+  - The walk is pruned by `path_prefix`; `query` matches any path segment or the joined path.
+  - Leaf items only, depth ≤ 4, `max_items` default 40 (cap 200).
+  - Each item: `{id: mN, path, enabled, marked, shortcut}`, with the shortcut taken from AXMenuItemCmdChar, Modifiers, VirtualKey and Glyph, e.g. ⌃⌥⇧⌘.
+- `ax_subtree`: the root is `element_id` (`eN` via `AXSnapshotter.handle(for:)`, `xN` via the scoped table), else the focused window plus other windows, filtered by `roi`.
+  - `all_roles` includes containers.
+  - Each item: `{id: xN, role, role_description, label, help, value (string/number/bool only), enabled, selected, bounds 0..1000, actions}`.
+  - Secure fields are never read or listed; items over redacted regions are dropped.
+- `visual_ocr`: decodes the redacted frame, crops to `roi`, and runs `VNRecognizeTextRequest`. Recognition is accurate for an ROI ≤ 25% of the frame, fast otherwise.
+  - Boxes are converted from bottom-left to top-left viewport 0..1000.
+  - Text inside redacted regions (the redaction labels) is dropped.
+- Scoped `mN`/`xN` ids belong to one pid and generation. A new app or window title, or a new request of the same kind, invalidates them.
+- `mouse_click(element_id: "xN")` resolves through the same table.
+
+**native_commands** (ACT only; Guide-mode refusal is unchanged):
+- `menu_select`:
+  - takes `menu_id` (the latest menu_bar result, same pid) or `path` (a pruned live walk, matched case- and `…`-insensitively);
+  - checks `AXEnabled`, then sends AXPress with a 0.5 s messaging timeout;
+  - errors are clear and actionable; a "did not confirm within 0.5 s (it may be showing a dialog)" is reported as an error, never a hang;
+  - no pointer movement, so it does not go through the occlusion guard.
+- `ax_action`:
+  - re-checks pid and secure role, then sends press/show_menu/confirm/increment/decrement only if the element lists that action (the error names the actions it does support);
+  - `set_value` requires `AXUIElementIsAttributeSettable` and writes a number when the current value is numeric.
+- `mouse_path`:
+  - 2…512 points (the daemon's limit; the requested 64 would reject valid daemon calls);
+  - `duration_ms` default 350, clamped to 40…4000;
+  - modifiers cmd/shift/opt/ctrl;
+  - the occlusion/off-target guard checks the start point;
+  - samples run at a constant ~120 Hz, hit every vertex, and check for takeover/cancel before each step.
+  - `MousePathDriver` (Core) releases the button and every pressed modifier, in reverse order, on every abort or failure path.
+  - Unit tests caught and fixed a flag leak: a modifier whose key-down failed used to stay in the release flags.
+
+**Results.**
+- `swift test`: **325/325**, including two real-daemon strict-validation suites:
+  - app `introspect.result` ok/partial/error items pass pydantic;
+  - daemon-encoded `turn.outcome`, `introspect.request` and native `action.execute` (`wire_args()`) decode in Swift;
+  - the capability cross-check passes again.
+- Clean build: 0 warnings. `./scripts/bundle.sh release` succeeded; `codesign --verify --strict` OK (Terminal Local Signing).
+- `--v11-integration /tmp/opendive-v13-v11.txt`, real daemon, frontmost app Google Chrome: **all checks passed**. The new turn 3:
+
+  | Kind | Status | Result | Time |
+  |---|---|---|---|
+  | `menu_bar` "window" | `partial` (more than 40 matches, capped) | 40 items | 119.7 ms |
+  | `visual_ocr` | `ok` | 4 lines | 274.5 ms |
+  | `ax_subtree` | `ok` | 13 items | 10.1 ms |
+
+  - The daemon fed every result to the model.
+  - `turn.outcome` arrived for all 3 turns (`completed/ok`).
+  - The dry-run reflex still posted 0 CGEvents.
+  - The real log directory was untouched.
+- Native commands are covered by unit and wire tests, not by the live harness, which would press real menus.
+- Not run: `--perf-bench` / `--live-selftest`, which post real input; relaunch the new bundle first.
+  - The hot path is unchanged in code: one reference store per full frame. The `xN` lookup only happens for `x`-prefixed ids.
+
+## Round 2 hill-climb — Freeform drags, launch-arg settings (2026-12-15)
+
+**Freeform drag forensics** (`/tmp/opendive-bench-runs/run-hivx33az`). Frames are 1024×730 px of a 1113×793 pt tight viewport.
+
+The root cause is **coordinates, not drag mechanics**: the model sent the frame's *pixel* y as the normalized y. Because 1024 px ≈ 1000, x happens to come out right; y does not (730 px ≠ 1000).
+
+| Case | Handle (pixel → correct normalized) | What the model sent | Effect |
+|---|---|---|---|
+| blue-rectangle drags 1–3 | right-middle at px (585, 403) → norm (571, 552) | from (571, 403/404) = px y ≈ 295 | started ~118 pt above the handle on empty canvas (rubber-band select). The other "handle" actions were clicks. |
+| blue-rectangle drag 4 | top-right corner, px y 333 | from (571, 445) = px y 325 | started ~9 pt above the corner handle |
+| diagonal-line drag 1 | endpoint px (585, 335) → norm (571, 459) | from (570, 458) → (570, 640): correct normalized coordinates | **moved the endpoint exactly to the target** (frame 6), with the old mechanics. The model's own target made the line horizontal. |
+| diagonal-line drags 2–3 | endpoint now at px y 467 = norm 640 | from (570, 471) ≈ pixel y | empty canvas |
+
+Freeform's Line shape is already diagonal when inserted.
+
+**App-side changes.**
+- `mouse_drag` and `mouse_path` now share `MousePathDriver` with `DragTiming.handle`, at +145 ms per drag:
+  1. `mouseMoved` at the start, then 40 ms hover;
+  2. `leftMouseDown` (clickState 1), then 70 ms hold;
+  3. `leftMouseDragged` at ~120 Hz, constant speed, carrying integer `mouseEventDeltaX/Y` with no drift;
+  4. 35 ms settle, then `leftMouseUp`.
+
+  Takeover is checked before every step, and the button and modifiers are always released. `mouse_click` is unchanged. `mouse_drag` now also honours `modifiers`.
+- `action/pointer` now logs drags too: `norm` = start, `to_norm` = end, `path_points`, plus the AX role/label at the start point. Before this, drags were invisible in the flight log.
+- `SettingsStore` reads every Bool and Double through `DefaultsValue`. `-ttsEnabled NO` / `-pttEnabled YES` arrive as strings in the argument domain and were dropped by `as? Bool`; they are now honoured. Unparseable values keep the default.
+
+**Results.** 331/331 tests, including the exact hover → hold → dragged-with-deltas → settle → up sequence, abort during hold, the deltas sum, and a string "NO" in a real UserDefaults suite. 0 warnings; signed bundle, `--verify --strict` OK.
+
+**Proposal 27 (daemon / prompt — the actual Freeform fix; P23–P26 are the audit's v1.3 proposals).** Tell the model that x and y are 0..1000 of the image's width and height *independently*, and print the frame size, e.g. "image is 1024×730; y=500 is the middle row". Or switch to pixel coordinates with the daemon converting, since it knows `width` and `height` from `frame_meta`.
+- A handle drag whose start lands on empty canvas is a cheap, detectable symptom, from `ax_role` / `window_under` in `action/pointer`.
+- For resize, prefer `inspect_ui` plus `ax_action set_value` on the Arrange inspector's Size fields.
+
+## Round 3 — self-focus, real triggers, takeover forensics (2026-12-15)
+
+Source: `/tmp/round2-freeform-forensics.md`.
+
+**Self-focus.** `focus_app("OpenDive")` is now refused with `Refused: cannot focus OpenDive itself; focus the target app instead` (`SelfFocusPolicy`).
+- Checked twice: by name before resolution (OpenDive / opendive.app / com.opendive.app / the running bundle's name or id), and by resolved bundle id or path before `openApplication`.
+- `openApplication` is never called on our own bundle. Flight: `action/focus_app.self_refused`.
+- Second safeguard: `applicationShouldHandleReopen` reads the reopen Apple event's sender pid (`ReopenPolicy`).
+  - Sender is OpenDive → ignored, no toggle.
+  - Dock → trigger `dock`. Any other app → `reopen`. Unknown sender → `dock`.
+  - Flight: `app/reopen` (sender pid, sender bundle, decision).
+
+**Triggers.** `session/stop` now logs `trigger` (hotkey|menu|orb|dock|text|reopen), as `session/start` already did. The wire `session.stop.reason` stays `user_hotkey` for toggles (contract unchanged).
+
+**Takeover forensics.** `tap/decision` (written only on takeover / Esc×2, so there is no per-event cost) now adds:
+- `magic_tag`, `user_data` (hex), `event_source_state`, `source_pid`, `source_is_self`;
+- `delta`, `anchor`, `distance_from_anchor`, `ms_since_synthetic`;
+- `active_synthetic_path {from, to, age_ms}` and `distance_from_path`.
+
+The executor publishes each glide or drag segment through `ExecutorHooks.syntheticPath`. Detection thresholds and Esc×2 are unchanged (tested).
+
+**Results.** `swift test` 338/338; clean build 0 warnings. After the all-clear: `./scripts/bundle.sh release` OK, `codesign --verify --strict` OK, Authority=Terminal Local Signing (build 22:57).

@@ -346,6 +346,10 @@ private struct ShortcutsPane: View {
                 }
             }
         }
+        .onAppear { model.refreshHotkeyConflicts() } // Settings open: re-read other apps' shortcuts
+        if !model.hotkeyConflicts.isEmpty {
+            HotkeyConflictBanner(model: model, settings: settings).padding(.vertical, 6)
+        }
         SettingRow(label: "Emergency kill shortcut", help: "Global CGEventTap double-press within 400 ms") {
             HStack(spacing: 4) { Keycap(text: "Esc"); Keycap(text: "Esc") }
         }

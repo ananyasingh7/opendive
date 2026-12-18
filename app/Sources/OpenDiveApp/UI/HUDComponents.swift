@@ -84,6 +84,8 @@ struct PillIconButton: View {
 struct VoiceCaptionChip: View {
     let caption: VoiceCaption
     let level: Float
+    /// Dismiss button for turn-end notices (nil hides it).
+    var onDismiss: (() -> Void)?
 
     private var isWorking: Bool {
         if case .working = caption { return true }
@@ -97,10 +99,20 @@ struct VoiceCaptionChip: View {
         case .heard: return Theme.userText
         case .muted, .modelsNotReady, .hidden: return Theme.textMuted
         case .noInput, .micUnavailable: return Theme.dangerText
+        case .needsYou, .stopped: return TurnEndNoticeChip.tint(caption.turnEndSeverity ?? .info)
+        case .backendDown: return Theme.dangerText
         }
     }
 
     var body: some View {
+        if caption.isTurnEndNotice {
+            TurnEndNoticeChip(caption: caption, onDismiss: onDismiss)
+        } else {
+            liveChip
+        }
+    }
+
+    private var liveChip: some View {
         HStack(spacing: 8) {
             leading
             content
@@ -133,7 +145,9 @@ struct VoiceCaptionChip: View {
             Image(systemName: "arrow.down.circle").foregroundStyle(tint).font(.system(size: 12))
         case .noInput, .micUnavailable:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(tint).font(.system(size: 11))
-        case .hidden:
+        case .backendDown:
+            ProgressView().controlSize(.mini).tint(tint)
+        case .hidden, .needsYou, .stopped:
             EmptyView()
         }
     }
@@ -167,9 +181,106 @@ struct VoiceCaptionChip: View {
             Text("No mic signal — check the input device in Sound settings").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
         case .modelsNotReady(let detail), .micUnavailable(let detail):
             Text(detail).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
-        case .hidden:
+        case .backendDown(let detail):
+            Text(detail).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.textPrimary)
+        case .hidden, .needsYou, .stopped:
             EmptyView()
         }
+    }
+}
+
+/// Why the last turn ended: the model's question ("Needs your answer"), its reply when voice is off, or why it stopped.
+/// Multi-line (a question must be readable in full), tinted by severity, with a dismiss button.
+struct TurnEndNoticeChip: View {
+    let caption: VoiceCaption
+    var onDismiss: (() -> Void)?
+
+    static let maxWidth: CGFloat = 400
+
+    static func tint(_ severity: TurnEndSeverity) -> Color {
+        switch severity {
+        case .question: return Color(hex: 0xF59E0B)
+        case .error: return Theme.dangerText
+        case .stopped: return Color(hex: 0x94A3B8)
+        case .info: return Theme.listen
+        }
+    }
+
+    /// Title, SF Symbol and tint per turn-outcome status (v1.3), else per legacy severity.
+    static func style(status: TurnOutcomePayload.Status?, reason: TurnEndReason, severity: TurnEndSeverity)
+        -> (title: String, symbol: String, tint: Color) {
+        switch status {
+        case .needsInput?: return ("Needs your answer", "questionmark.bubble.fill", tint(.question))
+        case .completed?: return ("Done", "checkmark.circle.fill", Color(hex: 0x4ADE80))
+        case .partial?: return ("Partly done", "circle.lefthalf.filled", Color(hex: 0x60A5FA))
+        case .blocked?: return ("Blocked", "hand.raised.fill", Color(hex: 0xFB923C))
+        case .failed?: return ("Couldn't finish", "exclamationmark.octagon.fill", tint(.error))
+        case .cancelled?: return ("Cancelled", "xmark.circle.fill", tint(.stopped))
+        case .interrupted?: return ("Interrupted", "pause.circle.fill", tint(.stopped))
+        case nil:
+            switch severity {
+            case .question: return ("Needs your answer", "questionmark.bubble.fill", tint(.question))
+            case .error: return ("Couldn't finish", "exclamationmark.octagon.fill", tint(.error))
+            case .stopped: return (reason == .bargeIn ? "Stopped" : "Stopped early", "pause.circle.fill", tint(.stopped))
+            case .info: return ("OpenDive", "text.bubble.fill", tint(.info))
+            }
+        }
+    }
+
+    private var resolvedStyle: (title: String, symbol: String, tint: Color) {
+        switch caption {
+        case .stopped(let reason, _, _, let status):
+            return Self.style(status: status, reason: reason, severity: caption.turnEndSeverity ?? .info)
+        default:
+            return Self.style(status: nil, reason: .needsInput, severity: caption.turnEndSeverity ?? .info)
+        }
+    }
+
+    private var title: String { resolvedStyle.title }
+
+    private var message: (text: String, hint: String?) {
+        switch caption {
+        case .needsYou(let text): return (text, nil)
+        case .stopped(_, let text, let hint, _): return (text, hint)
+        default: return ("", nil)
+        }
+    }
+
+    var body: some View {
+        let style = resolvedStyle
+        let tint = style.tint
+        let symbol = style.symbol
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: symbol).foregroundStyle(tint).font(.system(size: 13)).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(tint)
+                Text(message.text)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let hint = message.hint {
+                    Text(hint).font(.system(size: 11.5)).foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .frame(maxWidth: Self.maxWidth - 70, alignment: .leading)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.chromeSolid))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(tint.opacity(0.55), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(message.text) \(message.hint ?? "")")
     }
 }
 
@@ -239,6 +350,40 @@ struct TranscriptRow: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Theme.surface2))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline, lineWidth: 1))
             }
+        }
+    }
+}
+
+// MARK: - Hotkey conflict
+
+/// Non-blocking warning that another app uses the same global shortcut, with a one-click switch to the default.
+struct HotkeyConflictBanner: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var settings: SettingsStore
+    var compact = false
+
+    var body: some View {
+        if let first = model.hotkeyConflicts.first {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(hex: 0xF59E0B)).font(.system(size: 11))
+                Text(first.warning + (model.hotkeyConflicts.count > 1 ? " (+\(model.hotkeyConflicts.count - 1) more)" : ""))
+                    .font(.system(size: compact ? 11 : 11.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(compact ? 2 : 3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if settings.hotkey != .default, model.defaultHotkeyIsFree {
+                    Button("Switch to \(HotkeySpec.default.displayString.replacingOccurrences(of: " + ", with: ""))") {
+                        model.switchToDefaultHotkey()
+                    }
+                    .buttonStyle(.graphite)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0xF59E0B, alpha: 0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color(hex: 0xF59E0B, alpha: 0.35), lineWidth: 1))
         }
     }
 }

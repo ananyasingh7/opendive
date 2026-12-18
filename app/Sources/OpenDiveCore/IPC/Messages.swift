@@ -367,6 +367,24 @@ public struct StateChangedPayload: Codable, Equatable, Sendable {
     public var state: SessionState
     public var previous: SessionState?
     public var reason: String?
+    /// Forward-compatible (proposal P23, not yet sent by the daemon): human-readable explanation of why a turn ended.
+    public var message: String?
+    /// Forward-compatible (proposal P23): the turn ended waiting for the user's answer.
+    public var needsInput: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case state, previous, reason, message
+        case needsInput = "needs_input"
+    }
+
+    public init(state: SessionState, previous: SessionState? = nil, reason: String? = nil, message: String? = nil,
+                needsInput: Bool? = nil) {
+        self.state = state
+        self.previous = previous
+        self.reason = reason
+        self.message = message
+        self.needsInput = needsInput
+    }
 }
 
 public struct RequestFramePayload: Codable, Equatable, Sendable {
@@ -492,9 +510,20 @@ public struct ActionArgs: Codable, Equatable, Sendable {
     public var appName: String?
     public var ms: Int?
     public var reason: String?
+    /// v1.3 `menu_select`: menu titles from the menu bar down, e.g. ["Insert", "Shape", "Oval"].
+    public var path: [String]?
+    /// v1.3 `menu_select`: an `mN` id from the latest `introspect.result` (menu_bar).
+    public var menuId: String?
+    /// v1.3 `ax_action`: press | show_menu | confirm | increment | decrement | set_value.
+    public var action: String?
+    /// v1.3 `ax_action` `set_value`.
+    public var value: String?
+    /// v1.3 `mouse_path`: [[x, y], …] in 0..1000 viewport coordinates.
+    public var points: [[Double]]?
 
     enum CodingKeys: String, CodingKey {
-        case x, y, button, clicks, modifiers, dx, dy, text, submit, keys, ms, reason
+        case x, y, button, clicks, modifiers, dx, dy, text, submit, keys, ms, reason, path, action, value, points
+        case menuId = "menu_id"
         case elementId = "element_id"
         case fromX = "from_x"
         case fromY = "from_y"
@@ -512,7 +541,8 @@ public struct ActionArgs: Codable, Equatable, Sendable {
         toX: Double? = nil, toY: Double? = nil, durationMs: Int? = nil, dx: Double? = nil,
         dy: Double? = nil, text: String? = nil, submit: Bool? = nil, clearFirst: Bool? = nil,
         keys: [String]? = nil, repeat: Int? = nil, appName: String? = nil, ms: Int? = nil,
-        reason: String? = nil
+        reason: String? = nil, path: [String]? = nil, menuId: String? = nil, action: String? = nil,
+        value: String? = nil, points: [[Double]]? = nil
     ) {
         self.x = x
         self.y = y
@@ -535,6 +565,11 @@ public struct ActionArgs: Codable, Equatable, Sendable {
         self.appName = appName
         self.ms = ms
         self.reason = reason
+        self.path = path
+        self.menuId = menuId
+        self.action = action
+        self.value = value
+        self.points = points
     }
 }
 
@@ -547,6 +582,13 @@ public enum ActionTool: String, Codable, Sendable, CaseIterable {
     case keyPress = "key_press"
     case focusApp = "focus_app"
     case wait
+    /// v1.3 `native_commands`.
+    case menuSelect = "menu_select"
+    case axAction = "ax_action"
+    case mousePath = "mouse_path"
+
+    /// Needs the `native_commands` capability.
+    public var isNative: Bool { [.menuSelect, .axAction, .mousePath].contains(self) }
 }
 
 public struct ActionSpec: Codable, Equatable, Sendable {

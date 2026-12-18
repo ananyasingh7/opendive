@@ -16,6 +16,9 @@ struct OrbControlsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if !model.hotkeyConflicts.isEmpty {
+                HotkeyConflictBanner(model: model, settings: settings, compact: true)
+            }
             commandField
             HStack(spacing: 8) {
                 SegmentedPair(
@@ -119,7 +122,7 @@ struct OrbControlsView: View {
     private var sessionButton: some View {
         let active = model.sessionState.isActive
         return Button {
-            if active { model.stopButton() } else { model.startSession() }
+            if active { model.stopButton() } else { model.startSession(trigger: .orb) }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: active ? "stop.fill" : "power").font(.system(size: 10, weight: .semibold))
@@ -162,6 +165,24 @@ struct OrbControlsView: View {
 
     private var transcript: some View {
         VStack(spacing: 0) {
+            if let pinned = model.pinnedTurnEnd {
+                let style = TurnEndNoticeChip.style(status: pinned.status, reason: pinned.reason, severity: pinned.severity)
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: style.symbol)
+                        .foregroundStyle(style.tint)
+                        .font(.system(size: 11))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pinned.text).foregroundStyle(Theme.textPrimary)
+                        if let hint = pinned.hint { Text(hint).foregroundStyle(Theme.textSecondary) }
+                    }
+                    .font(.system(size: 11.5))
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(style.tint.opacity(0.10))
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 9) {
@@ -258,7 +279,8 @@ struct OrbCaptionView: View {
                     .overlay(Capsule().strokeBorder(Theme.hairlineStrong, lineWidth: 1))
                     .fixedSize()
             } else if model.voiceCaption.isVisible {
-                VoiceCaptionChip(caption: model.voiceCaption, level: model.localMicLevel)
+                VoiceCaptionChip(caption: model.voiceCaption, level: model.localMicLevel,
+                                 onDismiss: model.voiceCaption.isTurnEndNotice ? { model.dismissTurnEnd() } : nil)
             }
         }
         .padding(6) // shadow room; the panel is sized to fit

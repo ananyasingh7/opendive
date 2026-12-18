@@ -1,5 +1,6 @@
 // ABOUTME: Pure state machine behind the live voice caption chip above the pill: Listening… → Transcribing… → Heard "…",
-// ABOUTME: plus muted / no mic signal / voice models not ready / mic unavailable statuses. Time is injected for tests.
+// ABOUTME: plus muted / no mic signal / voice models not ready / mic unavailable statuses, and why a turn ended
+// ABOUTME: (Needs your answer / Stopped / error) so OpenDive never goes quiet without saying why. Time is injected for tests.
 
 import Foundation
 
@@ -19,8 +20,41 @@ public enum VoiceCaption: Equatable, Sendable {
     case noInput
     case modelsNotReady(String)
     case micUnavailable(String)
+    /// The model asked the user something; stays until they speak, type or dismiss it.
+    case needsYou(String)
+    /// A turn ended (finished reply with voice off, stopped, interrupted or failed): why, plus an optional next step.
+    case stopped(reason: TurnEndReason, text: String, hint: String?, status: TurnOutcomePayload.Status? = nil)
+    /// The daemon connection dropped mid-session (it restarts and reconnects on its own).
+    case backendDown(String)
 
     public var isVisible: Bool { self != .hidden }
+
+    /// A turn-end explanation the user can dismiss.
+    public var isTurnEndNotice: Bool {
+        switch self {
+        case .needsYou, .stopped: return true
+        default: return false
+        }
+    }
+
+    /// Orb cue for this caption (nil = the session state decides alone). A lost backend reads as an error.
+    public var turnEndSeverity: TurnEndSeverity? {
+        switch self {
+        case .needsYou: return .question
+        case .stopped(let reason, _, _, let status): return status.map(Self.severity(of:)) ?? reason.severity
+        case .backendDown: return .error
+        default: return nil
+        }
+    }
+
+    static func severity(of status: TurnOutcomePayload.Status) -> TurnEndSeverity {
+        switch status {
+        case .completed: return .info
+        case .needsInput: return .question
+        case .failed: return .error
+        case .partial, .blocked, .cancelled, .interrupted: return .stopped
+        }
+    }
 }
 
 public struct VoiceCaptionTracker: Sendable {
@@ -34,6 +68,8 @@ public struct VoiceCaptionTracker: Sendable {
     public static let silentInputGrace: TimeInterval = 3
 
     public var muted = false
+    /// Set while the daemon connection is down during a session; outranks everything but a mic failure.
+    public var backendDown: String?
     public var models: ModelsStatusPayload?
     /// Label of the action being executed (nil → generic "Thinking…" / "Working…").
     public var activity: String?
@@ -51,6 +87,7 @@ public struct VoiceCaptionTracker: Sendable {
     private var speechEndedAt: Date?
     private var partial: (text: String, at: Date)?
     private var heard: (text: String, at: Date)?
+    private var turnEnd: (notice: TurnEndNotice, at: Date)?
 
     public init() {}
 
@@ -93,10 +130,31 @@ public struct VoiceCaptionTracker: Sendable {
             partial = nil
             speechEndedAt = nil
             heard = trimmed.isEmpty ? nil : (trimmed, now)
+            if !trimmed.isEmpty { turnEnd = nil } // the user's words replace the explanation
         } else if !trimmed.isEmpty {
             partial = (trimmed, now)
+            if !Self.isPlaceholder(trimmed) { turnEnd = nil }
         }
     }
+
+    /// The daemon's "Listening…" / "Transcribing…" status strings are not the user's words.
+    static func isPlaceholder(_ text: String) -> Bool {
+        ["Listening…", "Listening...", "Transcribing…", "Transcribing..."].contains(text)
+    }
+
+    /// A turn just ended (THINKING/ACTING → LISTENING); `notice` nil clears any previous one.
+    public mutating func observeTurnEnd(_ notice: TurnEndNotice?, at now: Date) {
+        turnEnd = notice.map { ($0, now) }
+        // The explanation replaces the echo of the command that started the turn.
+        if notice != nil { heard = nil }
+    }
+
+    /// User dismissed the notice, typed a command, or pressed Esc.
+    public mutating func dismissTurnEnd() {
+        turnEnd = nil
+    }
+
+    public var activeTurnEnd: TurnEndNotice? { turnEnd?.notice }
 
     public mutating func reset() {
         self = VoiceCaptionTracker()
@@ -138,10 +196,13 @@ public struct VoiceCaptionTracker: Sendable {
     public mutating func caption(at now: Date, state: SessionState) -> VoiceCaption {
         guard state.isActive else { return .hidden }
         if let micError { return .micUnavailable(micError) }
+        if let backendDown { return .backendDown(backendDown) }
 
         if let p = partial, now.timeIntervalSince(p.at) > Self.transcribingTimeout { partial = nil }
         if let ended = speechEndedAt, now.timeIntervalSince(ended) > Self.transcribingTimeout { speechEndedAt = nil }
         let working = state == .thinking || state == .acting
+        if working { turnEnd = nil } // a new turn started
+        if let t = turnEnd, let hold = t.notice.hold, now.timeIntervalSince(t.at) > hold { turnEnd = nil }
         if let h = heard, now.timeIntervalSince(h.at) > Self.heardHold, !working, !assistantSpeaking { heard = nil }
 
         let modelsReady = models?.allReady ?? true
@@ -150,6 +211,12 @@ public struct VoiceCaptionTracker: Sendable {
             if let partial, !muted { return .transcribing(partial.text) }
             let status = activity ?? (state == .thinking ? WorkingStatus.thinking : WorkingStatus.working)
             return .working(status: status, heard: heard?.text)
+        }
+        // Live words win over a stale explanation; otherwise the explanation wins over everything idle.
+        if let partial, !muted, !Self.isPlaceholder(partial.text) { return .transcribing(partial.text) }
+        if let t = turnEnd {
+            if t.notice.severity == .question { return .needsYou(t.notice.text) }
+            return .stopped(reason: t.notice.reason, text: t.notice.text, hint: t.notice.hint, status: t.notice.status)
         }
         if muted { return heard.map { .heard($0.text) } ?? .muted }
         if let partial { return .transcribing(partial.text) }

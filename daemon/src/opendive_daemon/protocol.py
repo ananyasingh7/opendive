@@ -1,4 +1,4 @@
-"""Version 1 with negotiated 1.1 extensions. Validate both directions at the socket boundary."""
+"""Version 1 with negotiated 1.3 extensions. Validate both directions at the socket boundary."""
 
 import struct
 import time
@@ -8,7 +8,15 @@ from uuid import uuid4
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, create_model, model_validator
 
-CAPABILITIES = ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
+CAPABILITIES = [
+    "post_action_push",
+    "roi_capture",
+    "frame_timing",
+    "reactive_reflex",
+    "turn_outcomes",
+    "app_introspection",
+    "native_commands",
+]
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 Mode = Literal["act", "guide"]
 Speed = Literal["normal", "fastest"]
@@ -22,6 +30,9 @@ Desktop = Literal[
     "mouse_click",
     "mouse_move",
     "mouse_drag",
+    "menu_select",
+    "ax_action",
+    "mouse_path",
     "scroll",
     "type_text",
     "key_press",
@@ -257,7 +268,69 @@ class ReactiveEnded(Schema):
     error: str | None = None
 
 
+InspectionKind = Literal["menu_bar", "ax_subtree", "visual_ocr"]
+
+
+class IntrospectRequest(Schema):
+    request_id: UID
+    kind: InspectionKind
+    query: str | None = None
+    path_prefix: list[Name] | None = None
+    element_id: Name | None = None
+    roi: Bounds | None = None
+    depth: int = 5
+    all_roles: bool = True
+    max_items: int = 40
+
+
+class IntrospectResult(Schema):
+    request_id: UID
+    kind: InspectionKind
+    status: Literal["ok", "partial", "error"]
+    app: App | None = None
+    complete: bool
+    elapsed_ms: float
+    items: list[dict]
+    error: str | None = None
+
+
+class TurnOutcome(Schema):
+    turn_id: UID
+    status: Literal[
+        "completed",
+        "partial",
+        "blocked",
+        "failed",
+        "cancelled",
+        "interrupted",
+        "needs_input",
+    ]
+    code: Literal[
+        "ok",
+        "action_limit",
+        "no_progress",
+        "loop_detected",
+        "off_target_limit",
+        "network_error",
+        "model_error",
+        "unexpected_error",
+        "action_timeout",
+        "missing_frame",
+        "barge_in",
+        "user_override",
+        "spend_cap",
+        "needs_input",
+    ]
+    message: Name
+    completed: list[str]
+    remaining: list[str]
+    retryable: bool
+    actions: int = Field(ge=0)
+    elapsed_ms: int = Field(ge=0)
+
+
 Incoming = {
+    "introspect.result": IntrospectResult,
     "reactive.event": ReactiveEvent,
     "reactive.ended": ReactiveEnded,
     "ping": Empty,
@@ -345,6 +418,8 @@ Annotation = schema(
     data=Highlight | Arrow | Callout | Diagram | schema("Draw", strokes=list[Stroke]),
 )
 Outgoing = {
+    "turn.outcome": TurnOutcome,
+    "introspect.request": IntrospectRequest,
     "reactive.start": ReactiveStart,
     "reactive.cancel": schema(
         "ReactiveCancel",
@@ -352,7 +427,14 @@ Outgoing = {
         reason=Literal["barge_in", "user_override", "session_stop", "daemon_cancel"],
     ),
     "pong": Empty,
-    "state.changed": schema("Change", state=State, previous=State, reason=str),
+    "state.changed": schema(
+        "Change",
+        state=State,
+        previous=State,
+        reason=str,
+        message=(str | None, None),
+        needs_input=(bool, False),
+    ),
     "perception.request_frame": schema(
         "Capture",
         reason=Literal["turn_start", "observe", "post_action", "roi"],

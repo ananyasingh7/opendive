@@ -11,7 +11,7 @@ from benchmarks.cross_app import correct
 from benchmarks.diet import CAPS, OLD, paired
 from opendive_daemon.harness import Context, serialize
 from opendive_daemon.protocol import Settings, unpack
-from opendive_daemon.tools import ACTIONS, TOOLS, Batch, catalog
+from opendive_daemon.tools import ACTIONS, DISCOVERY, NATIVE, TOOLS, Batch, catalog
 from opendive_daemon.voice import Worker
 from opendive_daemon.worker import clauses
 
@@ -40,10 +40,10 @@ def test_catalog_separation(caps):
         modes.append(names)
     act, guide = modes
     assert act & guide == {"speak", "task_complete"} | (
-        {"inspect_region"} if caps else set()
+        {"inspect_region", *DISCOVERY} if caps else set()
     )
     assert act - guide == set(ACTIONS) | {"batch_actions"} | (
-        {"reactive_click"} if caps else set()
+        {"reactive_click", *NATIVE} if caps else set()
     )
     assert guide - act == {
         x for x in TOOLS if x.startswith("annotate_") or x == "clear_annotations"
@@ -56,9 +56,13 @@ def test_slim_projection_preserves_strict_batch_validation():
         t["function"] for t in schemas if t["function"]["name"] == "batch_actions"
     )
     assert b"$defs" not in serialize(schemas)
-    assert len(serialize(schemas)) < len(serialize(OLD["tools"])) * 0.4
+    assert (
+        len(serialize(catalog(False, CAPS - {"native_commands", "app_introspection"})))
+        < len(serialize(OLD["tools"])) * 0.4
+    )
+    assert len(serialize(schemas)) < len(serialize(OLD["tools"])) * 0.55
     step = batch["parameters"]["properties"]["actions"]["items"]
-    assert set(step["properties"]["tool"]["enum"]) == set(ACTIONS)
+    assert set(step["properties"]["tool"]["enum"]) == set(ACTIONS) | set(NATIVE)
     assert step["properties"]["args"] == {"type": "object"}
     with pytest.raises(ValidationError):
         Batch(actions=[{"tool": "mouse_click", "args": {"x": 20, "reason": "bad"}}])

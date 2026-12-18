@@ -12,6 +12,8 @@ struct OrbFrameInput {
     /// Monotonic counter: every change emits one pulse ring.
     var pulse: Int
     var hovering: Bool
+    /// Voice responses are off: a small speaker-slash glyph sits on the rim so silence is never mistaken for a stall.
+    var ttsMuted = false
 }
 
 struct OrbRGB: Equatable {
@@ -39,6 +41,8 @@ struct OrbStyle: Equatable {
     /// Extra amplitude per unit of audio level.
     var audioGain: Double
     var brightness: Double
+    /// Strength (0…1) of the slow beacon ring that breathes outside the sphere (needs-you / error cues).
+    var beacon: Double = 0
 
     static func of(_ mood: OrbMood) -> OrbStyle {
         switch mood {
@@ -63,6 +67,15 @@ struct OrbStyle: Equatable {
         case .alert:
             return OrbStyle(a: OrbRGB(r: 1.00, g: 0.30, b: 0.32), b: OrbRGB(r: 1.00, g: 0.64, b: 0.18),
                             spin: 0.9, twist: 0.5, ripple: 0.09, flow: 1.6, audioGain: 0.1, brightness: 1.05)
+        case .needsYou: // waiting for the user's answer: warm amber, slow, with a gentle breathing beacon
+            return OrbStyle(a: OrbRGB(r: 1.00, g: 0.70, b: 0.20), b: OrbRGB(r: 1.00, g: 0.52, b: 0.30),
+                            spin: 0.35, twist: 0.3, ripple: 0.06, flow: 0.7, audioGain: 0.12, brightness: 1.0, beacon: 1)
+        case .stopped: // stopped short: muted cool slate, almost still
+            return OrbStyle(a: OrbRGB(r: 0.40, g: 0.56, b: 0.74), b: OrbRGB(r: 0.52, g: 0.60, b: 0.70),
+                            spin: 0.16, twist: 0.15, ripple: 0.045, flow: 0.3, audioGain: 0.1, brightness: 0.7)
+        case .error: // failed: red, steady ring (the flash comes from the pulse fired when the error arrives)
+            return OrbStyle(a: OrbRGB(r: 1.00, g: 0.24, b: 0.28), b: OrbRGB(r: 0.92, g: 0.36, b: 0.42),
+                            spin: 0.3, twist: 0.2, ripple: 0.05, flow: 0.5, audioGain: 0.1, brightness: 0.95, beacon: 0.55)
         }
     }
 
@@ -71,7 +84,7 @@ struct OrbStyle: Equatable {
         func l(_ x: Double, _ y: Double) -> Double { x + (y - x) * t }
         return OrbStyle(a: a.mix(target.a, t), b: b.mix(target.b, t), spin: l(spin, target.spin), twist: l(twist, target.twist),
                         ripple: l(ripple, target.ripple), flow: l(flow, target.flow), audioGain: l(audioGain, target.audioGain),
-                        brightness: l(brightness, target.brightness))
+                        brightness: l(brightness, target.brightness), beacon: l(beacon, target.beacon))
     }
 }
 
@@ -85,6 +98,7 @@ final class OrbAnimator {
     private(set) var level = 0.0
     private(set) var pulse = 0.0 // 1 → 0 after a reactive hit / action
     private(set) var hover = 0.0
+    private(set) var ttsMuted = 0.0
     private var lastTime: TimeInterval?
     private var lastPulseCount: Int?
 
@@ -103,6 +117,7 @@ final class OrbAnimator {
         lastPulseCount = input.pulse
         pulse = max(0, pulse - dt * 2.6)
         hover += ((input.hovering ? 1 : 0) - hover) * (1 - exp(-dt * 10))
+        ttsMuted += ((input.ttsMuted ? 1 : 0) - ttsMuted) * (1 - exp(-dt * 6))
     }
 }
 
@@ -114,7 +129,7 @@ struct OrbView: View {
 
     var body: some View {
         // Idle / paused moods are slow: 30 fps is visually identical there and halves the cost.
-        let calm = [.idle, .paused].contains(input().mood)
+        let calm = [.idle, .paused, .stopped].contains(input().mood)
         TimelineView(.animation(minimumInterval: calm ? 1.0 / 30 : 1.0 / 60, paused: !running)) { timeline in
             Canvas(rendersAsynchronously: true) { context, size in
                 let frame = input()
@@ -242,6 +257,26 @@ enum OrbRenderer {
             let r = radius * (1.0 + 0.32 * (1 - a.pulse))
             context.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
                            with: .color(s.b.mix(.init(r: 1, g: 1, b: 1), 0.3).color(0.55 * a.pulse)), lineWidth: 1.4)
+        }
+
+        // Beacon: a soft ring breathing just outside the sphere (~0.5 Hz) — "needs you" (amber) / "failed" (red).
+        if s.beacon > 0.01 {
+            let wave = 0.5 + 0.5 * sin(a.breath * 2.7)
+            let r = radius * (1.06 + 0.07 * wave)
+            context.drawLayer { layer in
+                layer.addFilter(.blur(radius: 1.5))
+                layer.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                             with: .color(s.a.color(s.beacon * (0.25 + 0.45 * wave))), lineWidth: 2)
+            }
+        }
+
+        // Voice responses off: a small speaker-slash badge on the lower-right rim.
+        if a.ttsMuted > 0.01 {
+            let badge = CGPoint(x: c.x + radius * 0.74, y: c.y + radius * 0.74)
+            context.fill(Path(ellipseIn: CGRect(x: badge.x - 8, y: badge.y - 8, width: 16, height: 16)),
+                         with: .color(Color(.sRGB, red: 0.05, green: 0.06, blue: 0.09, opacity: 0.9 * a.ttsMuted)))
+            context.draw(Text(Image(systemName: "speaker.slash.fill")).font(.system(size: 8.5))
+                            .foregroundColor(.white.opacity(0.75 * a.ttsMuted)), at: badge)
         }
     }
 }

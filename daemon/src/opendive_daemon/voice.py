@@ -164,13 +164,47 @@ class Worker:
             self.proc = self.pending = None
 
 
+def phantom(text, peak_rms, speech_ms, vad_peak):
+    """Low level alone cannot distinguish a quiet speaker from room noise."""
+    if peak_rms >= 0.009:
+        return False
+    phrase = words(text)
+    tokens = phrase.split()
+    if not tokens or phrase in {
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "music",
+        "applause",
+        "silence",
+        "subtitles",
+        "you",
+    }:
+        return True
+    if len(tokens) >= 6 and (
+        len(tokens) > max(8, speech_ms / 150) or len(set(tokens)) * 2 <= len(tokens)
+    ):
+        return True
+    return (
+        speech_ms < 320
+        and vad_peak < 0.55
+        and not re.match(
+            r"^(?:please|open|scroll|press|stop|cancel|continue|go|show|create|click|zoom|set|switch|next|previous|again|yes|no)\b",
+            phrase,
+        )
+    )
+
+
 class Endpoint:
     def __init__(self):
         self.pre = deque(maxlen=38)  # 1216 ms, including low-energy opening words.
         self.audio = bytearray()
         self.recent = deque(maxlen=13)
+        self.onset = deque(maxlen=13)
         self.silence = 0
         self.speech_ms = 0
+        self.peak_rms = self.vad_peak = 0.0
+        self.last_signal = None
 
     def feed(self, pcm, prob, rms, end, ptt, *, active=False, speed="normal"):
         # Allow brief dips, but require 352 ms of speech to interrupt an
@@ -179,11 +213,16 @@ class Endpoint:
         self.recent.append(talking)
         evidence = sum(self.recent) if active else sum(list(self.recent)[-8:])
         trigger = evidence >= (11 if active else 6) and not self.audio and not ptt
+        if trigger:
+            self.peak_rms = max((level for level, _ in self.onset), default=0.0)
+            self.vad_peak = max((score for _, score in self.onset), default=0.0)
         if trigger or ptt:
             self.audio.extend(b"".join(self.pre))
             self.pre.clear()
         if self.audio or trigger or ptt:
             self.audio.extend(pcm)
+            self.peak_rms = max(self.peak_rms, rms)
+            self.vad_peak = max(self.vad_peak, prob)
             if talking:
                 self.speech_ms += evidence * 32 if trigger else 32
                 self.silence = 0
@@ -191,6 +230,7 @@ class Endpoint:
                 self.silence += 32
         else:
             self.pre.append(pcm)
+            self.onset.append((rms, prob))
         silence_ms = (
             750 if speed == "fastest" else 1250 if self.speech_ms < 1600 else 950
         )
@@ -200,7 +240,9 @@ class Endpoint:
             or len(self.audio) >= 32000 * 60
         ):
             data = bytes(self.audio)
+            signal = (self.peak_rms, self.speech_ms, self.vad_peak)
             self.__init__()
+            self.last_signal = signal
             return trigger, data
         return trigger, None
 
@@ -573,7 +615,11 @@ class Voice:
                 )
                 LOG.info("vad.start ptt=%s state=%s", ptt, self.session.state)
                 if trigger:
-                    if self.spoken and monotonic() < self.playback_until + MATCH_WINDOW:
+                    if active and 0 < rms < 0.009:
+                        self.recorder.event("barge.deferred", reason="quiet_onset")
+                    elif (
+                        self.spoken and monotonic() < self.playback_until + MATCH_WINDOW
+                    ):
                         # Stop audio at VAD onset. Only a distinct final may
                         # interrupt desktop work during the echo window.
                         if self.speaker or monotonic() < self.playback_until:
@@ -611,6 +657,7 @@ class Voice:
                         clip=clip,
                         preview=preview,
                         segment=self.capture_epoch,
+                        signal=self.endpoint.last_signal,
                     )
                 )
                 self.recognition.add_done_callback(self.clear_audio)
@@ -642,6 +689,7 @@ class Voice:
         clip=None,
         preview=None,
         segment=None,
+        signal=None,
     ):
         epoch = self.capture_epoch if segment is None else segment
         if self.stale_segment(epoch, segment):
@@ -719,6 +767,17 @@ class Voice:
             )
             await self.interim(message)
             await self.session.entry("safety", message)
+            return
+        if not ptt and signal and phantom(text, *signal):
+            self.recorder.event(
+                "whisper.phantom",
+                peak_rms=signal[0],
+                speech_ms=signal[1],
+                vad_peak=signal[2],
+            )
+            message = "I couldn't hear a clear command. Please repeat it."
+            await self.interim(message)
+            await self.session.entry("tool", message)
             return
         if segment is not None:
             self.last_published = segment
@@ -829,6 +888,10 @@ class Voice:
             if not audio:
                 self.recorder.event("tts.empty", text=text, latency_ms=synthesis_ms)
                 LOG.warning("tts.empty")
+                await self.session.entry(
+                    "safety",
+                    "Voice playback was empty. See the transcript for the reply.",
+                )
                 continue
             data = bytes(audio)
             clip = self.recorder.clip(

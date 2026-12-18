@@ -28,7 +28,7 @@ struct MenuPopoverView: View {
             MenuRow(title: model.sessionState.isActive ? "End OpenDive" : "Start OpenDive",
                     trailing: AnyView(Keycap(text: model.settings.hotkey.displayString.replacingOccurrences(of: " + ", with: " ")))) {
                 close()
-                model.toggleSession()
+                model.toggleSession(trigger: .menu)
             }
             VoiceMenuRows(model: model, settings: model.settings)
             MenuRow(title: "Switch Act / Guide mode",

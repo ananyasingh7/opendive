@@ -175,8 +175,9 @@ final class InputPolicyTests: XCTestCase {
 }
 
 final class HotkeyAndTelemetryTests: XCTestCase {
-    func testDefaultHotkeyIsOptionSpace() {
-        XCTAssertEqual(HotkeySpec.default.displayString, "⌥ + Space")
+    func testDefaultHotkeyIsOptionShiftSpace() {
+        // ⌥ + Space until 2026-12-15 (clashed with ChatGPT's launcher); see HotkeyConflictTests.
+        XCTAssertEqual(HotkeySpec.default.displayString, "⌥ ⇧ + Space")
         XCTAssertTrue(HotkeySpec.default.isValid)
         XCTAssertFalse(HotkeySpec(keyCode: 0, carbonModifiers: HotkeySpec.carbonShift).isValid)
         XCTAssertEqual(HotkeySpec(keyCode: 40, carbonModifiers: HotkeySpec.carbonControl | HotkeySpec.carbonShift).displayString, "⌃ ⇧ + K")

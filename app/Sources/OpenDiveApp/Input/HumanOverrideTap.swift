@@ -16,6 +16,10 @@ final class HumanOverrideTap: @unchecked Sendable {
     private var fnDown = false
     /// Quartz-global frames of OpenDive's own clickable windows (pill, drawer, chip). Guarded by `lock`.
     private var ownUIRects: [CGRect] = []
+    /// The glide/drag the executor is posting right now, and when OpenDive last moved the cursor (diagnostics only).
+    private var syntheticPath: SyntheticPath?
+    private var lastSyntheticAt: TimeInterval?
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     /// Called on the tap thread. Must be fast and thread-safe.
     var onTakeover: ((OverrideKind) -> Void)?
@@ -43,7 +47,17 @@ final class HumanOverrideTap: @unchecked Sendable {
     }
 
     func noteSyntheticCursor(at point: CGPoint) {
-        lock.withLock { detector.noteSyntheticCursor(at: point) }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.withLock {
+            detector.noteSyntheticCursor(at: point)
+            lastSyntheticAt = now
+        }
+    }
+
+    /// Executor: a synthetic glide/drag from → to is starting (nil when it ends). Logged with any takeover it overlaps.
+    func setSyntheticPath(from: CGPoint?, to: CGPoint?) {
+        let path = from.flatMap { f in to.map { SyntheticPath(from: f, to: $0, startedAt: ProcessInfo.processInfo.systemUptime) } }
+        lock.withLock { syntheticPath = path }
     }
 
     // MARK: Install
@@ -138,11 +152,13 @@ final class HumanOverrideTap: @unchecked Sendable {
             onEscape?()
         }
         let location = event.location
-        let (decision, ownUI, armed) = lock.withLock { () -> (TakeoverDecision, Bool, Bool) in
+        let now = ProcessInfo.processInfo.systemUptime
+        let (decision, ownUI, armed, anchor, path, lastSynthetic) = lock.withLock {
+            () -> (TakeoverDecision, Bool, Bool, CGPoint?, SyntheticPath?, TimeInterval?) in
             let ownUI = ownUIRects.contains { $0.contains(location) }
-            let observed = ObservedInputEvent(kind: kind, location: location, userData: userData,
-                                              timestamp: ProcessInfo.processInfo.systemUptime, insideOwnUI: ownUI)
-            return (detector.process(observed), ownUI, detector.mouseTakeoverArmed)
+            let observed = ObservedInputEvent(kind: kind, location: location, userData: userData, timestamp: now, insideOwnUI: ownUI)
+            let anchor = detector.referencePoint // before process() re-anchors
+            return (detector.process(observed), ownUI, detector.mouseTakeoverArmed, anchor, syntheticPath, lastSyntheticAt)
         }
         // Physical clicks are recorded with the own-UI decision; moves/keys only when they trigger something (never
         // which key the user pressed).
@@ -151,8 +167,17 @@ final class HumanOverrideTap: @unchecked Sendable {
                                                  "takeover_armed": .bool(armed), "decision": .string("\(decision)")])
         }
         if case .none = decision {} else {
-            Flight.rec("tap", "decision", ["decision": .string("\(decision)"), "kind": .string(Self.kindName(kind)),
-                                           "at": Flight.point(location), "inside_own_ui": .bool(ownUI)])
+            // Forensics only on a decision (rare): who posted the event and how it relates to our own glide.
+            var data: [String: JSONValue] = ["decision": .string("\(decision)"), "kind": .string(Self.kindName(kind)),
+                                             "at": Flight.point(location), "inside_own_ui": .bool(ownUI)]
+            let forensics = TakeoverForensics.record(
+                location: location, userData: userData, sourcePid: event.getIntegerValueField(.eventSourceUnixProcessID),
+                ownPid: ownPID, sourceStateId: event.getIntegerValueField(.eventSourceStateID),
+                delta: CGVector(dx: Double(event.getIntegerValueField(.mouseEventDeltaX)),
+                                dy: Double(event.getIntegerValueField(.mouseEventDeltaY))),
+                anchor: anchor, path: path, lastSyntheticAt: lastSynthetic, now: now)
+            data.merge(forensics) { current, _ in current }
+            Flight.rec("tap", "decision", data)
         }
         switch decision {
         case .none: break

@@ -77,6 +77,9 @@ public final class TakeoverDetector {
         self.doubleEscWindow = doubleEscWindow
     }
 
+    /// The jitter reference the next physical move is measured from (diagnostics).
+    public var referencePoint: CGPoint? { anchor }
+
     /// Records where OpenDive last placed the cursor, so the next physical sample is measured from there.
     public func noteSyntheticCursor(at point: CGPoint) {
         anchor = point

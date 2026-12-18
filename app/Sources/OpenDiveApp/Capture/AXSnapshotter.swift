@@ -285,6 +285,11 @@ final class AXSnapshotter: @unchecked Sendable {
 
     // MARK: Live resolution
 
+    /// Live AX handle of `element_id` from the latest snapshot (v1.3 native commands / introspection roots).
+    func handle(for id: String) -> AXUIElement? {
+        queue.sync { handles[id] }
+    }
+
     /// Current Quartz global frame of a previously snapshotted element (re-read live so layout shifts are tolerated).
     func liveFrame(of id: String) -> CGRect? {
         queue.sync {

@@ -25,6 +25,11 @@ public enum WorkingStatus {
             guard let keys = a.keys, !keys.isEmpty else { return "Pressing keys…" }
             return "Pressing \(prettyKeys(keys.joined(separator: "+")))…"
         case .wait: return "Waiting for the screen…"
+        case .menuSelect:
+            guard let last = a.path?.last, !last.isEmpty else { return "Choosing a menu command…" }
+            return "Choosing \(last)…"
+        case .axAction: return a.action == "set_value" ? "Setting a value…" : "Pressing a control…"
+        case .mousePath: return "Drawing…"
         }
     }
 

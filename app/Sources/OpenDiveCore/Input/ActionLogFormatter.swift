@@ -28,6 +28,11 @@ public enum ActionLogFormatter {
         if let keys = a.keys { parts.append("keys=\(keys.joined(separator: "+"))" + ((a.repeat ?? 1) > 1 ? "×\(a.repeat!)" : "")) }
         if let app = a.appName { parts.append("app_name=\(app)") }
         if let ms = a.ms { parts.append("ms=\(ms)") }
+        if let path = a.path { parts.append("path=\(path.joined(separator: " > "))") }
+        if let id = a.menuId { parts.append("menu_id=\(id)") }
+        if let action = a.action { parts.append("action=\(action)") }
+        if a.value != nil { parts.append("value=<\(a.value?.count ?? 0) chars>") }
+        if let points = a.points { parts.append("points=\(points.count)") }
         return "\(action.tool.rawValue)(\(parts.joined(separator: ", ")))"
     }
 

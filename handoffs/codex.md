@@ -666,3 +666,42 @@ Timing varied markedly. Two baseline and three P0 runs per speed included a reve
 - Removed raw dimensions and pixel ranges from model frame headers. Each of the four pointer/ROI tools shares one x,y normalization reminder across its axes (+64 bytes total for Act tools). Validation identifies the offending coordinate and range. Act guidance directs missing controls to menus, visible canvas tools or a question.
 - Focus loss and native `off_target:` refusals now count once per attempt. The first miss prompts refocus and normalized targeting. Two consecutive or three total misses end the turn with a transcript and optional speech. The synthetic Rex → refocus → Chrome sequence stopped at three actions.
 - `cd daemon && uv run --offline pytest -q && uv run ruff check . && uv run ruff format --check .` passed **413 tests in 15.76 s**, lint clean, 52 files formatted. Offline Phase 4 saved-response rescore via `uv run --offline --with pillow python -` retained **36/36 cross-app and 20/20 reactive planning**. No live GUI or model run.
+
+## v1.3 daemon integration
+
+- Negotiated outcome, discovery and native-action capabilities. Every accepted turn shares one terminal reporter. It sends a transcript and, when negotiated, `turn.outcome` plus status text and input state. Stop, takeover, barge-in and mute remain silent. Initial transport failures retry once on a fresh client. A dispatched prefix is never replayed.
+- Act supports menu selection, AX actions and normalized paths. Guide can inspect menus, AX subtrees and OCR. Read results are frame-scoped and a planner must inspect them before acting. Repeated controls and cycles trigger strategy changes. Refused inputs receive separate accounting. Progress checkpoints, read-only reviews, round and time limits bound long tasks. Unrelated goals reset stale summaries.
+- The two historical clock sessions produced nine user clips. Replaying transcript and level data with conservative all-speech evidence rejected only the 0.004501 RMS phantom. The recorded palette cycle triggered a strategy switch. The shared v1.3 schema update subsequently passed all 20 conformance checks.
+
+## Proposal 27 — precision pointer grounding and clock verification
+
+The daemon now advertises explicit image-pixel mouse arguments on spatial Act requests, including drag handles, paths and drawings. It scales x and y independently with the current frame dimensions, validates the result and maps crop-local coordinates into the parent viewport once. Untagged inputs remain normalized. Mixed units and out-of-bounds pixels fail before dispatch. AX targets, ROI, Guide and Swift IPC retain their existing conventions. No dimension fields were added to the AX header. The ordinary catalog is unchanged.
+
+### Live coordinate experiment
+
+Ran headless OpenRouter probes with `uv run --offline --with pillow python -B -` using only the designated saved benchmark frames. The final paired run used `deepseek/deepseek-v4.1-flash-1214`, Particle AI, temperature 0, Normal's 768-token cap, full tool schemas, forced `mouse_drag`, shuffled seed 17 and non-streamed results. It cost $0.014261232 for 12 calls. This measures choosing a handle when explicitly asked to drag. It excludes tool selection and macOS execution. Exploratory runs with a 135-token cap produced incomplete arguments on some calls. An axis reminder alone still missed the 576-row diagonal endpoint by 11.30 pt in the reduced-catalog probe.
+
+The two boards are under `/tmp/opendive-bench-runs/run-hivx33az/`. Original frames 0012, 0005 and 0006 are 1024×730. For the 1024×576 test I center-cropped those frames in memory, removing 77 rows at each edge and omitting unadjusted AX bounds. No independent 16:9 capture was taken. Errors are Euclidean point distances after IPC rounding at 1113×793 pt for the original image. Each cell shows normalized baseline → explicit pixel fields. One pair per target and size.
+
+| Target | Original 1024×730 | Center crop 1024×576 |
+| --- | ---: | ---: |
+| Blue rectangle right-middle (585,403) | 6.31 → 0.90 | 10.62 → 1.28 |
+| Diagonal endpoint (585,335) | 0.33 → 1.44 | 12.47 → 1.44 |
+| Horizontal endpoint (585,472) | 8.51 → 1.90 | 22.42 → 4.72 |
+| Mean | 5.05 → 1.41 | 15.17 → 2.48 |
+
+The rendered horizontal line in frame 0006 is centered near y=472. Proposal 27 cites the drag destination y=467. Scoring against 467 instead gives horizontal errors 3.28 → 4.42 and 17.01 → 4.41 pt. All six pixel predictions meet the <15 pt target either way. The controlled normalized baseline did not reproduce the field run’s 118 pt miss. Spatial payloads added 33 prompt tokens in the paired run. Disabling the precision branch changed zero serialized bytes on all 18 cross-app and 10 planning fixtures. Offline Phase 4 saved-response rescoring retained **36/36 cross-app and 20/20 reactive planning**. These scores do not measure new live planning decisions.
+
+### Clock edge cases
+
+Round 2 already handles duplicate batch fields, long inspection sequences and progress-gated extensions. An acting model could still report a circle as complete, including at a budget checkpoint. Analog clock construction now gets a two-hand plan, including continuous hour-angle offsets for explicit H:MM times. A separate read-only review sees the latest image and AX without the acting model’s completion claim or target vectors. The daemon checks the reported center, radius, tip positions, relative lengths, direction separation and requested time. Missing evidence prompts repair within the existing budget. Repeated completion with no further input stops with a specific blocker. This relies on model-observed landmarks. Scripted tests cover repairing a face-only result for both clock tasks. A fresh live board build and independent visual grading remain unverified.
+
+**Final checks from daemon/** — `uv run --offline pytest -q` passed **659 tests in 31.10 s**, including 24 new precision regressions. `uv run --offline ruff check .` passed. `uv run --offline ruff format --check .` reported 75 files already formatted. `git diff --check -- src tests ../handoffs/codex.md` passed. No Swift, benchmark or docs edits by this agent.
+
+## Round 3 — Freeform recovery and canvas checks
+
+- Blocked OpenDive self-focus by name, path or bundle ID before dispatch, including batch and streamed calls. The planner gets a target-app and fresh-frame recovery instruction.
+- Normalized review text and clipped individual findings to 96 characters and summaries to 320. Replaying the recorded clock-time reviews retained all three missing items at both checkpoints, including the reviews with a 130-character finding and a 344-character summary. The replay granted 18 → 36 for the disk and denied 36 → 54. Each grant records `persistent_ax_content` or `verified_visual_edit`. Visual verification depends on the review and an observed edit.
+- Matched palette cycles across AX ID changes and coordinate clicks. Separated tool changes and strokes, required unobstructed canvas checks, and added precision-only guidance for native geometry and immediate strategy changes after invisible marks. Offline checks flagged the mixed batch at #22–24 and active Selection at #33. This was a replay of saved inputs. A live clock rebuild remains unverified.
+- From `daemon/`, `uv run --offline pytest -q` passed **688 in 30.83 s**. `uv run --offline ruff check .` passed and `uv run --offline ruff format --check .` found **77 files formatted**. Phase 4 saved-response rescore passed **36/36 cross-app** and **20/20 reactive planning**. First-turn payload hashes matched before and after across 18 cross-app fixtures (691,276 B total) and 10 planning fixtures (339,435 B total), **0 B added**.
+- In-memory single AX click with immediate mock acknowledgement, 30 alternating pairs of 200 dispatches each, measured median 23.34 µs without the two new dispatch guards and 23.64 µs with them. Median paired difference was +0.01 µs. Ordinary clicks add no round trips. This isolates guard overhead and excludes live app and network latency.

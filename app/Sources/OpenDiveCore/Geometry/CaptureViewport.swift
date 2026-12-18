@@ -1,5 +1,5 @@
 // ABOUTME: Chooses what region of which display is captured: the display holding the frontmost window, and on
-// ABOUTME: ultrawide displays a 16:9 viewport around that window so a 1440 px frame stays legible to the model.
+// ABOUTME: ultrawide displays a viewport around that window (full-height 16:9, or a tight crop) so frames stay legible.
 
 import CoreGraphics
 import Foundation
@@ -13,6 +13,34 @@ public enum CaptureViewport {
 
     /// Windows closer than this to the anchor (popovers, sheets, palettes) are kept in view with it.
     public static let attachedReach: CGFloat = 240
+
+    /// How an ultrawide viewport is sized around the focus window.
+    public enum Framing: Sendable, Equatable {
+        /// Full display height, 16:9 (or wider for a wide window). The original behaviour.
+        case fullHeight
+        /// Cropped to the focus window + `tightMargin`, at least `tightMinSize`, aspect within `tightAspect`.
+        /// Forensics A6: Freeform (1000×700) filled only 41%×49% of a 2560×1440 viewport → 2.5 pt per frame pixel at
+        /// max_edge 1024, so 1 px strokes and small swatches vanished. Tight: ~1.05 pt/px.
+        case tight
+    }
+
+    public static let tightMargin: CGFloat = 32
+    /// Small windows still get some surrounding context (and a legible, not absurdly zoomed, frame).
+    public static let tightMinSize = CGSize(width: 960, height: 600)
+    /// Width / height bounds of a tight viewport (portrait-ish 3:4 … 16:9).
+    public static let tightAspect: ClosedRange<CGFloat> = 0.75...(16.0 / 9.0)
+    /// A previous tight viewport that still holds the focus is kept while its area is at most this × the ideal one,
+    /// so popovers opening/closing or small window nudges never re-zoom the model's view.
+    public static let tightStickiness: CGFloat = 1.6
+
+    /// The capture region for `display` with the chosen `framing` (see the `.fullHeight` overload for its rules).
+    public static func region(display: CGRect, anchor: CGRect?, attached: [CGRect], previous: CGRect?,
+                              framing: Framing) -> CGRect {
+        switch framing {
+        case .fullHeight: return region(display: display, anchor: anchor, attached: attached, previous: previous)
+        case .tight: return tightRegion(display: display, anchor: anchor, attached: attached, previous: previous)
+        }
+    }
 
     /// The capture region (Quartz global) for `display`, anchored on a single window (see the anchored overload).
     public static func region(display: CGRect, focusWindow: CGRect?, previous: CGRect?) -> CGRect {
@@ -52,6 +80,58 @@ public enum CaptureViewport {
         }
         x = min(max(x.rounded(), display.minX), display.maxX - width)
         return CGRect(x: x, y: display.minY, width: width, height: display.height)
+    }
+
+    /// Tight framing on ultrawides (non-ultrawide displays are still captured whole). Rules, in order:
+    /// 1. No usable anchor: keep `previous` (if on the display) or the whole display.
+    /// 2. Attached windows are included when anchor + attached fit on the display; else the anchor alone.
+    /// 3. `previous` is kept if it contains the target and is at most `tightStickiness` × the ideal area.
+    /// 4. `previous` of exactly the ideal size that overlaps the anchor pans minimally to include the target.
+    /// 5. Otherwise the ideal-size viewport is centred on the target. Always clamped inside the display.
+    static func tightRegion(display: CGRect, anchor: CGRect?, attached: [CGRect], previous: CGRect?) -> CGRect {
+        guard display.width > 0, display.height > 0, display.width / display.height > ultrawideAspect else { return display }
+        let validPrevious = previous.flatMap { display.contains($0) ? $0 : nil }
+        let clippedAnchor = anchor.map { $0.standardized.intersection(display) }
+        guard let main = clippedAnchor, !main.isNull, main.width > 1, main.height > 1 else {
+            return validPrevious ?? display
+        }
+        let focus = attached.reduce(main) { union, window in
+            let clipped = window.standardized.intersection(display)
+            return clipped.isNull || clipped.width <= 1 || clipped.height <= 1 ? union : union.union(clipped)
+        }
+        let focusSize = tightSize(for: focus, display: display)
+        let fits = focus.width + 2 * tightMargin <= display.width && focus.height + 2 * tightMargin <= display.height
+        let target = fits ? focus : main
+        let size = fits ? focusSize : tightSize(for: main, display: display)
+
+        if let p = validPrevious, p.contains(target), p.width >= size.width, p.height >= size.height,
+           p.width * p.height <= size.width * size.height * tightStickiness {
+            return p
+        }
+        var origin: CGPoint
+        if let p = validPrevious, p.size == size, p.intersects(main) {
+            origin = p.origin
+            let mx = min(tightMargin, max(0, (size.width - target.width) / 2))
+            let my = min(tightMargin, max(0, (size.height - target.height) / 2))
+            if target.maxX + mx > origin.x + size.width { origin.x = target.maxX + mx - size.width }
+            if target.minX - mx < origin.x { origin.x = target.minX - mx }
+            if target.maxY + my > origin.y + size.height { origin.y = target.maxY + my - size.height }
+            if target.minY - my < origin.y { origin.y = target.minY - my }
+        } else {
+            origin = CGPoint(x: target.midX - size.width / 2, y: target.midY - size.height / 2)
+        }
+        let x = min(max(origin.x.rounded(), display.minX), display.maxX - size.width)
+        let y = min(max(origin.y.rounded(), display.minY), display.maxY - size.height)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    /// Ideal tight viewport size for `focus`: + margin, ≥ min size, aspect within bounds, ≤ display.
+    static func tightSize(for focus: CGRect, display: CGRect) -> CGSize {
+        var w = max(focus.width + 2 * tightMargin, tightMinSize.width)
+        var h = max(focus.height + 2 * tightMargin, tightMinSize.height)
+        if w / h > tightAspect.upperBound { h = w / tightAspect.upperBound }
+        if w / h < tightAspect.lowerBound { w = h * tightAspect.lowerBound }
+        return CGSize(width: min(w, display.width).rounded(.up), height: min(h, display.height).rounded(.up))
     }
 
     /// Splits the frontmost app's on-screen windows (front-to-back Quartz rects) into the main window to anchor on

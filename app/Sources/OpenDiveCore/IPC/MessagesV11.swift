@@ -9,8 +9,14 @@ public enum Capability {
     public static let roiCapture = "roi_capture"
     public static let frameTiming = "frame_timing"
     public static let reactiveReflex = "reactive_reflex"
+    /// v1.3: `turn.outcome` at the end of every turn.
+    public static let turnOutcomes = "turn_outcomes"
+    /// v1.3: read-only `introspect.request` → `introspect.result` (menu bar, AX subtree, OCR).
+    public static let appIntrospection = "app_introspection"
+    /// v1.3: `menu_select`, `ax_action`, `mouse_path` in `action.execute`.
+    public static let nativeCommands = "native_commands"
     /// Everything this app implements, advertised in `session.start`.
-    public static let all = [postActionPush, roiCapture, frameTiming, reactiveReflex]
+    public static let all = [postActionPush, roiCapture, frameTiming, reactiveReflex, turnOutcomes, appIntrospection, nativeCommands]
 }
 
 /// `action.execute.capture_after` (§6.2).

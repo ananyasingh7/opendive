@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'">
+<title>OpenDive v0.0.3 — System Architecture &amp; Scenario Flows</title>
+<style>
+:root{color-scheme:dark;--bg:#0c0d0f;--sheet:#131417;--raised:#1a1c20;--line:#2b2d33;--soft:#22242a;--fg:#f1f2f6;--muted:#a3a9b6;--light:#c5c9d3;--mono:"SF Mono",ui-monospace,Menlo,monospace;--purple:#b499ff;--sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);font:14px var(--sans);color:var(--fg);height:100dvh;min-height:680px;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+button{color:inherit;font:inherit;background:none;border:0;padding:0;cursor:pointer;display:inline-flex;justify-content:center;align-items:center;gap:7px;border-radius:7px;transition:background .13s,color .13s,border-color .13s}
+button:disabled{opacity:.32;cursor:default}
+button:hover:enabled{background:#ffffff0c;color:white}
+button:focus-visible,summary:focus-visible{outline:2px solid #bba1ff;outline-offset:2px}
+.ico{display:inline-block;width:17px;height:17px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+header,nav,footer,.mapbar,.legend,.row,.badge,.count,.status,.metrics .foot,.blockhead,.chips,.tip{display:flex;align-items:center}
+header{gap:12px;padding:0 23px;height:66px;flex:none;background:#111215;border-bottom:1px solid var(--line)}
+.logo{width:32px;height:34px;color:#ad95ff;flex:none}
+.brand{font-size:20px;letter-spacing:-.7px;font-weight:660;margin-left:-4px}
+.version,.badge,.eyebrow,.tag,.num,.time,.count,.status,.viewvalue,.tiny{font-family:var(--mono);font-size:11px;font-weight:500}
+.version{border:1px solid #38353f;color:#cec1f6;padding:4px 6px;background:#211f28;border-radius:5px;margin-left:-4px}
+.rule{height:21px;width:1px;background:#34353a;margin:0 4px}
+h1,h2,h3,p{margin:0}
+h1{font-weight:500;font-size:16px;color:#dddfe6;letter-spacing:-.28px}
+.spacer{flex:1}
+.segment{background:#0c0e11;border:1px solid #2d3037;border-radius:9px;display:flex;padding:3px;gap:2px}
+.segment button{height:28px;padding:0 11px;font-size:12.5px;font-weight:500;color:var(--muted);border:1px solid transparent;border-radius:6px}
+.segment button[aria-pressed=true]{color:white;background:#292c33;border-color:#383b43;box-shadow:0 1px 3px #0004}
+.segment .ico{width:15px}
+.controls{display:flex;align-items:center;gap:4px}
+.square{width:31px;height:31px;color:#c4c8d2}
+#play{background:#8656ed;color:white;height:34px;width:90px;font-weight:600;font-size:13px;box-shadow:inset 0 1px 0 #ffffff30}
+#play:hover{background:#9666ff}
+#play .ico{fill:currentColor;stroke-width:1}
+#speed{font:12px var(--mono);color:var(--light);width:45px;margin-left:4px;height:30px;border:1px solid #303239}
+nav{align-items:stretch;padding:11px 22px;display:grid;grid-template-columns: .93fr repeat(5,1fr);grid-template-rows:repeat(2,34px);gap:6px 8px;background:var(--sheet);border-bottom:1px solid var(--line)}
+.scenario{position:relative;background:#1a1b1f;border:1px solid #2d2f34;color:#c5c9d1;font-size:13px;justify-content:flex-start;text-align:left;padding:0 12px;white-space:nowrap;font-weight:500;gap:10px}
+.scenario:first-child{grid-row:span 2;justify-content:center;font-size:14px;gap:9px}
+.scenario:first-child .ico{width:20px;height:20px}
+.scenario .num{color:#9299a9}
+.scenario[aria-current=true]:not(:first-child)::after{content:"";position:absolute;bottom:0;left:6px;right:6px;height:2px;transform-origin:left;transform:scaleX(var(--progress,0));background:#b393ff;border-radius:3px}
+.scenario:first-child{transition:none}
+#headline{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zoom{flex:none}
+#details h3{overflow-wrap:anywhere}
+.node.active .pick{opacity:.9}
+#blueprint .label{cursor:pointer}
+#details .kind{color:color-mix(in srgb,var(--c) 75%,white)}
+
+.scenario[aria-current=true]{border-color:#8462d0;color:#f1ecff;background:#282039;box-shadow:inset 0 0 20px #8b5cf60d}
+.scenario[aria-current=true] .num,.scenario[aria-current=true] .ico{color:#c6aaff}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(392px,31.5vw,570px)}
+#map{min-width:0;min-height:0;position:relative;background:radial-gradient(circle,#292c31 0.78px,transparent 1px) center/18px 18px;background-color:var(--bg);display:flex;flex-direction:column;overflow:hidden}
+.mapbar{height:42px;flex:none;gap:9px;padding:0 22px;color:var(--muted);font-size:12px;background:linear-gradient(var(--bg),transparent)}
+.eyebrow,.tag,.status,.tiny{text-transform:uppercase;font-size:10.5px;letter-spacing:1.05px;font-weight:550}
+.mapbar strong{font-size:12.5px;color:#ced2db;font-weight:550}
+.mapbar .ico{width:15px}
+.status{color:#c8b5ff;gap:7px;white-space:nowrap}
+.status:before,.dot{content:"";width:6px;height:6px;border-radius:50%;display:inline-block;background:currentColor;box-shadow:0 0 8px currentColor}
+.zoom{display:flex;align-items:center;background:#141518;border:1px solid #30323a;border-radius:7px}
+.zoom button{width:27px;height:25px}
+.zoom .viewvalue{width:43px;color:#d4d6dc}
+.zoom .rule{height:15px;margin:0}
+#stage{flex:1;min-height:0;position:relative;overflow:hidden;touch-action:none}
+#blueprint{width:100%;height:100%;display:block;user-select:none}
+#blueprint text{pointer-events:none;fill:#f1f3fa}
+#blueprint .zoneTitle{font-size:15px;font-weight:620;letter-spacing:-.15px}
+#blueprint .zoneType{font:10.3px var(--mono);letter-spacing:.4px}
+#blueprint .heading{font:600 14.5px var(--sans)}
+#blueprint .sub{font:12.5px var(--sans);fill:#adb3c1}
+#blueprint .wire{font:11px var(--mono);fill:#d0d4e0}
+.node,.edge{cursor:pointer;outline:none;transition:opacity .25s}
+.node .tile{fill:#1a1c21;stroke:#363940;transition:stroke .18s,fill .18s}
+.node:is(:hover,:focus-visible,.selected,.active) .tile{stroke:var(--c);fill:var(--tint);stroke-width:1.65}
+.node.selected .tile,.node.active .tile{filter:drop-shadow(0px 0px 6px var(--halo))}
+.node.selected .pick{opacity:1}
+.node .pick{opacity:0}
+.edge .line{fill:none;stroke:var(--c);opacity:.74;stroke-width:1.6}
+.edge .tap{fill:none;stroke:transparent;stroke-width:14;pointer-events:stroke}
+.edge .label{pointer-events:all;fill:#14161a;stroke:#414550;stroke-width:.9}
+.edge:is(:hover,:focus-visible,.selected,.active) .line{opacity:1;stroke-width:2.7}
+.edge:is(:hover,:focus-visible,.selected,.active) .label{stroke:var(--c);fill:var(--tint)}
+.edge.dim,.node.dim{opacity:.29}
+.edge.trail,.node.trail{opacity:.66}
+.edge:is(:hover,:focus-visible,.selected),.node:is(:hover,:focus-visible,.selected){opacity:1}
+.legend{height:36px;flex:none;gap:clamp(13px,1.7vw,34px);justify-content:center;font-size:11.5px;color:#b9bfcc}
+.legend span{display:flex;align-items:center;gap:7px}
+.legend i{width:7px;height:7px;border-radius:2px}
+aside{display:flex;flex-direction:column;min-height:0;min-width:0;border-left:1px solid #303239;background:var(--sheet);--pad:22px}
+#summary{padding:20px var(--pad) 16px}
+.row{gap:9px}
+.blockhead{justify-content:space-between;color:var(--muted)}
+.tag{border-radius:5px;padding:4px 7px;letter-spacing:.6px;font-size:10px;white-space:nowrap;color:#bbbfc9;border:1px solid #363941;background:#1c1e24}
+#summary h2{font-size:23px;line-height:1.16;letter-spacing:-.62px;margin:10px 0 7px;font-weight:630}
+#summary p{color:#bdc1cb;font-size:14px;line-height:1.46}
+#summary .eyebrow{color:var(--purple)}
+#variant{margin-top:12px}
+#variant button{flex:1;padding:0 4px;font-size:12px}
+#variant button[aria-pressed=true]{color:#ffb4af;background:#402529;border-color:#6b3437}
+.tabs{border-bottom:1px solid var(--line);display:flex;gap:25px;flex:none;padding:0 var(--pad)}
+.tabs button,.tabs .title{font-size:13px;font-weight:560;color:#a9afbe;padding:0 0 11px;border-bottom:2px solid transparent;border-radius:0;display:flex;align-items:center;gap:7px}
+.tabs button[aria-pressed=true]{color:#cebaff;border-color:#a682ff}
+.tabs button:hover{background:none}
+.tabs .title{color:#c6cad5}
+.tabs .ico{width:15px;height:15px}
+.count{color:#bcb6d1;margin-left:auto;margin-bottom:12px}
+#details{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#40434f transparent;padding:17px var(--pad)}
+#details h3{font-size:17px;font-weight:590;letter-spacing:-.35px}
+.nodeicon{width:39px;height:39px;border:1px solid var(--halo);border-radius:10px;color:var(--c);background:var(--tint);display:grid;place-items:center;flex:none}
+.nodeicon .ico{width:22px;height:22px}
+.kind{color:var(--c);font:11px var(--mono);margin-bottom:3px}
+.description{font-size:13.5px;line-height:1.52;color:#c3c8d2;margin:12px 0 14px}
+dl{margin:0;display:grid;grid-template-columns:88px minmax(0,1fr);gap:10px 7px;font-size:12.8px;line-height:1.44}
+dt{color:#9fa6b6}
+dd{margin:0;color:#ebedf3;overflow-wrap:anywhere}
+.technical dd{font:12px/1.48 var(--mono)}
+.safe{border:1px solid #31343c;border-radius:9px;background:#191b20;padding:11px 12px;display:flex;gap:9px;align-items:flex-start;color:#c6cbd7;font-size:12.5px;line-height:1.48;margin-top:16px}
+.safe .ico{color:#56d9b2;margin-top:1px}
+pre{font:11.5px/1.55 var(--mono);color:#cec3fa;white-space:pre-wrap;overflow-wrap:anywhere;background:#0e0f12;border:1px solid #2c2e33;border-radius:8px;padding:12px;margin:7px 0 0}
+.sample{margin-top:16px;color:#9da5b4}
+.step{width:100%;position:relative;justify-content:flex-start;align-items:flex-start;border:1px solid transparent;padding:11px 10px;text-align:left;gap:11px;line-height:1.34;color:#b1b7c4}
+.step + .step{margin-top:3px}.step .tiny{display:block;margin-top:7px}.step .inspectLink{display:flex;align-items:center;gap:4px}.step .inspectLink:hover{text-decoration:underline}.step .more{padding-right:2px}
+.step .index{display:grid;place-items:center;border-radius:50%;width:23px;height:23px;border:1px solid #454853;color:#bcc2cf;background:#1d1f25;font:11px var(--mono);flex:none}
+.step .index .ico{width:13px;color:#61d3b0}
+.step .body{flex:1;min-width:0}.step[aria-current=step] .body{padding-right:0}.step[aria-current=step] b{padding-right:55px}.step[aria-current=step] .time{position:absolute;right:10px}
+.step b{display:block;font-size:13.5px;font-weight:500;overflow-wrap:anywhere;padding-top:2px}
+.step[aria-current=step]{border-color:#55447d;background:#241f32;color:#f4f2ff}
+.step[aria-current=step] .index{background:#8051e2;color:white;border-color:#af8afc}
+.step .more{display:block;color:#c6c3d3;font-size:13px;line-height:1.5;margin:8px 0 4px;overflow-wrap:anywhere}
+.time{color:#aab1bf;white-space:nowrap;margin-top:4px;font-size:10.8px}
+.step[aria-current=step] .time{color:#c7afff}
+#details .inspectLink{font-size:12px;color:#cab7ff;font-weight:500;gap:5px;margin-top:10px;line-height:1.25;text-align:left;justify-content:start}
+.inspectLink .ico{width:13px}
+.trace{padding:0 0 10px}
+.metrics{background:#16171b;padding:15px var(--pad) 16px;border-top:1px solid #303239;flex:none}
+.metrics .blockhead{margin-bottom:13px}
+.metrics .badge{gap:6px;color:#a3a9b7;font-size:11px}
+.metrics .badge .ico{width:14px;height:14px}
+.stats{display:grid;grid-template-columns:1fr .8fr 1fr;gap:4px}
+.stats>div+div{padding-left:14px;border-left:1px solid #34363b}
+.stats small{font-size:11.6px;color:#acb2c0}
+.stats strong{display:block;font:500 clamp(16px,1.25vw,20px) var(--mono);letter-spacing:-.65px;margin-top:5px}
+.stats strong span{font-size:.75em;color:#a7afbe}
+.metrics .foot{padding-top:12px;gap:7px;margin-top:14px;border-top:1px solid #2b2d35;color:#a7aebb;font-size:12px}
+.metrics .foot b{font-weight:500;color:#e1e4ed}
+.metrics .foot .ico{width:15px;height:15px}
+#meterNotes{background:#17181d;color:#c8cdd9;font-size:12px;line-height:1.5;padding:12px 16px;border:1px solid #40434b;border-radius:10px;width:350px;max-width:90vw;box-shadow:0 12px 50px #0008}
+#meterNotes::backdrop{background:#0303058f}
+#meterNotes button{margin:10px 0 0;padding:7px 12px;background:#373846;float:right}
+footer{border-top:1px solid #2c2e34;background:#111216;height:43px;flex:none;justify-content:space-evenly;color:#b5bbc8;font-size:12px;gap:4px}
+footer span{display:inline-flex;align-items:center;gap:8px}
+footer i{height:15px;border-right:1px solid #34363c}
+footer .ico{width:16px}
+footer b{color:#e1e4ed;font-weight:540}
+@media(max-height:820px){
+header{height:55px}nav{padding-block:8px;grid-template-rows:repeat(2,31px);gap:5px 8px}
+.mapbar{height:34px}.legend{height:29px}footer{height:36px}
+#summary{padding-block:13px}#summary h2{font-size:20px;margin-top:7px}
+.metrics{padding-block:12px}.metrics .foot{margin-top:10px;padding-top:10px}
+#details{padding-block:13px}.step{padding-block:7px}
+}
+@media(max-width:1200px){
+header{padding-inline:14px;gap:8px}h1{font-size:14px}nav{padding-inline:14px}
+.scenario{font-size:12px;padding-inline:8px;gap:6px}aside{--pad:16px}
+main{grid-template-columns:minmax(0,1fr) 355px}footer{font-size:11px}
+}
+@media(max-width:1030px){
+h1,header .rule,.version{display:none}nav{grid-template-columns:repeat(4,1fr);grid-auto-rows:34px}
+main{grid-template-columns:minmax(0,1fr) 320px}.legend{gap:10px;font-size:10px}footer{flex-wrap:wrap;height:auto;padding:10px;gap:10px 18px}footer i{display:none}
+}
+@media(max-width:820px){
+body{height:auto}header{flex-wrap:wrap;height:auto;padding-block:10px}main{display:flex;flex-direction:column}
+#stage{flex:none;height:66vw;min-height:320px}aside{border:0;border-top:1px solid var(--line)}
+#details{flex:none}.legend{gap:10px;flex-wrap:wrap;height:auto;padding:10px}#summary{padding-top:16px}
+}
+@media(max-width:630px){
+nav{grid-template-columns:repeat(2,1fr)}.controls{width:100%}.brand{font-size:16px}.logo{width:23px}.segment button{font-size:11px;padding-inline:6px}
+.mapbar{padding-inline:10px}.mapbar .status{display:none}.mapbar .rule{display:none}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<svg class="logo" viewBox="0 0 36 36" aria-hidden="true"><path d="M2 7 18 1l16 6-16 7Z" fill="#c7b2ff"/><path d="m2 12 16 7 16-7v6l-16 7-16-7Z" fill="#a980ff"/><path d="m2 23 16 7 16-7v5l-16 7-16-7Z" fill="#8452ee"/></svg>
+<span class="brand">OpenDive</span><span class="version">v0.0.3</span><i class="rule"></i>
+<h1>System Architecture &amp; Scenario Flows</h1><span class="spacer"></span>
+<div id="mode" class="segment" role="group" aria-label="Label detail"></div><i class="rule"></i>
+<div class="controls" aria-label="Playback"></div>
+</header>
+<nav aria-label="Scenarios"></nav>
+<main>
+<section id="map" aria-label="Architecture diagram">
+<div class="mapbar"><span class="status" id="position"></span><i class="rule"></i><strong id="headline"></strong><span class="spacer"></span><div class="zoom"></div></div>
+<div id="stage"><svg id="blueprint" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 648" role="group" aria-label="Interactive system map. Select a component or connection to inspect."></svg></div>
+<div class="legend"></div>
+</section>
+<aside aria-label="Flow and component inspector">
+<section id="summary" aria-live="polite"></section>
+<div class="tabs"></div>
+<section id="details" tabindex="0" aria-label="Step details"></section>
+<section class="metrics" aria-label="Simulation metrics"></section>
+</aside>
+</main>
+<footer></footer>
+<dialog id="meterNotes"><h3>How to read the meters</h3><p id="noteText"></p><button onclick="this.closest('dialog').close()">Close</button></dialog>
+<script>
+"use strict";
+
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const paths={
+ mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6',
+ wave:'M2 10v4m4-9v14m4-17v20m4-15v10m4-13v16m4-10v4',
+ eye:'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+ mouse:'M4 3l16 9-7 1.8-3.5 7.3ZM14 15l5 6',
+ hand:'M7 12V5a1.7 1.7 0 0 1 3.4 0v6-8a1.7 1.7 0 0 1 3.4 0v8-6a1.7 1.7 0 0 1 3.4 0v7-4a1.7 1.7 0 0 1 3.4 0v6q0 8-8 8-4 0-7-5l-3-5a1.6 1.6 0 0 1 2.7-1.8L7 13',
+ orb:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M6 12h2l2-4 3 8 2-5 1 1h2',
+ bolt:'M14 2 4 14h7l-1 8 10-13h-7Z',
+ route:'M5 8v7a3 3 0 0 0 3 3h11M5 12h6q3 0 3-3V6h5M16 3l3 3-3 3m0 6 3 3-3 3M7 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
+ layers:'M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
+ verify:'M21 11v1a9 9 0 1 1-5-8M8 11l4 4L22 4',
+ lock:'M6 10h12q2 0 2 2v8q0 2-2 2H6q-2 0-2-2v-8q0-2 2-2ZM8 10V6a4 4 0 1 1 8 0v4M12 15v2',
+ shield:'M12 2 3 6v5q0 7 9 11 9-4 9-11V6ZM8 12l3 3 5-6',
+ jobs:'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4',
+ decision:'M12 2 22 12 12 22 2 12ZM8 12l3 3 5-6',
+ spark:'M10 3Q11 11 19 12 11 13 10 21 9 13 1 12 9 11 10 3ZM19 2v6m-3-3h6m-2 11v4m-2-2h4',
+ db:'M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0M3 6v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0',
+ cli:'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 9l3 3-3 3m6 0h5',
+ plug:'M7 8h10v4a5 5 0 0 1-10 0ZM9 8V3m6 5V3m-3 14v5M5 8h14',
+ server:'M3 4h18v6H3ZM3 14h18v6H3ZM6 7h.5M6 17h.5',
+ book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+ code:'m7 6-6 6 6 6M17 6l6 6-6 6M14 3l-4 18',
+ map:'M8 3h8v6H8ZM2 16h7v5H2ZM15 16h7v5h-7ZM12 9v4m-7 3v-3h14v3',
+ play:'M6 3v18l15-9Z',pause:'M5 4h4v16H5ZM15 4h4v16h-4Z',prev:'M5 5v14m14 0L9 12l10-7Z',next:'M19 5v14M5 5l10 7-10 7Z',
+ reset:'M3 10a9 9 0 1 1 1 7M3 4v6h6',plus:'M5 12h14M12 5v14',minus:'M5 12h14',fit:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6',
+ inspect:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',list:'M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13',
+ info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v6m0-10v.1',check:'M4 12l5 5 11-11',
+ arrow:'M5 12h14m-6-6 6 6-6 6',key:'M14 11a6 6 0 1 0-1-3l-10 10v4h4v-3h3v-3Z M17 7h.2',
+ clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2',link:'M10 13a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2'
+};
+function icon(name){return `<svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[name]}"/></svg>`}
+const colors={voice:'#06b6d4',swift:'#3b82f6',core:'#8b5cf6',cloud:'#f59e0b',hermes:'#10b981',safe:'#ef4444'};
+const names={voice:'Voice',swift:'Swift app',core:'Daemon',cloud:'OpenRouter',hermes:'Hermes',safe:'Safety'};
+function vars(c){let a=colors[c];return `--c:${a};--tint:color-mix(in srgb,${a} 11%,#17181e);--halo:${a}52`}
+const nodes={},edges={};
+function node(id,c,x,row,ico,plain,sub,tech,detail,role,input,output,protocol,latency,guard,path,sample){
+ nodes[id]={id,c,x,y:90+82*row,ico,plain,sub,tech,detail,role,input,output,protocol,latency,guard,path,sample};
+}
+const L=151,M=500,R=849;
+node('mic','voice',L,0,'mic','Microphone & presence','Listening window · room check','Presence gates','45 s idle · lock · call mute',
+ 'Checks that you are present before listening. Locking the Mac, display sleep or another app using the microphone pauses listening. The hands-free window closes after 45 seconds without an accepted command.',
+ 'Microphone, screen lock, call and idle state','Allowed audio or a paused microphone','Local macOS audio','Local check · 0 ms network','Stop words and physical takeover never wait for a cloud decision.','OpenDive.app · AudioEngine / Core Audio → 0x01 PCM',{locked:false,other_input:false,window_s:45});
+node('speech','voice',L,1,'wave','Speech recognition','Silero · Whisper · Kokoro','Local voice worker','Silero VAD · MLX Whisper',
+ 'Separates speech from noise, transcribes locally and plays replies through Kokoro. An unfinished phrase gets an extra 600 ms. Optional speaker matching and a wake word are research options.',
+ '16 kHz microphone audio','Final transcript or 24 kHz reply','Private local audio stream','Variable by utterance','Hands-free onset is 0.50, push-to-talk is 0.30. Filter noise tags and echoes. A speech onset alone cannot cancel a task.','voice.py · worker.py · 0x01 / 0x02 · audio.stt_transcript',{text:'Scroll down',final:true,latency_ms:131});
+node('capture','swift',L,3,'eye','Screen & app context','Window crop · menus · text','Tight viewport + AX','0x03 · menu_bar · visual_ocr',
+ 'Reads the active window, its controls and menus. The offline scanner indexes app metadata, shortcuts, URL schemes and live menus into a versioned capability card of at most 2 KB. Optional reviewed Electron cards stay offline.',
+ 'Active display and window','Masked crop, controls and app card','Private WebSocket','~2 ms transport · scan offline','Hold a frame if secure fields cannot be checked. Send only relevant redacted text to Hermes.','ScreenCaptureKit · introspect.request · ~/Library/Application Support/OpenDive/app_profiles/<bundle_id>@<version>.json',{kind:'menu_bar',query:'event',max_items:40});
+node('exec','swift',L,4,'mouse','Desktop actions','Clicks · typing · native reflex','ActionExecutor','CGEvent · AX · reactive_click',
+ 'Moves the pointer, types or selects a menu item. The native reflex engine can watch for a preselected target by color, change, template, text or accessibility without another model round trip.',
+ 'Validated, current desktop action','Input receipt and fresh frame','Native macOS controls','88–97 ms dispatch · 17–29 ms reflex','Only OpenDive injects input. Recheck target freshness and release held buttons and keys on takeover.','ActionExecutor.swift · ReactiveTargetEngine.swift · action.execute',{batch_id:'b1',actions:[{action_id:'a1',tool:'focus_app',args:{app_name:'Notes'}}]});
+node('override','safe',L,5,'hand','Human takeover','Esc twice · mouse · keyboard','HumanOverrideTap','user.override · 8 s lockout',
+ 'Physical input stops automation and hands control back to you. A stop command or double Escape also locks out queued actions for eight seconds.',
+ 'Physical mouse, keyboard or stop','Local abort and cancellation notice','Native input monitor','Immediate · notice <5 ms','Release held input locally before any remote cancellation. Distinguish tagged synthetic events from real input.','HumanOverrideTap.swift · user.override',{kind:'esc_esc',aborted_batch_id:'b1',last_completed_index:0});
+node('orb','swift',L,6,'orb','Orb & activity drawer','Progress · steer · cancel','Orb + job drawer','job.update · turn.outcome',
+ 'Keeps the foreground request separate from running jobs. Shows progress, a short summary or a specific blocker. You can steer or cancel a job without losing the current screen.',
+ 'Task outcome and background progress','Visible status and optional local speech','Private app channel','~1 ms illustrative update','A queued job is never shown as completed. Muting speech preserves text.','AppModel.swift · MessagesV14.swift · hermes_bridge',{job_id:'j1',status:'running',message:'Comparing docks'});
+node('instant','core',M,0,'bolt','Instant commands','Local rules · under 1 ms','Instant parser','instant.py · <1 ms',
+ 'Matches a complete, simple command such as scrolling, opening one app or switching tabs. More complex goals continue to routing. Explicit stop takes priority.',
+ 'Accepted command','Local action or unresolved task','In process','0.105 ms median to mock dispatch','Guide mode cannot inject input. The instant path keeps shortcut and takeover protections.','instant.py → Session.utterance · instant.hit',{tool:'scroll',args:{dx:0,dy:500}});
+node('route','core',M,1,'route','Task router','Screen · background · hybrid','Decisions router','decisions.py · 400 ms cap',
+ 'Chooses where a request belongs. OpenDive handles the screen, Hermes handles background work, and a hybrid request uses both. It can also steer a running job.',
+ 'Final request and active job context','One route and context flags','Local rules + secure cloud request','~100 ms when routing remotely','Room speech must pass a separate directedness check. Uncertain speech cannot start or interrupt a task.','decisions.py · POST /api/v1/decisions',{route:'screen_gui',needs_screen_context:true,insert_into_active_app:false});
+node('planner','core',M,2,'layers','Screen planner','Fresh view · next action','GUI control loop','state.py · harness.py',
+ 'Keeps one current screen view, asks for missing controls before guessing and lets DeepSeek plan a bounded next action. Can request missing off-screen data from Hermes mid-task.',
+ 'Goal, latest crop, menu and app context','Validated action or delegation','Streaming cloud response','~460–465 ms inference','Reject stale frames and repeated ineffective inputs. No Hermes history or extra prompt bytes on the ordinary screen path.','harness.py · state.py · tools.py · delegate_to_hermes',{tool:'delegate_to_hermes',input:'Extract totals from the selected receipts'});
+node('proof','core',M,3,'verify','Evidence check','Read back the actual result','Outcome verifier','progress.py · outcomes.py',
+ 'Checks what changed after an action. Read the Calculator result before repeating equals, confirm saved copies and originals, or verify a drawing’s bounds and contrast.',
+ 'New screenshot, controls or scoped file evidence','Verified result, repair or blocker','Post-action observation','~1 ms feedback plus evidence time','A successful input receipt alone is insufficient. Require a matching fresh observation before claiming success.','state.py · progress.py · clock_face.py · turn.outcome',{status:'completed',code:'ok',completed:['Lunch at 1 PM'],remaining:[]});
+node('lease','core',M,4,'lock','Single input lease','OpenDive only','Input lease','1 owner · Act mode',
+ 'Allows one OpenDive desktop goal at a time. A background job never acquires mouse or keyboard control on its own.',
+ 'Validated action and session identity','Permission to dispatch or a refusal','Local ownership check','No remote calls','Hermes computer use is disabled for delegated work. Guide, stale generations and lockout cannot acquire the lease.','state.py · proposed local broker',{owner:'OpenDive',mode:'act',cua_driver:false});
+node('guard','safe',M,5,'shield','Loop guard','One handoff maximum','Delegation guard','max_hops = 1',
+ 'Checks the task origin and the number of agent boundaries already crossed. Returning a result is allowed. A second delegation from the same task is refused.',
+ 'Task origin, job identity and hop count','Admission or blocked recursion','Local policy','No remote calls','Reject the second handoff before lease acquisition, including calls in the reverse direction.','opendive-daemon · proposed broker policy',{origin:'opendive',hops:1,max_hops:1,allow_delegate:false});
+node('bridge','core',M,6,'jobs','Background jobs','Start · stream · steer · stop','Hermes client','hermes_client.py · SSE',
+ 'Starts jobs asynchronously and follows progress. Reconnects by run identity, reconciles missing events and passes verified results back to the foreground.',
+ 'Scoped task or user update','Job status, result or cancellation','Local HTTP and event stream','~2 ms sample admission','Retry the same request with its original idempotency key. Late results cannot type into a new window.','hermes_client.py · job.update / job.steer / job.cancel',{input:'Compare TB5 docks under $300',session_id:'project-1'});
+node('decision','cloud',R,0,'decision','Decisions API','Classify speech & intent','OpenRouter Decisions','POST /api/v1/decisions',
+ 'Scores whether speech is meant for OpenDive and selects a route. Jev and Nemotron are configurable choices. Ambiguous control ranking is a later shadow experiment.',
+ 'Minimal text, available routes and relevant labels','Typed scores and routing flags','Encrypted cloud request','~100 ms target · 400 ms budget','No raw audio, private logs or secrets. Fail closed on uncertain directedness. A trusted request can fall back to direct planning.','typesafe/jev-1.16 · nvidia/nemotron-3.5-decision-8b',{addressed_to_assistant:0.08});
+node('deep','cloud',R,1,'spark','DeepSeek V4.1 Flash','Visual planning · reasoning','DeepSeek V4.1 Flash','/api/v1/chat/completions',
+ 'Plans the next screen action from current evidence. Hermes may use the same provider independently for research. OpenDive never rewrites Hermes’s model choice.',
+ 'Masked screen evidence or a separate job prompt','Streamed tool calls or draft','Encrypted cloud stream','460–465 ms typical GUI inference','Live screen requests get retry priority on a shared rate limit. No direct access to macOS input.','OpenRouter · deepseek/deepseek-v4.1-flash-1214',{model:'deepseek/deepseek-v4.1-flash-1214',stream:true,provider:{sort:'latency',require_parameters:true}});
+node('tools','hermes',R,3,'db','Memory & tools','Web · files · skills · code','Hermes toolsets','~/.hermes/ · skills · web',
+ 'Uses project memory, search, files, terminal tools or a browser. Persistent context lives here so OpenDive’s next click stays lightweight.',
+ 'Scoped non-visual request','Facts, file extracts or a draft','Local agent and configured services','Variable by tool','Exclude cua-driver from delegated runs. Return only the requested result. Local orchestration may use remote services.','~/.hermes/ · tools/toolsets.py',{tools:['memory','web','files'],computer_use:false});
+node('entry','hermes',R,4,'cli','CLI, WebUI & schedules','User or scheduled task','CLI · WebUI · cron','hermes gateway · cronjob',
+ 'Starts a task from a Hermes conversation or scheduled trigger. A desktop request wakes a visible OpenDive session through the local bridge.',
+ 'User message or scheduled trigger','Bounded desktop goal','Local Hermes session','Trigger time varies','A scheduled task has no special right to override an active lease or a physical stop.','Hermes v1.0.3 · gateway / cronjob_manage',{origin:'cron',at:'09:00',goal:'Open the morning board'});
+node('mcp','hermes',R,5,'plug','Desktop bridge','Hermes → OpenDive','opendive-mcp','stdio → Unix socket 0600',
+ 'A small local adapter lets Hermes observe, annotate, run a desktop goal, check status or cancel. The broker inside OpenDive checks every request.',
+ 'Desktop goal from Hermes','Visible task or refusal','Local child process and private socket','Local only · illustrative 1 ms','User-only socket permissions and one delegation hop. The caller never receives the private app channel.','desktop_observe · desktop_annotate · desktop_run_goal · desktop_status · desktop_cancel',{method:'tools/call',params:{name:'desktop_run_goal',arguments:{goal:'Sketch a flowchart'}}});
+node('runs','hermes',R,6,'server','Runs API','Local gateway · port 8642','Hermes Runs API','HTTP 127.0.0.1:8642',
+ 'Accepts a job, streams progress and handles follow-ups. A stop acknowledgement means stopping. Wait for a terminal status before marking it cancelled.',
+ 'Task, steer or stop request','Run ID, events and result','Local HTTP and server-sent events','Variable job duration','Keep the gateway on loopback. Reconcile ambiguous submissions and never retry a side effect blindly.','POST /v1/runs · GET /v1/runs/{id}/events · POST /v1/runs/{id}/steer or /stop',{run_id:'r1',status:'started'});
+
+// Paths are expressed in blueprint coordinates. A leading minus in a trace reverses a link.
+function edge(id,from,to,c,d,label,x,y,technical,role,latency,both=false){
+ const a=nodes[from],b=nodes[to];
+ edges[id]={id,from,to,c,d,label,x,y,ico:'link',plain:a.plain+' → '+b.plain,tech:a.tech+' → '+b.tech,
+ role,input:a.plain,output:b.plain,protocol:label||'Local handoff',latency,guard:b.guard,path:technical,sample:b.sample,both};
+}
+edge('pcm','mic','speech','voice','M151 120V142','16 kHz',188,131,'WS private · 4 B header [channel, flags, seq uint16 BE] · 0x01 PCM16 LE / 0x02 Float32 LE','Only local voice processing receives the microphone stream. Return audio uses 0x02 at 24 kHz.','Streaming');
+edge('text','speech','instant','voice','M271 172 C338 172 313 90 380 90','Final text',320,131,'voice.py → Session.utterance · audio.stt_transcript','A complete utterance reaches command matching. Speculative fragments never execute.','Local');
+edge('miss','instant','route','core','M500 120V142','',0,0,'Session.utterance → decisions.py','A complex request needs routing. A stop or accepted local shortcut bypasses this step.','Local');
+edge('local','instant','lease','core','M380 90 H374 Q362 90 362 102 V397 Q362 409 374 409 H380','',0,0,'instant.hit → Session.execute','The local command goes directly to the input gate. No prompt, remote classifier or Hermes job.','<1 ms');
+edge('classify','route','decision','cloud','M620 164 C692 164 657 90 729 90','HTTPS',674,127,'POST https://openrouter.ai/api/v1/decisions','Send minimal final text. The typed response provides directedness or routing flags.','~100 ms',true);
+edge('screen','route','planner','core','M500 202V224','',0,0,'route = screen_gui','A screen task stays in the foreground loop. Hybrid results return here after revalidation.','Local',true);
+edge('infer','planner','deep','cloud','M620 244 C692 244 657 172 729 172','HTTPS',694,220,'POST /api/v1/chat/completions · SSE','Stream the next visual plan and accept only validated tools. Screen work has retry priority.','~460 ms',true);
+edge('observe','proof','planner','core','M500 306V284','',0,0,'observation_id · latest frame → planner','The planner consumes the latest verified context and chooses a repair only if evidence warrants one.','~1 ms',true);
+edge('see','capture','proof','swift','M271 336H380','Frame + AX',321,322,'WS private · 0x03 + perception.frame_meta / introspect.result','A tight crop and accessible controls share a frame identity. The read-back must match the dispatched batch.','~2 ms',true);
+edge('plan','planner','lease','core','M620 264H626Q638 264 638 276V406Q638 418 626 418H620','',0,0,'Session.execute · validated tools','Check the action, mode, current observation and remaining budget before acquiring input.','Local',true);
+edge('act','lease','exec','swift','M380 418H271','WS private',321,405,'OPENDIVE_READY · WS 127.0.0.1:<port> · ping/pong 2 s · action.execute → action.result','The app and daemon negotiate capabilities at startup. The socket checks a private bearer and rejects a nonempty Origin. A receipt confirms injection only.','~88 ms',true);
+edge('effect','exec','capture','swift','M151 388V366','CGEvent / AX',208,377,'CGEvent / AX → capture_after','Input changes the front window. The app pushes a newly settled frame for inspection.','App dependent');
+edge('kill','override','exec','safe','M151 470V448','Abort',186,459,'CGEventTap · user.override / action.cancel_batch','Physical input aborts native execution before remote tasks are notified.','<5 ms');
+edge('policy','guard','lease','safe','M500 470V448','',0,0,'max_hops = 1 → single lease','An external desktop goal passes the hop guard before input is allowed. A result releases the lease.','Local',true);
+edge('delegate','route','guard','core','M620 186H645Q654 186 654 198V478Q654 490 642 490H620','',0,0,'route · hermes_background / hybrid_screen_to_hermes / steer_active_job','An external job crosses the policy boundary once. Voice steering targets the existing job.','Local',true);
+edge('admit','guard','bridge','core','M500 530V552','',0,0,'hermes_bridge · admitted job','Only scoped requests can enter the local Runs client. Results can return without adding a hop.','Local',true);
+edge('notify','bridge','orb','swift','M380 582H271','job.update',325,595,'WS private · job.update / job.cancel / job.steer','Progress reaches the orb while the foreground stays responsive. Cancel or steer travels back independently.','~1 ms',true);
+edge('submit','bridge','runs','hermes','M620 582H729','HTTP + SSE',674,569,'HTTP 127.0.0.1:8642 · POST /v1/runs · GET /v1/runs/{id}/events','Submit once, retain the run ID, and stream progress. Reconnect to status instead of resubmitting the job.','~2 ms example',true);
+edge('work','runs','tools','hermes','M969 582H974Q980 582 980 572V346Q980 336 974 336H969','',0,0,'Hermes v1.0.3 · run executor','The gateway runs scoped tools without a mouse driver. Results stream back to the client.','Variable',true);
+edge('model','tools','deep','cloud','M928 306V202','HTTPS',928,239,'Hermes provider → OpenRouter /chat/completions','Hermes may use DeepSeek with its own tool context. A shared key requires coordinated retries.','Variable',true);
+edge('ask','entry','tools','hermes','M849 388V366','',0,0,'Hermes CLI / WebUI / cron','A person or a schedule supplies the task. Hermes chooses whether it needs a visible desktop.','Local',true);
+edge('stdio','entry','mcp','hermes','M849 448V470','stdio',884,459,'MCP · JSON-RPC 2.0 / stdio','The gateway invokes the registered local desktop tool through a child process.','Local',true);
+edge('socket','mcp','guard','hermes','M729 506H620','0600 socket',674,519,'Unix socket · 0600 · desktop_run_goal','The local broker checks the task origin, lease eligibility and hop count. A verified result returns over the same route.','~1 ms example',true);
+edge('status','lease','orb','swift','M380 428H354Q343 428 343 440V551Q343 562 332 562H271','',0,0,'WS private · state.changed / turn.outcome · {type, id, ts, payload}','The foreground loop reports completion, interruption or a specific blocker to the app.','~1 ms',true);
+// Field-level examples for inspecting a connection independently of a scenario.
+const samples={
+ pcm:{channel:'0x01',flags:0,seq:48,samples:512,rate_hz:16000},
+ text:{type:'audio.stt_transcript',payload:{final:true,text:'Scroll down'}},
+ miss:{instant_match:false,request:'Find three docks'}, local:{tool:'scroll',args:{dx:0,dy:500}},
+ classify:{route:'hermes_background',needs_screen_context:false,insert_into_active_app:false},
+ screen:{route:'screen_gui',needs_screen_context:true},
+ observe:{frame_id:'f2',observation_id:'o2',settled:true},
+ see:{type:'perception.frame_meta',payload:{frame_id:'f2',trigger:'post_action',batch_id:'b1',observation_id:'o2'}},
+ effect:{capture_after:{observation_id:'o2',max_edge:1024,quality:65,include_ax:true,settle_ms_max:140}},
+ kill:{type:'user.override',payload:{kind:'esc_esc',last_completed_index:0}},
+ policy:{hops:1,lease:'OpenDive',owner_count:1},delegate:{route:'hybrid_screen_to_hermes',needs_screen_context:true,insert_into_active_app:true},
+ notify:{type:'job.update',payload:{job_id:'j1',status:'running'}},
+ submit:{input:'Compare three docks',session_id:'project-1'},
+ ask:{origin:'cron',goal:'Open the morning board'},
+ socket:{origin:'hermes',tool:'desktop_run_goal',hops:1},
+ status:{type:'turn.outcome',payload:{status:'interrupted',code:'user_override',message:'You took control.'}}
+};
+for(const [id,sample] of Object.entries(samples))edges[id].sample=sample;
+const zones=[
+ [18,12,266,212,'voice','Voice & presence','Audio pipeline','ON DEVICE'],
+ [18,258,266,378,'swift','OpenDive app','OpenDive.app','SWIFT'],
+ [350,12,300,624,'core','Control plane','opendive-daemon','PYTHON'],
+ [716,12,266,212,'cloud','OpenRouter','OpenRouter','CLOUD'],
+ [716,258,266,378,'hermes','Hermes Agent','Hermes Agent','v1.0.3']
+];
+let tech=false,scenario=0,variant=0,index=0,selection='route',panel='inspect',playing=false,rate=1,elapsed=0,clock=0,zoom=1,tx=0,ty=0;
+const pad=n=>String(n).padStart(2,'0');
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const get=id=>nodes[id]||edges[id];
+const linkId=key=>key.replace(/^-/,'');
+let runners=[];
+function blueprint(){
+ const svg=$('#blueprint');
+ let html='<defs>';
+ for(const [key,c] of Object.entries(colors)){
+  html+=`<marker id="end-${key}" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0L7 4 0 8 1.6 4Z" fill="${c}"/></marker>`;
+ }
+ html+='</defs>';
+ for(const [x,y,w,h,c,p,t,v] of zones){
+  const color=colors[c];
+  html+=`<g transform="translate(${x} ${y})"><rect width="${w}" height="${h}" fill="#121316" stroke="${color}" stroke-opacity=".48" rx="14"/>
+  <rect width="${w}" height="${h}" rx="14" fill="${color}" opacity=".045"/>
+  <rect x="17" y="19" width="9" height="9" rx="2" fill="${color}"/>
+  <text class="zoneTitle" x="35" y="29">${esc(tech?t:p)}</text>
+  <text class="zoneType" x="${w-(c==='hermes'?65:16)}" y="28" text-anchor="end" style="fill:color-mix(in srgb, ${color} 74%,white)">${v}</text></g>`;
+ }
+ for(const e of Object.values(edges)){
+  html+=`<g role="button" tabindex="0" class="edge" style="${vars(e.c)}" data-id="${e.id}" aria-label="${esc(tech?e.tech:e.plain)}"><title>${esc(tech?e.path:e.plain)}</title>
+   <path class="tap" d="${e.d}"/><path id="wire-${e.id}" class="line" d="${e.d}" marker-end="url(#end-${e.c})" ${e.both?'marker-start="url(#end-'+e.c+')"':''}/>
+   ${e.label?`<rect class="label" x="${e.x-e.label.length*3.38-6}" y="${e.y-9}" height="18" width="${e.label.length*6.76+12}" rx="5"/><text x="${e.x}" y="${e.y+3.6}" class="wire" text-anchor="middle">${esc(e.label)}</text>`:''}</g>`;
+ }
+ for(const n of Object.values(nodes)){
+  html+=`<g role="button" tabindex="0" data-id="${n.id}" class="node" style="${vars(n.c)}" aria-label="${esc(tech?n.tech:n.plain)}" transform="translate(${n.x-120} ${n.y-30})">
+  <rect width="240" height="60" class="tile" rx="9"/><rect x="12" y="13" width="34" height="34" rx="9" fill="${colors[n.c]}" fill-opacity=".13"/>
+  <path d="${paths[n.ico]}" transform="translate(19 20) scale(.84)" stroke="color-mix(in srgb, var(--c) 80%,white)" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" fill="none"/>
+  <text class="heading" x="57" y="26">${esc(tech?n.tech:n.plain)}</text><text x="57" y="44" class="sub" ${tech?'style="font:11.6px var(--mono)"':''}>${esc(tech?n.detail:n.sub)}</text>
+  <circle class="pick" cx="227" cy="13" r="3" fill="${colors[n.c]}"/></g>`;
+ }
+ svg.innerHTML=html+'<g id="particles" pointer-events="none" aria-hidden="true"></g>';
+
+ for(const t of svg.querySelectorAll('.node text')){
+  if(t.getComputedTextLength()>174){t.setAttribute('textLength','174');t.setAttribute('lengthAdjust','spacingAndGlyphs')}
+ }
+}
+
+// Deltas are illustrative critical-path segments. Background traffic has its own packet lane.
+const step=(id,title,body,links,ms=0,extra={})=>({id,title,body,links:links?links.split(' '):[],ms,...extra});
+const dictation=(text,ambient=false)=>step('speech','Listen on this Mac',ambient?'A nearby TV passes the local speech threshold. That proves a voice is present, but says nothing about who it is addressing.':'With listening open, Whisper turns the request into text locally. The microphone stream stays on this Mac.','pcm',130,{wire:'audio.stt_transcript',data:{text,final:true,latency_ms:130}});
+const route=(name,body,flags={})=>step('decision','Choose the route',body,'text miss classify',100,{wire:'POST /api/v1/decisions',data:{route:name,...flags},calls:1,cost:4});
+const job=(input)=>step('runs','Start a background run','The client submits a single scoped job. The local gateway returns a run ID. OpenDive keeps the microphone and desktop available.','-classify delegate admit submit',2,{hop:1,wire:'POST /v1/runs',data:{input,session_id:'project-1'}});
+const work=step('tools','Research independently','Hermes compares sources with its web and file tools. Its own DeepSeek request has no access to the pointer.','work model',460,{calls:1,cost:180,wire:'Hermes → OpenRouter · SSE',data:{run_id:'r1',tools:['web','files'],cua_driver:false}});
+const feed='-work -submit notify';
+const update=step('orb','Stream progress to the orb','Progress appears in the drawer while the foreground stays available. The final card lists three matching docks and their sources.','-model '+feed,3,{wire:'GET /v1/runs/r1/events → job.update',data:{job_id:'j1',status:'completed',message:'Three docks under $300'}});
+const frame=step('capture','Read the active window','Read a tight, masked viewport, accessible controls and menus. Include the current app’s versioned capability card. Hold the frame if secure fields cannot be checked.','-observe -see',2,{wire:'introspect.request · perception.frame_meta',data:{kind:'menu_bar',query:'New Event',include_ax:true}});
+const think=(body)=>step('deep','Plan the next move',body,'see observe infer',460,{calls:1,cost:180,wire:'POST /api/v1/chat/completions',data:{model:'deepseek/deepseek-v4.1-flash-1214',stream:true}});
+const action=(title,body,tool,args,links='-infer plan act')=>step('exec',title,body,links,88,{owner:'OpenDive',wire:'action.execute',data:{batch_id:'b1',speed:'normal',actions:[{action_id:'a1',tool,args}]}});
+const verify=(body)=>step('proof','Verify the result',body,'effect see',3,{wire:'0x03 + perception.frame_meta',data:{trigger:'post_action',observation_id:'o1',batch_id:'b1',settled:true}});
+const outcome=(msg)=>step('orb','Report the outcome',msg,'observe plan status',1,{owner:'Free',wire:'turn.outcome',data:{status:'completed',code:'ok',message:msg}});
+const toDesk=step('planner','Keep the screen task local','The route returns to OpenDive. Hermes stays outside this screen loop.','-classify screen',0,{wire:'route = screen_gui'});
+const guard=step('guard','Check the delegation limit','The broker checks the local caller and admits one agent handoff. A nested desktop request would be blocked.','socket',1,{hop:1,wire:'0600 Unix socket',data:{origin:'hermes',hops:1,max_hops:1}});
+const mcp=step('mcp','Call the local desktop tool','Hermes hands a bounded goal to its local adapter over standard input and output. The agent’s own desktop driver remains disabled.','stdio',1,{wire:'tools/call · desktop_run_goal',data:{name:'desktop_run_goal',arguments:{goal:'Open the board in Freeform'}}});
+const acquire=step('lease','Acquire exclusive control','Only OpenDive gets the input lease. The orb identifies the Hermes task. A busy or stopped desktop rejects the request.','policy',1,{owner:'OpenDive',wire:'desktop_run_goal · lease acquired'});
+const notes=action('Open Notes locally','The direct app command takes the fast path. Hermes keeps working without occupying the desktop.','focus_app',{app_name:'Notes'},'local act');
+const offline=[
+ dictation('Research three docks'),route('hermes_background','This request needs research tools. Check gateway availability before promising work.'),
+ step('runs','Gateway unreachable','The loopback connection failed. No run was admitted. Do not report success or silently retry a side effect.','-classify delegate admit submit',2,{bad:true,wire:'POST /v1/runs · ECONNREFUSED',data:{status:'unavailable',admitted:false}}),
+ step('orb','Explain the failure','The orb reports “Hermes unavailable.” The desktop and local microphone continue working.','-submit notify',1,{wire:'job.update',data:{status:'failed',message:'Hermes unavailable'}}),
+ step('instant','Accept “Open Notes”','A new single-app request still matches local rules. No connection to Hermes is required.','pcm text',130.1,{wire:'instant.hit'}),
+ notes,{...outcome('Notes opened. Background research remains unavailable.'),links:['-act','status']}];
+const throttle=[
+ step('tools','Background job running','Hermes is working on a separate task. The foreground and background share one provider account.','work',0,{hop:1,wire:'run_id = r1'}),
+ step('deep','Provider throttles the job','The provider returns a rate limit. The background request waits for its retry window rather than immediately competing with live clicks.','model',40,{bad:true,calls:1,wire:'HTTP 429 · Retry-After',data:{status:429,priority:'background',retry_after_s:2}}),
+ step('planner','Prioritize interactive work','At the next permitted opportunity, the foreground screen request goes first. Priority cannot bypass a provider-wide cooldown.','see observe infer',460,{calls:1,cost:180,wire:'priority = interactive',data:{foreground:'first',background:'deferred'}}),
+ action('Dispatch the live click','OpenDive validates the current frame and clicks. Hermes remains outside the input loop.','mouse_click',{element_id:'e4'}),
+ step('tools','Resume background retries','After the retry delay, the job continues independently. The foreground lease has been released.','model',0,{calls:1,cost:180,owner:'Free',wire:'background retry',data:{run_id:'r1',retry:1},time:'Async'})];
+const recursion=[
+ step('bridge','Delegate one job','An OpenDive request crosses into Hermes. Record its origin and consume the single allowed hop.','delegate admit submit',2,{hop:1,wire:'POST /v1/runs',data:{origin:'opendive',hops:1}}),
+ step('mcp','Detect a return request','A tool tries to send the same goal back to the desktop. The original task identity travels with the request.','work -ask stdio',1,{wire:'desktop_run_goal',data:{origin:'opendive',hops:1}}),
+ step('guard','Refuse a second hop','The broker blocks recursion before any lease or click. Sending the original result back is still allowed.','socket',0,{bad:true,wire:'max_hops = 1',data:{max_hops:1,attempted_hops:2,allowed:false}}),
+ step('orb','Report the blocked request','The caller receives a clear refusal. The drawer reports why the task stopped. No additional model loop starts.','admit notify',1,{wire:'job.update',data:{status:'blocked',reason:'max_hops'}})];
+const flows=[
+ {short:'System map',title:'Full system map',quote:'Select a component or connection to inspect it. Choose a scenario to follow a request.'},
+ {short:'Instant reflex',title:'Instant local reflex',quote:'“Scroll down.”',steps:[
+ dictation('Scroll down'),
+ step('instant','Match a local command','An accepted, direct command matches the closed grammar. The parser takes under 1 ms after transcription and skips both cloud services and Hermes.','text',.105,{wire:'instant.hit · scroll',data:{tool:'scroll',args:{dx:0,dy:500}}}),
+ step('lease','Check the input lease','Act mode is active, no physical override is in force and the local session owns input.','local',0,{owner:'OpenDive',wire:'Session.execute'}),
+ action('Scroll the active window','Swift injects a native scroll event. The sub-millisecond figure refers to parsing, excluding speech and native input.','scroll',{dx:0,dy:500},'act'),
+ step('orb','Return control','The app receives the action result, releases the lease and stays ready for another command.','-act status',1,{owner:'Free',wire:'action.result → turn.outcome',data:{status:'completed',code:'ok',message:'Scrolled down.'}})]},
+ {short:'Room speech',title:'Ambient speech blocked',quote:'A TV is playing while OpenDive is working.',steps:[
+ step('mic','Check local presence','The screen is awake, the user is present and the microphone is available. A lock, sleep or call would have stopped listening here.','',0,{owner:'OpenDive',wire:'presence gate · 45 s window'}),
+ dictation('The traffic is getting worse',true),
+ step('route','Keep the current task running','The transcript is unrelated to the current app. Neither hearing a voice nor transcribing it is permission to interrupt. Stop words bypass this gate.','text miss',0,{wire:'voice.gate · screen overlap',data:{screen_relevance:'low',interrupt:false}}),
+ step('decision','Score directedness','A minimal text check returns 0.08. The speaker is very unlikely to be addressing OpenDive. No raw audio leaves the Mac.','classify',100,{wire:'POST /api/v1/decisions',calls:1,cost:4,data:{addressed_to_assistant:0.08}}),
+ step('route','Reject the interruption','Discard the room speech without starting a new turn or touching the active lease. Uncertain speech can show “Run?” and waits for the user.','-classify',0,{wire:'voice.gate · rejected',bad:true,data:{accepted:false,interrupt:false,reason:'ambient'}})]},
+ {short:'Screen task',title:'Direct visual screen task',quote:'“Add Lunch tomorrow at 1 PM in Calendar.”',steps:[
+ dictation('Add Lunch tomorrow at 1 PM in Calendar'),route('screen_gui','This needs the visible Calendar window. Route once, then keep the roughly 550 ms screen steps independent of Hermes.'),toDesk,frame,
+ think('Find the real event controls. Check the title, date and time before committing. One representative planning cycle is shown.'),
+ action('Apply the Calendar edit','In the prepared editor, confirm Lunch after checking tomorrow’s date and 1 PM. Swift requests a fresh view after input.','key_press',{keys:['return']}),
+ verify('Read back the saved event, title, date and time. A successful key press alone cannot prove the event exists.'),
+ outcome('Lunch is on the calendar for tomorrow at 1 PM.')]},
+ {short:'Background job',title:'Background research',quote:'“Research the top three TB5 docks under $300.”',steps:[
+ dictation('Research the top three TB5 docks under $300'),route('hermes_background','No window is needed. Choose background research and keep the screen available.'),job('Research three TB5 docks under $300'),work,update]},
+ {short:'Multitasking',title:'Multitask, steer and cancel',quote:'“Open Notes.” Then “Focus on 140W only.”',steps:[
+ step('runs','Keep research running','An existing dock comparison is streaming updates independently. Its original handoff occupies one hop, never an input lease.',feed,0,{hop:1,wire:'GET /v1/runs/r1/events'}),
+ {...dictation('Open Notes'),bg:feed},
+ step('instant','Recognize the foreground command','Open Notes is a separate local turn. The ongoing job retains its own identity and continues streaming.','text',.105,{bg:feed,wire:'instant.hit',hop:0}),
+ {...notes,bg:feed},
+ step('decision','Interpret the follow-up','“Focus on 140W only” refers to the running research job. Restore its identity without launching a duplicate.','pcm text miss classify',230,{bg:feed,hop:1,owner:'Free',calls:1,cost:4,wire:'steer_active_job',data:{route:'steer_active_job',job_id:'j1'}}),
+ step('runs','Steer the existing run','Send the 140W constraint to the same run. Research continues with the new requirement.','-classify delegate admit submit',2,{bg:'work model',wire:'POST /v1/runs/r1/steer',data:{input:'Focus on 140W only'}}),
+ step('bridge','Cancel on request','The user now says “Cancel that research.” Stop the identified job and quarantine late updates while the worker exits.','-notify submit',2,{wire:'job.cancel → POST /v1/runs/r1/stop',data:{status:'stopping'}}),
+ step('orb','Confirm cancellation','A terminal event confirms the background run ended. Notes remains open.','-submit notify',1,{wire:'job.update',data:{job_id:'j1',status:'cancelled'}})]},
+ {short:'Hybrid reply',title:'Screen, memory and reply',quote:'“Check my project notes and reply to this email.”',steps:[
+ dictation('Check my project notes and reply to this email'),route('hybrid_screen_to_hermes','The request needs the open message, project memory and a reply in the original window.',{needs_screen_context:true,insert_into_active_app:true}),
+ step('capture','Extract only relevant text','Read the active email and redact private fields locally. Bind the reply to this window. No raw screenshot or flight history goes to Hermes.','-classify screen -observe -see',2,{wire:'introspect.request · ax_subtree',data:{kind:'ax_subtree',element_id:'e7'}}),
+ {...job('Draft from project notes and the redacted email excerpt'),links:'see observe -screen delegate admit submit'.split(' ')},
+ step('tools','Draft from memory','Hermes looks up the project facts and drafts a response using its own context. It cannot type or send mail.','work model',460,{calls:1,cost:180,wire:'~/.hermes/ · memory + files'}),
+ step('planner','Return a scoped draft','OpenDive rechecks the active message, window and editable field. If focus changed, hold the draft instead of typing.','-model -work -submit -admit -delegate screen',3,{wire:'run.completed → window revalidation',data:{run_id:'r1',destination_matches:true}}),
+ action('Insert the draft','Type only into the verified reply field. Sending the email is outside this example.','type_text',{text:'Thanks for the update. The review is Friday.'},'plan act'),
+ verify('Read the reply field back and confirm the intended text appears in the right conversation.'),outcome('The reply is drafted in the original message.')]},
+
+ {short:'Mid-task handoff',title:'Mid-task escalation',quote:'“Fill this expense form from my receipts.”',steps:[
+ route('screen_gui','Begin as a normal screen task. The receipts are not yet known to be missing.'),toDesk,frame,
+ think('The visible form has amount fields, but no receipts. Guessing a total would be unsafe.'),
+ step('bridge','Delegate the missing piece','DeepSeek requests PDF extraction mid-turn. Preserve the visible form context and share only the scoped task.','-infer -screen delegate admit submit',2,{hop:1,wire:'delegate_to_hermes',data:{tool:'delegate_to_hermes',input:'Read totals in the selected receipt PDFs'}}),
+ step('tools','Read the receipts','Hermes extracts dates and totals from the selected files and returns source references. No desktop input is required.','work',240,{wire:'Hermes · scoped file tools',data:{total:'42.80',source:'receipt-1.pdf'}}),
+ step('deep','Resume visual planning','Bind the returned values to the same turn. Refresh the visible form and validate field mappings before resuming.','-work -submit -admit -delegate screen -observe -see see observe infer',462,{calls:1,cost:180,wire:'run.completed → chat/completions'}),
+ action('Fill the amount','Enter the verified amount into the matching field. No submission is implied.','type_text',{text:'42.80'}),
+ verify('Compare the form value against the extracted receipt. Flag any conflict for review.'),outcome('The receipt amount is in the expense form.')]},
+ {short:'Hermes → Mac',title:'Hermes controls the screen',quote:'In Hermes, “Sketch a flowchart in Freeform.”',steps:[
+ step('entry','Start in CLI or WebUI','The user asks Hermes for a visible desktop task. Hermes requests a goal instead of activating its own mouse driver.','ask -ask',0,{wire:'Hermes v1.0.3 · CLI / WebUI'}),
+ {...mcp,data:{name:'desktop_run_goal',arguments:{goal:'Sketch a flowchart in Freeform'}}},guard,acquire,
+ step('capture','Observe the board','Wake the visible orb and read the current Freeform window. Discover available shapes and connectors.','-plan -observe -see',2,{wire:'desktop_observe · 0x03 + AX'}),
+ think('Choose a native shape or connector from visible controls. This illustrates one cycle of a multi-part drawing.'),
+ action('Place a connector','Swift performs the planned stroke between the prepared shapes. Repeat with fresh evidence for each missing part.','mouse_path',{points:[[420,500],[580,500]],duration_ms:320}),
+ verify('Inspect the final board for the required shapes, labels and visible connector. A missing piece prompts repair.'),
+ step('mcp','Return a verified outcome','Release the input lease and relay the completed goal back to the original Hermes conversation.','observe plan -policy -socket -stdio',2,{owner:'Free',wire:'turn.outcome → MCP result',data:{status:'completed',code:'ok',completed:['Flowchart'],remaining:[]}})]},
+ {short:'Human takeover',title:'Scheduled task and takeover',quote:'A 9 AM schedule starts work. You take control.',steps:[
+ step('entry','Trigger the morning schedule','Hermes starts the 9 AM task. Scheduled work obeys the same broker rules as a direct user request.','',0,{wire:'cronjob · 09:00'}),mcp,guard,acquire,
+ action('Start a visible desktop action','The orb shows that a Hermes task is active. Only OpenDive can target the board.','focus_app',{app_name:'Freeform'},'act'),
+ step('override','Take back control','Move the physical mouse or press Escape twice. Swift stops synthetic input locally and releases held keys and buttons immediately. The physical cursor is yours.','kill',4,{owner:'User',bad:true,wire:'HumanOverrideTap → user.override',data:{kind:'esc_esc',aborted_batch_id:'b1',last_completed_index:0}}),
+ step('lease','Invalidate queued actions','Revoke the lease. Double Escape or spoken stop starts an eight-second lockout. A physical move also aborts the autonomous goal.','-act',0,{bad:true,wire:'action.cancel_batch · 8 s stop lockout',data:{reason:'user_override',batch_id:'b1'}}),
+ step('entry','Notify the original caller','Hermes receives the cancellation and cannot silently resume. The eight-second timer runs independently of notification.','-policy -socket -stdio',2,{owner:'User',bad:true,wire:'turn.outcome → cancelled_by_user',data:{status:'cancelled',code:'user_override',mcp_result:'cancelled_by_user'}})]},
+ {short:'Resilience',title:'Resilience & failure paths',quote:'Choose a fault to see how OpenDive responds.',modes:[offline,throttle,recursion]}
+];
+const current=()=>flows[scenario];
+const steps=()=>current().modes?.[variant]||current().steps||[];
+const active=()=>steps()[index];
+const display=o=>tech?o.tech:o.plain;
+function control(id,title,ico){return `<button id="${id}" class="square" title="${title}" aria-label="${title}">${icon(ico)}</button>`}
+$('#mode').innerHTML=`<button id="plain">${icon('book')}Plain English</button><button id="tech">${icon('code')}Technical</button>`;
+$('.controls').innerHTML=control('prev','Previous step (←)','prev')+'<button id="play" title="Play or pause (Space)"></button>'+control('next','Next step (→)','next')+control('reset','Reset scenario (R)','reset')+'<button id="speed" title="Change playback speed" aria-label="Playback speed">1×</button>';
+$('.zoom').innerHTML=control('minus','Zoom out','minus')+'<button class="viewvalue" title="Reset zoom">100%</button>'+control('plus','Zoom in','plus')+'<i class="rule"></i>'+control('fit','Fit diagram','fit');
+$('nav').innerHTML=flows.map((f,i)=>`<button class="scenario" data-flow="${i}" title="${esc(f.title)}">${i?'':icon('map')}<span class="num">${pad(i)}</span>${f.short}</button>`).join('');
+$('.legend').innerHTML=Object.keys(names).map(k=>`<span><i style="background:${colors[k]}"></i>${names[k]}</span>`).join('');
+$('footer').innerHTML=[['bolt','core','Instant','<1 ms'],['lock','swift','Input owner','OpenDive only'],['shield','safe','Max hops','1'],['hand','safe','Esc + Esc','Always wins'],['key','cloud','One OpenRouter key','DeepSeek + Decisions']].map(([i,c,a,b])=>`<span><span style="color:${colors[c]}">${icon(i)}</span>${a} <b>${esc(b)}</b></span>`).join('<i></i>');
+function controls(){
+ progress();
+ $('#play').innerHTML=icon(playing?'pause':'play')+(playing?'Pause':'Play');
+ $('#prev').disabled=!scenario||index===0;
+ $('#next').disabled=scenario>0&&index===steps().length-1;
+ $('#position').textContent=scenario?`Step ${pad(index+1)} / ${pad(steps().length)}`:'Overview';
+ $('#headline').textContent=scenario?active().title:'5 subsystems · '+Object.keys(nodes).length+' components · '+Object.keys(edges).length+' connections';
+ $('#plain').setAttribute('aria-pressed',!tech);
+ $('#tech').setAttribute('aria-pressed',tech);
+ document.body.classList.toggle('technical',tech);
+ document.querySelectorAll('.scenario').forEach((b,i)=>b.setAttribute('aria-current',scenario===i));
+}
+function summary(){
+ $('#summary').innerHTML=`<div class="blockhead"><span class="eyebrow">${scenario?'Scenario '+pad(scenario):'Architecture explorer'}</span><span class="tag">${scenario?'Simulation':'Proposed'}</span></div>
+ <h2>${esc(current().title)}</h2><p>${esc(current().quote)}</p>`+
+ (scenario===10?`<div id="variant" class="segment" role="group" aria-label="Failure mode">${['Gateway offline','429 priority','Hop limit'].map((s,i)=>`<button data-fault="${i}" aria-pressed="${i===variant}">${s}</button>`).join('')}</div>`:'');
+}
+function details(){
+ const d=$('#details'),o=get(selection),s=active(),isLink=!!o.from;
+ $('.tabs').innerHTML=scenario?`<button data-tab="steps" aria-pressed="${panel==='steps'}">${icon('list')}Walkthrough</button><button data-tab="inspect" aria-pressed="${panel==='inspect'}">${icon('inspect')}Inspector</button><span class="count">${pad(index+1)} / ${pad(steps().length)}</span>`:`<div class="title">${icon('inspect')}Inspector</div><span class="count">${isLink?'Connection':'Component'}</span>`;
+ if(panel==='steps'&&scenario){
+  d.innerHTML=steps().map((v,i)=>`<button class="step" data-step="${i}" aria-current="${i===index?'step':'false'}">
+  <span class="index">${i<index?icon('check'):i+1}</span>
+  <span class="body"><b>${esc(tech?v.wire:v.title)}</b>${i===index?`<span class="more">${esc(v.body)}</span>${v.bg?'<span class="tiny" style="color:#5edeb4">Parallel job active</span>':''}<span class="inspectLink" data-open="${v.id}">Inspect ${esc(display(nodes[v.id]))} ${icon('arrow')}</span>`:''}</span>
+  <span class="time">${esc(v.time||(v.ms===.105?'<1 ms':v.ms+' ms'))}</span></button>`).join('');
+  const el=d.querySelector('[aria-current=step]');
+  if(el.offsetHeight>=d.clientHeight||el.getBoundingClientRect().top<d.getBoundingClientRect().top||el.getBoundingClientRect().bottom>d.getBoundingClientRect().bottom)d.scrollTop+=el.getBoundingClientRect().top-d.getBoundingClientRect().top-6;
+ }else{
+  const exact=s&&s.id===selection;
+  const row=(k,v)=>`<dt>${k}</dt><dd>${esc(v)}</dd>`;
+  const sender=isLink?nodes[o.from]:null,target=isLink?nodes[o.to]:null;
+  d.innerHTML=`<div style="${vars(o.c)}"><div class="row"><div class="nodeicon">${icon(o.ico)}</div><div><div class="kind">${isLink?'Connection':names[o.c]}</div><h3>${esc(display(o))}</h3></div></div>
+  <p class="description">${esc(o.role)}</p><dl>${row(isLink?'From':'Receives',isLink?display(sender):o.input)}${row(isLink?'To':'Returns',isLink?display(target)+(o.both?' · two-way':''):o.output)}${row(tech?'Interface':'Connection',tech?o.path:o.protocol)}${row('Latency',o.latency)}</dl>
+  <div class="safe">${icon('shield')}<span>${esc(o.guard)}</span></div>
+  ${tech?`<div class="sample eyebrow">${esc(exact&&s.data?s.wire:'Example · '+(isLink?'link data':'payload fields'))}</div><pre>${esc(JSON.stringify(exact&&s.data?s.data:o.sample,null,2))}</pre>`:''}</div>`;
+  d.scrollTop=0;
+ }
+}
+function totals(){
+ const t={ms:0,calls:0,cost:0,owner:'Free',hop:0};
+ for(const v of steps().slice(0,index+1)){
+  t.ms+=v.ms;t.calls+=v.calls||0;t.cost+=v.cost||0;
+  t.owner=v.owner??t.owner;t.hop=v.hop??t.hop;
+ }
+ const item=(title,val)=>`<div><small>${title}</small><strong>${val}</strong></div>`;
+ $('.metrics').innerHTML=`<div class="blockhead"><span class="eyebrow">Flow metrics</span><button class="badge" id="notes">Illustrative ${icon('info')}</button></div>
+ <div class="stats">${item('Critical path',Math.round(t.ms)+' <span>ms</span>')}${item('Cloud calls',t.calls)}${item('Est. cost','$'+(t.cost/1e6).toFixed(6))}</div>
+ <div class="foot">${icon('lock')} Input lease <b>${t.owner}</b><span class="spacer"></span>${icon('route')} Hops <b>${t.hop} / 1</b></div>`;
+ $('#notes').onclick=()=>{
+ $('#noteText').textContent='This offline simulation sums the illustrated foreground hops through the selected step, rounded to milliseconds. Speech duration, human pauses, long-running tools, parallel work and retry waits are excluded. Cloud calls count shown requests, including 429s. For comparison only, each decision uses a $0.000004 example and each successful planner request uses $0.000180. These are sample assumptions, not live prices or a bill. Hops count agent handoffs per current task. A response does not add a hop.';
+ $('#meterNotes').showModal();
+ };
+}
+
+function highlight(){
+ const s=active(),hot=new Set(),trail=new Set();
+ function add(set,keys){for(const key of keys){const id=linkId(key),e=edges[id];set.add(id);set.add(e.from);set.add(e.to)}}
+ if(s){
+  hot.add(s.id);add(hot,s.links);if(s.bg)add(hot,s.bg.split(' '));
+  for(const u of steps()){trail.add(u.id);add(trail,u.links)}
+ }
+ document.querySelectorAll('#blueprint [data-id]').forEach(el=>{
+  const id=el.dataset.id,lit=hot.has(id);
+  el.classList.toggle('active',lit);
+  el.classList.toggle('selected',selection===id&&panel==='inspect');
+  el.classList.toggle('trail',!!s&&!lit&&trail.has(id));
+  el.classList.toggle('dim',!!s&&!lit&&!trail.has(id));
+  el.style.setProperty('--c',s?.bad&&lit?colors.safe:colors[get(id).c]);
+ });
+ runners=[];
+ const g=$('#particles');g.innerHTML='';
+ function lane(keys,c,offset){
+  if(!keys.length)return;
+  let total=0;
+  const path=keys.map(k=>{
+    const p=$('#wire-'+linkId(k)),length=p.getTotalLength();
+    const start=total;total+=length;
+    return {p,start,length,reverse:k.startsWith('-'),color:c||colors[edges[linkId(k)].c]};
+  });
+  const el=document.createElementNS('http://www.w3.org/2000/svg','g');
+  el.innerHTML='<circle r="9" opacity=".15"/><circle r="5.5" opacity=".45"/><circle r="3.5"/><circle r="1.8" fill="white"/>';
+  g.appendChild(el);runners.push({el,path,total,offset});
+ }
+ if(s){
+  lane(s.links,s.bad?colors.safe:null,0);
+  if(!s.links.length) {const ring=document.createElementNS('http://www.w3.org/2000/svg','circle');ring.setAttribute('cx',nodes[s.id].x+107);ring.setAttribute('cy',nodes[s.id].y-17);ring.setAttribute('r','3.5');ring.setAttribute('fill',colors[nodes[s.id].c]);g.appendChild(ring)}
+  if(s.bg)lane(s.bg.split(' '),colors.hermes,.35);
+ }else if(!reduced){
+  ['text','classify','infer','act','submit','socket'].forEach((k,i)=>lane([k],null,i*.17));
+ }
+ packets();
+}
+function packets(){
+ for(const r of runners){
+  const distance=((clock/(scenario?Math.max(1200,r.total*3.8):3800)+r.offset)%1)*r.total;
+  const l=r.path.find(v=>distance<v.start+v.length)||r.path.at(-1);
+  const along=distance-l.start;
+  const p=l.p.getPointAtLength(l.reverse?l.length-along:along);
+  r.el.setAttribute('transform',`translate(${p.x} ${p.y})`);
+  r.el.style.fill=l.color;r.el.style.opacity=scenario?'1':'.78';
+ }
+}
+function render(){controls();summary();details();totals();highlight()}
+function choose(n,autoplay=true,fault=0){
+ scenario=n;variant=fault;index=0;elapsed=0;clock=0;
+ playing=n>0&&autoplay&&!reduced;panel=n?'steps':'inspect';selection=active()?.id||'route';
+ $('#details').scrollTop=0;render();
+}
+function jump(i,auto=false){
+ if(!scenario)return choose(1,false);
+ index=Math.min(steps().length-1,Math.max(0,i));elapsed=0;clock=0;playing=auto;
+ panel='steps';selection=active().id;controls();details();totals();highlight();
+}
+function play(){
+ if(!scenario){choose(1);playing=true}
+ else if(!playing&&index===steps().length-1&&elapsed>=duration())jump(0,true);
+ else playing=!playing;
+ controls();
+}
+function inspect(id){
+ playing=false;selection=id;panel='inspect';controls();details();highlight();
+}
+function duration(){return Math.max(3200,active().links.length*600,active().body.length*27)}
+function progress(){
+ $('nav').style.setProperty('--progress',scenario?(index+Math.min(1,elapsed/duration()))/steps().length:0);
+}
+let last=0;
+function animate(now){
+ const delta=Math.min(100,now-last)*rate;last=now;
+ if(playing){
+  elapsed+=delta;progress();
+  if(elapsed>=duration()){
+   if(index===steps().length-1){playing=false;controls()}
+   else jump(index+1,true);
+  }
+ }
+ if(!reduced&&(playing||!scenario)){clock+=delta;packets()}
+ requestAnimationFrame(animate);
+}
+function view(z=zoom){
+ zoom=Math.min(2.5,Math.max(1,z));
+ let w=1000/zoom,h=648/zoom;
+ tx=Math.min((1000-w)/2,Math.max((w-1000)/2,tx));ty=Math.min((648-h)/2,Math.max((h-648)/2,ty));
+ $('#blueprint').setAttribute('viewBox',[500+tx-w/2,324+ty-h/2,w,h].join(' '));
+ $('.viewvalue').textContent=Math.round(zoom*100)+'%';
+ $('#minus').disabled=zoom===1;$('#plus').disabled=zoom===2.5;
+ $('#stage').style.cursor=zoom===1?'default':'grab';
+}
+let drag=null,moved=false;
+$('#stage').onpointerdown=e=>{
+ moved=false;if(zoom===1)return;
+ drag=[e.clientX,e.clientY,tx,ty,$('#blueprint').getScreenCTM().a];
+};
+window.addEventListener('pointermove',e=>{
+ if(!drag)return;
+ const [x,y,u,v,k]=drag;
+ if(Math.hypot(e.clientX-x,e.clientY-y)>4)moved=true;
+ if(moved){tx=u-(e.clientX-x)/k;ty=v-(e.clientY-y)/k;view()}
+});
+window.addEventListener('pointerup',()=>drag=null);
+window.addEventListener('pointercancel',()=>drag=null);
+$('#blueprint').onclick=e=>{const el=e.target.closest('[data-id]');if(el&&!moved)inspect(el.dataset.id)};
+$('#blueprint').onkeydown=e=>{
+ if(['Enter',' '].includes(e.key)&&e.target.dataset.id){e.preventDefault();e.stopPropagation();inspect(e.target.dataset.id)}
+};
+$('#minus').onclick=()=>view(zoom-.25);$('#plus').onclick=()=>view(zoom+.25);
+$('#fit').onclick=$('.viewvalue').onclick=()=>view(1);
+$('nav').onclick=e=>{const b=e.target.closest('[data-flow]');if(b)choose(+b.dataset.flow)};
+$('#summary').onclick=e=>{const b=e.target.closest('[data-fault]');if(b)choose(10,true,+b.dataset.fault)};
+$('.tabs').onclick=e=>{const b=e.target.closest('[data-tab]');if(b){panel=b.dataset.tab;details();highlight()}};
+$('#details').onclick=e=>{
+ const target=e.target.closest('[data-open]'),row=e.target.closest('[data-step]');
+ if(target)inspect(target.dataset.open);else if(row)jump(+row.dataset.step);
+};
+$('#mode').onclick=e=>{const b=e.target.closest('button');if(b){tech=b.id==='tech';blueprint();render()}};
+$('#prev').onclick=()=>jump(index-1);$('#next').onclick=()=>jump(index+1);
+$('#reset').onclick=()=>{choose(scenario,false,variant);view(1)};
+$('#play').onclick=play;
+$('#speed').onclick=()=>{rate=({1:1.5,1.5:2,2:.5,.5:1})[rate];$('#speed').textContent=rate+'×'};
+window.addEventListener('keydown',e=>{
+ if(e.ctrlKey||e.metaKey||e.altKey||$('#meterNotes').open)return;
+ if(e.key===' '&&e.target.tagName!=='BUTTON'){e.preventDefault();play()}
+ if(e.key==='ArrowRight')$('#next').click();
+ if(e.key==='ArrowLeft')$('#prev').click();
+ if(e.key==='r')$('#reset').click();
+});
+blueprint();view();choose(0);requestAnimationFrame(animate);
+</script>
+</body>
+</html>

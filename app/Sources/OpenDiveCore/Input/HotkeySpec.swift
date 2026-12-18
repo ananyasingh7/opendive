@@ -1,4 +1,4 @@
-// ABOUTME: Persistable global hotkey description (default ⌥ + Space) with a human-readable rendering.
+// ABOUTME: Persistable global hotkey description (default ⌥ ⇧ + Space) with a human-readable rendering.
 // ABOUTME: Carbon modifier masks are mirrored here so the spec stays framework-free and testable.
 
 import Foundation
@@ -10,7 +10,11 @@ public struct HotkeySpec: Codable, Equatable, Sendable {
     public static let carbonOption: UInt32 = 1 << 11
     public static let carbonControl: UInt32 = 1 << 12
 
-    public static let `default` = HotkeySpec(keyCode: 49, carbonModifiers: carbonOption)
+    /// ⌥ ⇧ + Space. Was ⌥ + Space until 2026-12-15, which ChatGPT's launcher also uses (both apps opened at once);
+    /// ⌥ ⇧ + Space is free of macOS symbolic hotkeys and of ChatGPT/Raycast/Alfred/Claude defaults.
+    public static let `default` = HotkeySpec(keyCode: 49, carbonModifiers: carbonOption | carbonShift)
+    /// The pre-2026-12-15 default; a saved ⌥ + Space that clashes with another app gets a one-click switch.
+    public static let legacyDefault = HotkeySpec(keyCode: 49, carbonModifiers: carbonOption)
 
     public var keyCode: UInt32
     public var carbonModifiers: UInt32

@@ -34,6 +34,14 @@ enum PreviewRenderer {
             VoiceCaptionChip(caption: .muted, level: 0)
             VoiceCaptionChip(caption: .noInput, level: 0)
             VoiceCaptionChip(caption: .modelsNotReady("Voice models downloading · 42%"), level: 0)
+            VoiceCaptionChip(caption: .needsYou("Before I build the US map: do you want a stylized drawn outline, or labeled regions/sticky notes for states?"),
+                             level: 0, onDismiss: {})
+            VoiceCaptionChip(caption: .stopped(reason: .actionLimit,
+                                               text: "Stopped at the 18-action limit in Freeform. I clicked 8 times and dragged 8 times but couldn't verify the result.",
+                                               hint: TurnEndReason.actionLimit.hint), level: 0, onDismiss: {})
+            VoiceCaptionChip(caption: .stopped(reason: .unexpectedError, text: TurnEndReason.unexpectedError.fallbackText, hint: nil),
+                             level: 0, onDismiss: {})
+            VoiceCaptionChip(caption: .stopped(reason: .bargeIn, text: TurnEndReason.bargeIn.fallbackText, hint: nil), level: 0, onDismiss: {})
         }.padding(24).background(Theme.stage), name: "voice-captions", to: dir)
         render(OnboardingView(permissions: permissions, model: model, onFinish: {}), name: "onboarding", to: dir)
         render(SettingsView(model: model, settings: settings, onHotkeyChange: { _ in }, onDone: {}), name: "settings", to: dir)
@@ -58,7 +66,8 @@ enum PreviewRenderer {
                                 // Converge style/level, then render a representative frame.
                                 for k in 0...(90 + Int(offset * 30)) {
                                     animator.step(now: Double(k) / 30,
-                                                  input: OrbFrameInput(mood: mood, level: level, pulse: 0, hovering: false))
+                                                  input: OrbFrameInput(mood: mood, level: level, pulse: 0, hovering: false,
+                                                                       ttsMuted: mood == .needsYou))
                                 }
                                 context.scaleBy(x: 3, y: 3)
                                 OrbRenderer.draw(in: &context, size: CGSize(width: size.width / 3, height: size.height / 3), animator: animator)

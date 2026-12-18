@@ -1,6 +1,7 @@
 // ABOUTME: `--v11-integration <report>`: spawns the REAL Python opendive-daemon (upstream URL pointed at a local scripted
 // ABOUTME: OpenRouter stand-in) and drives two turns through the production FramePipeline: full frame, ROI, post_action_push,
-// ABOUTME: then reactive_click → reactive.start → ReactiveTargetEngine (DRY RUN: zero CGEvents) → reactive.ended → reactive_end frame.
+// ABOUTME: then reactive_click → reactive.start → ReactiveTargetEngine (DRY RUN: zero CGEvents) → reactive.ended → reactive_end frame,
+// ABOUTME: then v1.3 read-only introspection (menu bar, OCR, AX subtree) and turn.outcome for every turn.
 
 import AppKit
 import Foundation
@@ -70,6 +71,11 @@ enum V11Integration {
             // any) are counted without posting input either way.
             ("reactive_click", Self.reactiveArguments),
             ("task_complete", #"{"summary":"Reactive integration check complete."}"#),
+            // Turn 3 (v1.3, read-only): menu bar, on-device OCR, AX subtree. No input is posted.
+            ("discover_commands", #"{"query":"window"}"#),
+            ("read_screen_text", #"{}"#),
+            ("inspect_ui", #"{"all_roles":true}"#),
+            ("task_complete", #"{"summary":"Introspection integration check complete."}"#),
         ])
         guard let llmPort = await llm.start() else {
             check(false, "fake OpenRouter did not start")
@@ -175,6 +181,16 @@ enum V11Integration {
             if llm.requests.count >= turnOneRounds + 2, session.states.last?.state == .listening, session.reactiveEnded != nil { break }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
+        // Turn 3: v1.3 introspection (read-only).
+        let turnTwoRounds = llm.requests.count
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        client.send(MessageType.userTextInput, UserTextInputPayload(text: "v1.3 integration check: list window commands, read the screen text, inspect the UI, then finish."))
+        let introspectDeadline = Date().addingTimeInterval(45)
+        while Date() < introspectDeadline {
+            if session.closedCode != nil { break }
+            if llm.requests.count >= turnTwoRounds + 4, session.states.last?.state == .listening, session.outcomes.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         try? await Task.sleep(nanoseconds: 500_000_000)
         client.send(MessageType.sessionStop, SessionReasonPayload(reason: "integration_done"))
         try? await Task.sleep(nanoseconds: 400_000_000)
@@ -242,6 +258,22 @@ enum V11Integration {
         check(daemonRows.contains { ($0["event"] as? String) == "reactive.start" }, "daemon recorded reactive.start")
         check(llm.requests.count >= turnOneRounds + 2 && (llm.requests.last?.images ?? 0) >= 1,
               "reactive tool result + verification frame reached the next LLM round (rounds \(llm.requests.count), images \(llm.requests.map(\.images)))")
+        // 7. v1.3: introspection answered on the isolated worker, accepted by the daemon, outcome per turn.
+        let kinds: [IntrospectRequestPayload.Kind] = [.menuBar, .visualOcr, .axSubtree]
+        for kind in kinds {
+            let request = session.introspectRequests.first { $0.kind == kind }
+            let result = session.introspectResults.first { $0.kind == kind }
+            check(request != nil && result != nil && result?.status != .error && result?.requestId == request?.requestId,
+                  "introspect \(kind.rawValue): request → result status=\(result?.status.rawValue ?? "-") complete=\(result?.complete ?? false) items=\(result?.items.count ?? -1) elapsed=\(result?.elapsedMs ?? -1)ms budget=\(Int((request?.budget ?? 0) * 1000))ms app=\(result?.app?.name ?? "-")\(result?.error.map { " error=\($0)" } ?? "")")
+            if let result, let request { check(result.elapsedMs <= request.budget * 1000 + 60, "introspect \(kind.rawValue) stayed within its budget (+60 ms slack): \(result.elapsedMs) ms") }
+        }
+        let toolTexts = llm.requests.suffix(4).map(\.flags)
+        check(!toolTexts.contains { $0.contains("timed_out") || $0.contains { $0.hasPrefix("failed") } },
+              "daemon fed every inspection result to the model (no 'Inspection timed out/failed'): \(toolTexts)")
+        check(session.outcomes.count >= 3 && session.outcomes.allSatisfy { $0.statusValue != nil && !$0.message.isEmpty },
+              "turn.outcome for every turn: \(session.outcomes.map { "\($0.status)/\($0.code)" })")
+        check(session.outcomes.last.map { TurnEndNotice.make(outcome: $0, ttsEnabled: false)?.text == $0.message } == true,
+              "turn.outcome message is what the caption shows (TTS muted): \(session.outcomes.last?.message ?? "-")")
         note("daemon stderr tail: \(output.stderrTail(6))")
         // Frames/AX of the user's screen: never keep them (OPENDIVE_V11_KEEP=1 keeps them for debugging only).
         if ProcessInfo.processInfo.environment["OPENDIVE_V11_KEEP"] != "1" { try? FileManager.default.removeItem(at: work) }
@@ -281,6 +313,10 @@ private final class HarnessSession {
     var reactiveStarts: [ReactiveStartPayload] = []
     var reactiveEnded: ReactiveEndedPayload?
     var reactiveRejected: String?
+    var outcomes: [TurnOutcomePayload] = []
+    var introspectRequests: [IntrospectRequestPayload] = []
+    var introspectResults: [IntrospectResultPayload] = []
+    private lazy var introspection = IntrospectionService(ax: ax)
     /// Stays 0: the engine runs with `dryRun`, so detections never reach the executor.
     var dryRunCGEvents = 0
     private var viewport: CGRect?
@@ -335,6 +371,16 @@ private final class HarnessSession {
         case MessageType.reactiveCancel:
             let p = try? EnvelopeCodec.payload(ReactiveCancelPayload.self, from: text)
             reactive.cancel(reactiveId: p?.reactiveId)
+        case MessageType.turnOutcome:
+            if let p = try? EnvelopeCodec.payload(TurnOutcomePayload.self, from: text) { outcomes.append(p) }
+        case MessageType.introspectRequest:
+            guard let p = try? EnvelopeCodec.payload(IntrospectRequestPayload.self, from: text) else { return }
+            introspectRequests.append(p)
+            let client = self.client
+            introspection.handle(p) { result in
+                client.send(MessageType.introspectResult, result)
+                Task { @MainActor in self.introspectResults.append(result) }
+            }
         case MessageType.actionExecute:
             guard let p = try? EnvelopeCodec.payload(ActionExecutePayload.self, from: text) else { return }
             executes.append(p)
@@ -376,7 +422,8 @@ private final class HarnessSession {
         let front = DisplayCatalog.frontmostWindow()
         let viewport = request.roi != nil && self.viewport != nil
             ? self.viewport!
-            : CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [], previous: self.viewport)
+            : CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [], previous: self.viewport,
+                                     framing: .tight)
         let captureRegion = request.roi?.globalRect(in: viewport) ?? viewport
         let mapper = CoordinateMapper(displayBounds: viewport, surfaceBounds: display.quartzBounds)
         let job = FrameJob(request: request, display: display, viewport: viewport, captureRegion: captureRegion, mapper: mapper,
@@ -385,9 +432,9 @@ private final class HarnessSession {
                            edge: request.maxEdge ?? 1024, quality: request.quality ?? 65, blocklist: SensitiveAppBlocklist(),
                            maskSecure: true, legacySettle: 0.3, lastInputNs: executor.lastInputNs, restartedNs: 0,
                            frameRequestId: request.observationId ?? String(UUID().uuidString.prefix(8)))
-        let capture = self.capture, ax = self.ax, client = self.client
+        let capture = self.capture, ax = self.ax, client = self.client, introspection = self.introspection
         Task.detached(priority: .high) {
-            await FramePipeline.produce(job, capture: capture, ax: ax, client: client) { _ in
+            await FramePipeline.produce(job, capture: capture, ax: ax, client: client, onSent: { introspection.noteFrame($0) }) { _ in
                 if request.roi == nil {
                     await MainActor.run {
                         self.viewport = viewport
@@ -429,6 +476,8 @@ final class FakeOpenRouter: @unchecked Sendable {
         let path: String
         let bytes: Int
         let images: Int
+        /// Inspection outcomes visible in the tool results the daemon sent ("items", "timed_out", "failed").
+        let flags: [String]
     }
 
     private let script: [(name: String, arguments: String)]
@@ -510,7 +559,14 @@ final class FakeOpenRouter: @unchecked Sendable {
         let text = String(decoding: request.body, as: UTF8.self)
         let images = text.components(separatedBy: "data:image/").count - 1
         let index: Int = lock.withLock {
-            recorded.append(Recorded(path: request.path, bytes: request.body.count, images: images))
+            var flags: [String] = []
+            if text.contains("Inspection timed out") { flags.append("timed_out") }
+            if text.contains("Inspection failed") { flags.append("failed") }
+            for (marker, flag) in [("Inspection window changed", "failed:window_changed"), ("Frame changed. Observe again", "failed:frame_changed"),
+                                   ("Inspect a current frame", "failed:no_frame"), ("App is redacted", "failed:redacted")]
+            where text.contains(marker) { flags.append(flag) }
+            if text.contains("\\\"items\\\"") { flags.append("items") }
+            recorded.append(Recorded(path: request.path, bytes: request.body.count, images: images, flags: flags))
             return recorded.count - 1
         }
         let step = script[min(index, script.count - 1)]

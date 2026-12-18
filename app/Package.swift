@@ -30,6 +30,7 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreImage"),
+                .linkedFramework("Vision"),
             ]
         ),
         .testTarget(

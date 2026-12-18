@@ -4,10 +4,19 @@ import json
 from dataclasses import dataclass, field
 
 
+class DuplicateField(ValueError):
+    """One JSON object repeated a key, typically several actions merged into one object."""
+
+
 def unique_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("Duplicate batch field")
+        seen, repeated = set(), []
+        for key, _ in pairs:
+            if key in seen and key not in repeated:
+                repeated.append(key)
+            seen.add(key)
+        raise DuplicateField("Duplicate batch field " + ", ".join(map(repr, repeated)))
     return obj
 
 

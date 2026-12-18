@@ -19,7 +19,7 @@
    ```
 3. Once bound on `127.0.0.1`, the daemon prints **one line** to `stdout` and flushes:
    ```text
-   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1,"capabilities":["post_action_push","roi_capture","frame_timing","reactive_reflex"]}
+   OPENDIVE_READY {"host":"127.0.0.1","port":54321,"protocol_version":1,"capabilities":["post_action_push","roi_capture","frame_timing","reactive_reflex","turn_outcomes","app_introspection","native_commands"]}
    ```
    *(Optional `capabilities` array is additive and backward-compatible with v1 peers.)*
 4. `OpenDive.app` connects to:
@@ -106,7 +106,7 @@ AWAITING_CONFIRMATION
   "display": { "id": 1, "name": "Studio Display", "width": 2560, "height": 1440, "scale": 2.0 },
   "ptt_enabled": false,
   "tts_enabled": true,
-  "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
+  "capabilities": ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex", "turn_outcomes", "app_introspection", "native_commands"]
 }
 ```
 *(Optional `capabilities`: Daemon only sends v1.1 extensions that App advertised in `session.start`.)*
@@ -224,7 +224,30 @@ Paired with binary channel `0x03`:
 
 #### `state.changed`
 ```json
-{ "state": "LISTENING", "previous": "IDLE", "reason": "session_started" }
+{
+  "state": "LISTENING",
+  "previous": "IDLE",
+  "reason": "session_started",
+  "message": null,
+  "needs_input": false
+}
+```
+*(Optional `message` and `needs_input` are additive and backward-compatible; when present, App surfaces `message` visibly even when TTS is muted.)*
+
+#### `turn.outcome` (`turn_outcomes` capability)
+Emitted once at the end of every accepted user turn (guaranteed on every non-trivial termination path, including errors, action limits, loops, and clarifying questions):
+```json
+{
+  "turn_id": "<uuid>",
+  "status": "completed | partial | blocked | failed | cancelled | interrupted | needs_input",
+  "code": "ok | action_limit | no_progress | loop_detected | off_target_limit | network_error | model_error | unexpected_error | action_timeout | missing_frame | barge_in | user_override | spend_cap | needs_input",
+  "message": "The clock face is ready, but I couldn't finish both hands.",
+  "completed": ["Clock face"],
+  "remaining": ["Two hands"],
+  "retryable": true,
+  "actions": 18,
+  "elapsed_ms": 14268
+}
 ```
 
 #### `perception.request_frame`
@@ -293,12 +316,16 @@ Dispatches either a single action or an ordered batch (`actions.length` 1..8):
   "actions": [
     {
       "action_id": "<uuid>",
-      "tool": "mouse_click | mouse_move | mouse_drag | scroll | type_text | key_press | focus_app | wait",
+      "tool": "mouse_click | mouse_move | mouse_drag | mouse_path | scroll | type_text | key_press | focus_app | wait | menu_select | ax_action",
       "args": { "x": 500, "y": 420, "element_id": "e1", "button": "left", "clicks": 1, "modifiers": [] }
     }
   ]
 }
 ```
+*(Optional v1.3 tools gated by `native_commands` capability, ACT mode only:
+- `menu_select`: `{"path": ["Insert", "Shape", "Oval"]}` or `{"menu_id": "m7"}` — invokes the frontmost app's macOS menu item directly via `AXPress` after revalidating frontmost PID and `AXEnabled`.
+- `ax_action`: `{"element_id": "e15", "action": "press | show_menu | confirm | increment | decrement | set_value", "value": "<optional>"}` — directly performs a native AX action or safe attribute setter on an observed `eN` or `xN` element (never on secure fields).
+- `mouse_path`: `{"points": [[500, 500], [560, 440]], "duration_ms": 320, "modifiers": []}` — smooth multi-point drag in normalized `0..1000` viewport coordinates with optional held modifiers, occlusion-guarded and cleanly released on abort.)*
 *(When `capture_after` is present and capability `post_action_push` was negotiated: App emits `action.result` immediately after the batch's last input finishes, then—unless the batch was aborted/blocked/errored—waits for the first compositor-fresh changed frame after `last_input_at` capped at `settle_ms_max` and pushes `0x03` + `perception.frame_meta` with `trigger: "post_action"`, `batch_id`, `observation_id`, `settle_ms`, and `settled`. Daemon skips blind `asyncio.sleep(settle)` and `perception.request_frame`, falling back to `perception.request_frame` only if no correlated frame arrives within `settle_ms_max + 80 ms`.)*
 
 #### `action.cancel_batch`
@@ -419,6 +446,46 @@ Emitted once when the loop terminates; unless `reason` is `session_stop` or `use
   "reaction_mean_ms": 22.1,
   "reaction_p50_ms": 21.3,
   "reaction_p95_ms": 28.9,
+  "error": null
+}
+```
+
+---
+
+### 6.4 On-Demand App Introspection (`app_introspection` capability, Read-Only)
+
+Runs on an isolated background worker in `OpenDive.app` only when explicitly requested by the daemon (zero added latency or bytes on ordinary per-frame snapshots or hot-path actions). Allowed in both Act and Guide modes; respects redaction, secure-field exclusion, and app blocklist.
+
+#### `introspect.request` (Daemon → App)
+```json
+{
+  "request_id": "<uuid>",
+  "kind": "menu_bar | ax_subtree | visual_ocr",
+  "query": "shape",
+  "path_prefix": ["Insert"],
+  "element_id": null,
+  "roi": [0, 0, 1000, 1000],
+  "depth": 5,
+  "all_roles": true,
+  "max_items": 40
+}
+```
+- `kind: "menu_bar"`: Walks the frontmost app's `AXMenuBar` (works even when the app has zero open windows), filtered by optional `path_prefix` and/or case-insensitive `query` substring match across menu path segments. Returns compact items `{ "id": "m1", "path": ["Insert", "Shape", "Oval"], "enabled": true, "marked": false, "shortcut": "⌘⌥G" }`.
+- `kind: "ax_subtree"`: Deeper scoped AX read of `element_id`, `roi`, or active popover/inspector/canvas (`all_roles: true` includes containers such as `AXGroup`, `AXImage`, `AXLayoutItem`, `AXPopover`, `AXSheet`, `AXToolbar`, plus typed `value`, `enabled`, `selected`, `help`, `role_description`, `actions`). Emits scoped element IDs (`x1`, `x2`, ...) valid for `ax_action` / `mouse_click` until the next window/frame invalidation.
+- `kind: "visual_ocr"`: Runs on-device Apple Vision `VNRecognizeTextRequest` on the redacted latest captured frame (cropped to optional `roi`). Returns `{ "text": "12", "bounds": [485, 310, 515, 340], "confidence": 0.96 }` in normalized `0..1000` viewport coordinates.
+
+#### `introspect.result` (App → Daemon)
+```json
+{
+  "request_id": "<uuid>",
+  "kind": "menu_bar | ax_subtree | visual_ocr",
+  "status": "ok | partial | error",
+  "app": { "name": "Freeform", "bundle_id": "com.apple.freeform", "window_title": "Untitled 4" },
+  "complete": true,
+  "elapsed_ms": 28.4,
+  "items": [
+    { "id": "m1", "path": ["Insert", "Shape", "Oval"], "enabled": true, "marked": false, "shortcut": null }
+  ],
   "error": null
 }
 ```

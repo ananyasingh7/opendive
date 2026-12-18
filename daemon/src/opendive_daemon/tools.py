@@ -8,7 +8,9 @@ from typing import Literal, Self
 from pydantic import Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from .coordinates import POINTER, pixel_fields
 from .protocol import (
+    Bounds,
     Color,
     Coord,
     Edge,
@@ -66,6 +68,8 @@ def viewport(args, roi):
                 out[k] = scale(v, int("y" in k))
             elif k == "pos" and v:
                 out[k] = [scale(v[0], 0), scale(v[1], 1)]
+            elif k == "roi" and v:
+                out[k] = [scale(x, i % 2) for i, x in enumerate(v)]
             elif k == "points":
                 out[k] = [[scale(x, 0), scale(y, 1)] for x, y in v]
             else:
@@ -117,6 +121,75 @@ class Drag(Intent):
     to_x: Coord
     to_y: Coord
     duration_ms: int | None = Field(default=None, ge=0)
+
+
+class PrecisionDrag(Drag):
+    modifiers: list[Literal["cmd", "shift", "opt", "ctrl"]] | None = None
+
+
+class Discover(Schema):
+    query: str | None = None
+    path_prefix: list[Name] | None = None
+
+
+class ReadText(Schema):
+    roi: Bounds | None = None
+
+    @model_validator(mode="after")
+    def rectangle(self):
+        if self.roi and any(self.roi[i] >= self.roi[i + 2] for i in (0, 1)):
+            raise ValueError("empty ROI")
+        return self
+
+
+class InspectUI(ReadText):
+    element_id: Name | None = None
+    all_roles: bool = True
+
+
+class Native(Intent):
+    reason: str = ""
+
+
+class MenuSelect(Native):
+    path: list[Name] | None = Field(None, min_length=1)
+    menu_id: Name | None = None
+
+    @model_validator(mode="after")
+    def target(self):
+        if bool(self.path) == bool(self.menu_id):
+            raise ValueError("provide exactly one of path or menu_id")
+        return self
+
+
+class AXAction(Native):
+    element_id: Name
+    action: Literal[
+        "press", "show_menu", "confirm", "increment", "decrement", "set_value"
+    ]
+    value: str | None = None
+
+    @model_validator(mode="after")
+    def check_value(self):
+        if (self.action == "set_value") != (self.value is not None):
+            raise ValueError("value required only for set_value")
+        return self
+
+
+class MousePath(Native):
+    points: list[Point] = Field(min_length=2, max_length=512)
+    duration_ms: int = Field(default=320, ge=0, le=10000)
+    modifiers: list[Literal["cmd", "shift", "opt", "ctrl"]] = Field(
+        default_factory=list
+    )
+
+
+DISCOVERY = {
+    "discover_commands": (Discover, "menu_bar"),
+    "inspect_ui": (InspectUI, "ax_subtree"),
+    "read_screen_text": (ReadText, "visual_ocr"),
+}
+NATIVE = {"menu_select": MenuSelect, "ax_action": AXAction, "mouse_path": MousePath}
 
 
 class TypeText(Intent):
@@ -209,7 +282,11 @@ ACTIONS = {
     "wait": Wait,
 }
 Step = reduce(
-    or_, [schema(tool, tool=Literal[tool], args=args) for tool, args in ACTIONS.items()]
+    or_,
+    [
+        schema(tool, tool=Literal[tool], args=args)
+        for tool, args in (ACTIONS | NATIVE | {"mouse_drag": PrecisionDrag}).items()
+    ],
 )
 
 
@@ -347,6 +424,21 @@ def spoken_reply(text, goal):
     return "The full response is in the transcript."
 
 
+def review_text(value, limit):
+    """Bound checkpoint data without relaxing the public speech filter."""
+    if not isinstance(value, str) or PRIVATE_SPEECH.search(value):
+        return None
+    value = " ".join(value.split())
+    if len(value) > limit:
+        value = value[: limit - 1].rstrip() + "…"
+    return value or None
+
+
+def self_focus(name):
+    target = "".join(name.casefold().strip().rstrip("/").rsplit("/", 1)[-1].split())
+    return target in {"opendive", "opendive.app", "com.opendive.app"}
+
+
 def public_speech(text):
     if PRIVATE_SPEECH.search(text) or len(text) > 320:
         return None
@@ -388,6 +480,12 @@ def validation_hint(exc):
 
 
 DESCRIPTIONS = {
+    "discover_commands": "Find menus and shortcuts",
+    "inspect_ui": "Inspect controls and actions",
+    "read_screen_text": "Read visible text locally",
+    "menu_select": "Run menu command from discover_commands",
+    "ax_action": "Observed AX action; set_value edits fields",
+    "mouse_path": "Slow drag path: strokes, handles",
     "mouse_click": "Click element_id or x,y 0..1000 normalized",
     "mouse_move": "Hover at x,y 0..1000 normalized",
     "mouse_drag": "Drag between x,y pairs 0..1000 normalized",
@@ -410,7 +508,7 @@ DESCRIPTIONS = {
 }
 
 
-def compact_schema(cls):
+def compact_schema(cls, native=False):
     """Project strict validators to a concise planner schema. Never mutate validators."""
     schema = cls.model_json_schema()
 
@@ -436,7 +534,10 @@ def compact_schema(cls):
             "type": "object",
             "required": ["tool", "args"],
             "properties": {
-                "tool": {"type": "string", "enum": list(ACTIONS)},
+                "tool": {
+                    "type": "string",
+                    "enum": list(ACTIONS | NATIVE if native else ACTIONS),
+                },
                 "args": {"type": "object"},
             },
         }
@@ -445,29 +546,51 @@ def compact_schema(cls):
     return project(schema)
 
 
+class ToolCatalog(list):
+    """Static catalog shared by request builders. Treat entries as immutable."""
+
+    fragment = None
+
+
 @cache
-def catalog(guide, capabilities=frozenset()):
+def catalog(guide, capabilities=frozenset(), *, pixels=False):
     available = {
         name: cls
         for name, cls in TOOLS.items()
         if name in {"speak", "task_complete"}
         or guide == (name.startswith("annotate_") or name == "clear_annotations")
     }
+    if "app_introspection" in capabilities:
+        available.update({k: v[0] for k, v in DISCOVERY.items()})
+    if not guide and "native_commands" in capabilities:
+        available.update(NATIVE)
     if not guide and "reactive_reflex" in capabilities:
         available["reactive_click"] = ReactiveClick
     if "roi_capture" in capabilities:
         available["inspect_region"] = Inspect
-    return [
+
+    def definition(name, cls):
+        if name == "mouse_drag" and pixels:
+            cls = PrecisionDrag
+        params = compact_schema(cls, "native_commands" in capabilities)
+        description = DESCRIPTIONS[name]
+        if pixels and name in POINTER:
+            params = pixel_fields(params, name)
+            description = {
+                "mouse_click": "Click element_id or image pixels",
+                "mouse_move": "Hover at image pixels",
+                "mouse_drag": "Drag in image pixels",
+                "mouse_path": "Drag through image pixel pairs",
+            }[name]
+        return {"name": name, "description": description, "parameters": params}
+
+    return ToolCatalog(
         {
             "type": "function",
-            "function": {
-                "name": name,
-                "description": DESCRIPTIONS[name],
-                "parameters": compact_schema(cls),
-            },
+            "function": definition(name, cls),
         }
         for name, cls in available.items()
-    ]
+    )
 
 
 def annotation(args, meta):

@@ -1,4 +1,4 @@
-// ABOUTME: System-wide hotkey via Carbon RegisterEventHotKey (default ⌥ + Space), re-registerable at runtime.
+// ABOUTME: System-wide hotkey via Carbon RegisterEventHotKey (default ⌥ ⇧ + Space), re-registerable at runtime.
 // ABOUTME: Works without Accessibility permission, so the hotkey is available from first launch.
 
 import Carbon.HIToolbox
@@ -19,15 +19,19 @@ final class GlobalHotkey {
         installHandler()
     }
 
-    func register(_ spec: HotkeySpec) {
+    /// Returns the Carbon status (noErr, or e.g. eventHotKeyExistsErr -9878). Note macOS does not report a clash
+    /// with *another process* here: that is what `HotkeyConflictScanner` is for.
+    @discardableResult
+    func register(_ spec: HotkeySpec) -> OSStatus {
         unregister()
         let id = EventHotKeyID(signature: Self.signature, id: 1)
         let status = RegisterEventHotKey(spec.keyCode, spec.carbonModifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
         if status == noErr {
             log.info("registered hotkey \(spec.displayString, privacy: .public)")
         } else {
-            log.error("RegisterEventHotKey failed: \(status)")
+            log.error("RegisterEventHotKey \(spec.displayString, privacy: .public) failed: \(GlobalHotkeyStatus.describe(status), privacy: .public)")
         }
+        return status
     }
 
     func unregister() {
@@ -48,5 +52,17 @@ final class GlobalHotkey {
             return noErr
         }
         InstallEventHandler(GetApplicationEventTarget(), callback, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
+    }
+}
+
+enum GlobalHotkeyStatus {
+    static func describe(_ status: OSStatus?) -> String {
+        switch status {
+        case nil: return "not_registered"
+        case noErr: return "ok"
+        case OSStatus(eventHotKeyExistsErr): return "eventHotKeyExistsErr(-9878): already registered"
+        case OSStatus(eventHotKeyInvalidErr): return "eventHotKeyInvalidErr(-9879): invalid key combination"
+        case let other?: return "error(\(other))"
+        }
     }
 }

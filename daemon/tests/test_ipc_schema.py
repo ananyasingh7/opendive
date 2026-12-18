@@ -3,6 +3,8 @@
 """The schema is derived only from ``opendive_daemon.protocol`` so the Pydantic models
 stay the single source of truth. ``docs/IPC_CONTRACT.md`` remains the human contract;
 this file is the machine-readable twin that Swift fixtures and reviewers can diff.
+It covers v1 plus the negotiated extensions: v1.1 (post_action_push, roi_capture,
+frame_timing, reactive_reflex) and v1.3 (turn_outcomes, app_introspection, native_commands).
 
 Regenerate after any intentional protocol change (and update IPC_CONTRACT.md first)::
 
@@ -81,7 +83,7 @@ def build_schema():
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "urn:opendive:ipc-schema:v1",
-        "title": "OpenDive local IPC v1 with negotiated v1.1 extensions",
+        "title": "OpenDive local IPC v1 with negotiated v1.1 and v1.3 extensions",
         "description": (
             "Generated from opendive_daemon.protocol by "
             "daemon/tests/test_ipc_schema.py. Cross-field validators "
@@ -95,6 +97,7 @@ def build_schema():
         "$defs": defs,
         "x-protocol": {
             "version": 1,
+            "revision": "1.3",
             "capabilities": list(protocol.CAPABILITIES),
             "model": protocol.MODEL,
             "incoming_types": sorted(protocol.Incoming),
@@ -182,7 +185,56 @@ SAMPLES = {
     "reactive.start": {"reactive_id": FRAME, "display_id": 1, **BLOB},
     "reactive.cancel": {"reactive_id": FRAME, "reason": "barge_in"},
     "pong": {},
-    "state.changed": {"state": "ACTING", "previous": "THINKING", "reason": "tool"},
+    "state.changed": {
+        "state": "LISTENING",
+        "previous": "THINKING",
+        "reason": "action_limit",
+        "message": "I reached the action limit. Check the result before continuing.",
+        "needs_input": False,
+    },
+    "turn.outcome": {
+        "turn_id": FRAME,
+        "status": "partial",
+        "code": "action_limit",
+        "message": "The clock face is ready, but I couldn't finish both hands.",
+        "completed": ["Clock face"],
+        "remaining": ["Two hands"],
+        "retryable": True,
+        "actions": 18,
+        "elapsed_ms": 14268,
+    },
+    "introspect.request": {
+        "request_id": FRAME,
+        "kind": "menu_bar",
+        "query": "shape",
+        "path_prefix": ["Insert"],
+        "roi": [0, 0, 1000, 1000],
+        "depth": 5,
+        "all_roles": True,
+        "max_items": 40,
+    },
+    "introspect.result": {
+        "request_id": FRAME,
+        "kind": "menu_bar",
+        "status": "ok",
+        "app": {
+            "name": "Freeform",
+            "bundle_id": "com.apple.freeform",
+            "window_title": "Untitled 4",
+        },
+        "complete": True,
+        "elapsed_ms": 28.4,
+        "items": [
+            {
+                "id": "m1",
+                "path": ["Insert", "Shape", "Oval"],
+                "enabled": True,
+                "marked": False,
+                "shortcut": None,
+            }
+        ],
+        "error": None,
+    },
     "perception.request_frame": {
         "reason": "roi",
         "request_id": FRAME,
@@ -208,7 +260,28 @@ SAMPLES = {
             "include_ax": True,
             "settle_ms_max": 70,
         },
-        "actions": [{"action_id": FRAME, "tool": "wait", "args": {"ms": 120}}],
+        "actions": [
+            {"action_id": FRAME, "tool": "wait", "args": {"ms": 120}},
+            {
+                "action_id": BATCH,
+                "tool": "menu_select",
+                "args": {"path": ["Insert", "Shape", "Oval"]},
+            },
+            {
+                "action_id": FRAME,
+                "tool": "ax_action",
+                "args": {"element_id": "e15", "action": "press"},
+            },
+            {
+                "action_id": BATCH,
+                "tool": "mouse_path",
+                "args": {
+                    "points": [[500, 500], [560, 440]],
+                    "duration_ms": 320,
+                    "modifiers": [],
+                },
+            },
+        ],
     },
     "action.cancel_batch": {"batch_id": BATCH, "reason": "barge_in"},
     "overlay.command": {
@@ -367,10 +440,13 @@ def test_wave_one_voice_fields_are_exported():
     assert "user_interrupt" in stop["reason"]["enum"]
 
 
+V11 = ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
+V13 = ["turn_outcomes", "app_introspection", "native_commands"]
+
+
 def test_v11_capabilities_and_fields_are_exported():
     schema = committed()
-    caps = ["post_action_push", "roi_capture", "frame_timing", "reactive_reflex"]
-    assert schema["x-protocol"]["capabilities"] == caps
+    assert schema["x-protocol"]["capabilities"][: len(V11)] == V11
     start = payload_def(schema, "incoming", "session.start")["properties"]
     assert start["capabilities"]["type"] == "array"
 
@@ -414,6 +490,152 @@ def test_v11_capabilities_and_fields_are_exported():
     }
     ended = payload_def(schema, "incoming", "reactive.ended")["properties"]
     assert "session_stop" in ended["reason"]["enum"]
+
+
+def contract_text():
+    return CONTRACT_PATH.read_text()
+
+
+def contract_enum(heading_marker, key):
+    """The ``a | b | c`` list on the contract line that starts with ``"key": "``, after a marker."""
+    text = contract_text()
+    start = text.index(heading_marker)
+    import re
+
+    match = re.search(rf'"{key}":\s*"([^"]+)"', text[start:])
+    assert match, f"{key} not found after {heading_marker!r}"
+    return [part.strip() for part in match[1].split("|")]
+
+
+def test_v13_capabilities_match_the_contract_ready_line_and_schema():
+    import re
+
+    ready = re.search(r"OPENDIVE_READY (\{.*\})", contract_text())
+    advertised = json.loads(ready[1])["capabilities"]
+    assert advertised == V11 + V13
+    assert committed()["x-protocol"]["capabilities"] == advertised
+    assert committed()["x-protocol"]["revision"] == "1.3"
+    assert protocol.CAPABILITIES == advertised
+
+
+def test_v13_new_messages_exist_with_the_documented_direction():
+    meta = committed()["x-protocol"]
+    assert "turn.outcome" in meta["outgoing_types"]
+    assert "introspect.request" in meta["outgoing_types"]
+    assert "introspect.result" in meta["incoming_types"]
+    assert "turn.outcome" not in meta["incoming_types"]
+
+
+def test_turn_outcome_enums_and_fields_match_the_contract():
+    schema = committed()
+    props = payload_def(schema, "outgoing", "turn.outcome")
+    assert props["properties"]["status"]["enum"] == contract_enum(
+        "#### `turn.outcome`", "status"
+    )
+    assert props["properties"]["code"]["enum"] == contract_enum(
+        "#### `turn.outcome`", "code"
+    )
+    assert set(props["required"]) == {
+        "turn_id",
+        "status",
+        "code",
+        "message",
+        "completed",
+        "remaining",
+        "retryable",
+        "actions",
+        "elapsed_ms",
+    }
+    assert props["properties"]["actions"]["minimum"] == 0
+    assert props["properties"]["elapsed_ms"]["minimum"] == 0
+    assert props["properties"]["message"]["minLength"] == 1
+
+
+def test_state_changed_carries_optional_message_and_needs_input():
+    props = payload_def(committed(), "outgoing", "state.changed")
+    assert set(props["properties"]) == {
+        "state",
+        "previous",
+        "reason",
+        "message",
+        "needs_input",
+    }
+    assert set(props["required"]) == {"state", "previous", "reason"}
+    assert props["properties"]["needs_input"]["default"] is False
+    assert props["properties"]["message"]["default"] is None
+    # Older daemons that omit the new fields must still validate (additive contract).
+    check = validator(committed(), "OutgoingMessage")
+    check.validate(
+        wire(
+            "state.changed",
+            {"state": "IDLE", "previous": "IDLE", "reason": "session_started"},
+        )
+    )
+
+
+def test_introspection_messages_match_the_contract():
+    schema = committed()
+    kinds = contract_enum("#### `introspect.request`", "kind")
+    request = payload_def(schema, "outgoing", "introspect.request")
+    result = payload_def(schema, "incoming", "introspect.result")
+    assert (
+        request["properties"]["kind"]["enum"]
+        == kinds
+        == ["menu_bar", "ax_subtree", "visual_ocr"]
+    )
+    assert result["properties"]["kind"]["enum"] == kinds
+    assert set(request["required"]) == {"kind", "request_id"}
+    assert {
+        "query",
+        "path_prefix",
+        "element_id",
+        "roi",
+        "depth",
+        "all_roles",
+        "max_items",
+    } <= set(request["properties"])
+    roi = request["properties"]["roi"]["anyOf"]
+    assert any(v.get("type") == "array" and v["minItems"] == 4 for v in roi)
+    assert result["properties"]["status"]["enum"] == contract_enum(
+        "#### `introspect.result`", "status"
+    )
+    assert {"request_id", "kind", "status", "complete", "elapsed_ms", "items"} <= set(
+        result["required"]
+    )
+
+
+def test_native_command_tools_are_exported_on_action_execute():
+    schema = committed()
+    action = definitions(schema)["Action"]["properties"]["tool"]
+    tools = contract_enum("#### `action.execute`", "tool")
+    assert set(action["enum"]) == set(tools)
+    assert {"menu_select", "ax_action", "mouse_path"} <= set(action["enum"])
+    # Native args stay open on the wire; the daemon's tools.py validates them.
+    assert definitions(schema)["Action"]["properties"]["args"]["type"] == "object"
+
+
+def test_native_command_args_from_the_contract_validate_in_the_daemon():
+    from opendive_daemon import tools
+
+    native = getattr(tools, "NATIVE", None)
+    if native is None:
+        import pytest
+
+        pytest.skip("tools.NATIVE not present")
+    examples = {
+        "menu_select": [{"path": ["Insert", "Shape", "Oval"]}, {"menu_id": "m7"}],
+        "ax_action": [
+            {"element_id": "e15", "action": "press"},
+            {"element_id": "e15", "action": "set_value", "value": "0.5"},
+        ],
+        "mouse_path": [
+            {"points": [[500, 500], [560, 440]], "duration_ms": 320, "modifiers": []}
+        ],
+    }
+    assert set(examples) == set(native)
+    for tool, payloads in examples.items():
+        for payload in payloads:
+            native[tool].model_validate(payload)
 
 
 def test_binary_channel_constants_match_the_contract():

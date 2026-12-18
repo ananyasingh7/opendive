@@ -277,7 +277,8 @@ async def test_budget_exhausted_between_steps():
         await pushed(s, b)
         stream.release.set()
         await asyncio.wait_for(task, 1)
-        assert len(requests) == 1 and len(s.ws.get("action.execute")) == 1
+        assert len(requests) == 2 and len(s.ws.get("action.execute")) == 1
+        assert [t["function"]["name"] for t in requests[-1]["tools"]] == ["review"]
         assert s.ws.get("state.changed")[-1]["reason"] == "action_limit"
     finally:
         await s.close()

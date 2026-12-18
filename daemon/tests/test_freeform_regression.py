@@ -68,13 +68,13 @@ async def test_invalid_coordinate_recovery(tool, args, field):
     [
         ["Rex", "refocus", "Chrome"],
         ["Rex", "Rex"],
-        ["refused", "refused"],
+        ["refused", "refused", "refused"],
         ["both", "refocus", "Chrome"],
         ["refused", "Freeform", "refused", "Freeform", "refused"],
         ["refused", "Rex"],
     ],
 )
-async def test_stop_after_two_consecutive_or_three_total_misses(outcomes):
+async def test_stop_after_two_focus_misses_or_three_refusals(outcomes):
     focus = ("focus_app", {"app_name": "Freeform", "reason": "Recover"})
 
     def click(i):

@@ -10,6 +10,8 @@ import os
 struct ExecutorHooks {
     /// Global Quartz point the synthetic cursor is moving through (overlay cursor + takeover anchor).
     var cursorMoved: @Sendable (CGPoint) -> Void = { _ in }
+    /// A synthetic glide/drag from → to is starting (nil, nil when it ends): takeover forensics only.
+    var syntheticPath: @Sendable (CGPoint?, CGPoint?) -> Void = { _, _ in }
     /// A synthetic click landed (overlay ripple).
     var clicked: @Sendable (CGPoint, String, Int) -> Void = { _, _, _ in }
     /// Live AX element frame for `element_id`.
@@ -18,6 +20,12 @@ struct ExecutorHooks {
     var uiChangeSince: @Sendable (Date) async -> Double? = { _ in nil }
     /// An action is about to run (live "Opening Calendar…" / "Clicking…" status).
     var actionStarted: @Sendable (ActionSpec) -> Void = { _ in }
+    /// v1.3 `menu_select` (IntrospectionService): returns the pressed path, throws a model-facing error.
+    var menuSelect: @Sendable ([String]?, String?) throws -> String = { _, _ in throw ActionExecutor.ExecutorError.unsupported("menu_select") }
+    /// v1.3 `ax_action` (IntrospectionService).
+    var axAction: @Sendable (String, NativeAXAction, String?) throws -> Void = { _, _, _ in
+        throw ActionExecutor.ExecutorError.unsupported("ax_action")
+    }
 }
 
 final class ActionExecutor: @unchecked Sendable {
@@ -43,6 +51,12 @@ final class ActionExecutor: @unchecked Sendable {
     /// Frontmost app of the most recent frame sent to the model (bundle id).
     private let observedFrontmost = OSAllocatedUnfairLock<String?>(initialState: nil)
     private let ownPID = ProcessInfo.processInfo.processIdentifier
+    /// Sensitive apps (Settings → Privacy): the pointer diagnostics never record AX labels inside them.
+    private let sensitiveApps = OSAllocatedUnfairLock(initialState: SensitiveAppBlocklist(names: SensitiveAppBlocklist.defaultNames))
+
+    func setSensitiveBlocklist(_ blocklist: SensitiveAppBlocklist) {
+        sensitiveApps.withLock { $0 = blocklist }
+    }
 
     init() {
         source = CGEventSource(stateID: .combinedSessionState)
@@ -183,6 +197,12 @@ final class ActionExecutor: @unchecked Sendable {
         case occluded
         /// Forensics A1: a raw point landed on another regular app's window. Message never names that app.
         case offTarget
+        /// v1.3 native command refused or failed; the message is model-facing and actionable.
+        case native(String)
+        case invalid(String)
+        /// `focus_app` aimed at OpenDive itself (would toggle the session off via reopen).
+        case selfFocus
+        case unsupported(String)
 
         var description: String {
             switch self {
@@ -196,6 +216,10 @@ final class ActionExecutor: @unchecked Sendable {
             case .protectedUI(let bundle): return "a system authentication dialog is frontmost (\(bundle)); input refused"
             case .occluded: return OcclusionGuard.refusal
             case .offTarget: return OcclusionGuard.offTargetRefusal
+            case .native(let message): return message
+            case .selfFocus: return SelfFocusPolicy.refusal
+            case .invalid(let message): return message
+            case .unsupported(let tool): return "\(tool) is not available in this app build"
             }
         }
     }
@@ -236,9 +260,12 @@ final class ActionExecutor: @unchecked Sendable {
             let windows = WindowStackPrefetch.start()
             let from = mapper.globalPoint(nx: fx, ny: fy)
             let to = mapper.globalPoint(nx: tx, ny: ty)
+            logPointer(action, target: from, mapper: mapper, hooks: hooks)
             try glide(to: from, duration: pacing.cursorAnimation, hooks: hooks)
             try guardOcclusion(at: from, viaElement: false, windows: windows, action: action)
-            try drag(from: from, to: to, duration: TimeInterval(min(max(a.durationMs ?? 300, 50), 5000)) / 1000, hooks: hooks)
+            let duration = TimeInterval(min(max(a.durationMs ?? 300, 50), 5000)) / 1000
+            try drag(from: from, through: MousePathPlan.samples([from, to], duration: duration), duration: duration,
+                     modifiers: a.modifiers ?? [], hooks: hooks)
 
         case .scroll:
             if a.x != nil || a.elementId != nil {
@@ -283,6 +310,91 @@ final class ActionExecutor: @unchecked Sendable {
 
         case .wait:
             try interruptibleSleep(TimeInterval(InputPolicy.clampedWaitMs(a.ms)) / 1000)
+
+        case .menuSelect:
+            // Native: no pointer motion, so no occlusion guard; the service revalidates the frontmost app + AXEnabled.
+            try checkAbort()
+            do {
+                let pressed = try hooks.menuSelect(a.path, a.menuId)
+                Flight.rec("action", "menu_select", ["action_id": .string(action.actionId), "path": .string(pressed)])
+            } catch let e as IntrospectionService.NativeError {
+                throw ExecutorError.native(e.description)
+            }
+
+        case .axAction:
+            try checkAbort()
+            guard let id = a.elementId else { throw ExecutorError.missingArgument("element_id") }
+            guard let name = a.action, let kind = NativeAXAction(rawValue: name) else {
+                throw ExecutorError.invalid("ax_action: action must be one of press, show_menu, confirm, increment, decrement, set_value")
+            }
+            if kind == .setValue, a.value == nil { throw ExecutorError.missingArgument("value") }
+            do {
+                try hooks.axAction(id, kind, a.value)
+            } catch let e as IntrospectionService.NativeError {
+                throw ExecutorError.native(e.description)
+            }
+
+        case .mousePath:
+            let normalized: [CGPoint]
+            do {
+                normalized = try MousePathPlan.validate(points: a.points, modifiers: a.modifiers)
+            } catch let e as MousePathPlan.ValidationError {
+                throw ExecutorError.invalid(e.description)
+            }
+            let windows = WindowStackPrefetch.start()
+            let global = normalized.map { mapper.globalPoint(nx: Double($0.x), ny: Double($0.y)) }
+            logPointer(action, target: global[0], mapper: mapper, hooks: hooks)
+            try glide(to: global[0], duration: pacing.cursorAnimation, hooks: hooks)
+            // Same rules as a raw drag start: refuse stray starts on another app's window.
+            try guardOcclusion(at: global[0], viaElement: false, windows: windows, action: action)
+            let duration = MousePathPlan.duration(ms: a.durationMs)
+            try drag(from: global[0], through: MousePathPlan.samples(global, duration: duration), duration: duration,
+                     modifiers: a.modifiers ?? [], hooks: hooks)
+        }
+    }
+
+    /// Handle-grade drag shared by `mouse_drag` and `mouse_path` (see `DragTiming.handle`): hover → down + hold →
+    /// dragged with deltas → settle → up; the button and modifiers are always released, even on abort.
+    private func drag(from start: CGPoint, through samples: [CGPoint], duration: TimeInterval, modifiers: [String],
+                      hooks: ExecutorHooks) throws {
+        hooks.syntheticPath(start, samples.last ?? start)
+        defer { hooks.syntheticPath(nil, nil) }
+        try MousePathDriver.run(
+            start: start, samples: samples, modifiers: modifiers, interval: duration / Double(max(samples.count, 1)),
+            timing: .handle,
+            post: { [self] event in try postPathEvent(event, hooks: hooks) },
+            checkAbort: { [self] in try checkAbort() },
+            sleep: { Thread.sleep(forTimeInterval: $0) },
+            cursor: { [self] in currentCursor() })
+    }
+
+    /// One drag event: modifier keys as key events, mouse events carrying the held flags (and deltas while dragging).
+    private func postPathEvent(_ event: MousePathDriver.Event, hooks: ExecutorHooks) throws {
+        switch event {
+        case .keyDown(let code, let held), .keyUp(let code, let held):
+            let down: Bool
+            if case .keyDown = event { down = true } else { down = false }
+            guard let key = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else {
+                throw ExecutorError.eventCreationFailed
+            }
+            key.flags = Self.cgFlags(held)
+            tagAndPost(key)
+        case .moved(let point, let held):
+            try post(mouseType: .mouseMoved, at: point, button: .left, flags: Self.cgFlags(held))
+            hooks.cursorMoved(point)
+        case .mouseDown(let point, let held):
+            try post(mouseType: .leftMouseDown, at: point, button: .left, clickState: 1, flags: Self.cgFlags(held))
+        case .dragged(let point, let delta, let held):
+            guard let event = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: point,
+                                      mouseButton: .left) else { throw ExecutorError.eventCreationFailed }
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64(delta.dx))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64(delta.dy))
+            if !held.isEmpty { event.flags = Self.cgFlags(held) }
+            tagAndPost(event)
+            hooks.cursorMoved(point)
+        case .mouseUp(let point, let held):
+            try post(mouseType: .leftMouseUp, at: point, button: .left, clickState: 1, flags: Self.cgFlags(held))
         }
     }
 
@@ -303,19 +415,26 @@ final class ActionExecutor: @unchecked Sendable {
             let frame = hooks.elementFrame(id).map { "(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height)))" } ?? "?"
             input = "element \(id) frame=\(frame)"
         } else {
-            input = "norm (\(Int(a.x ?? -1)),\(Int(a.y ?? -1)))"
+            input = "norm (\(Int(a.x ?? a.fromX ?? -1)),\(Int(a.y ?? a.fromY ?? -1)))"
         }
         let region = mapper.displayBounds
         let elementFrame = a.elementId.flatMap(hooks.elementFrame)
+        let sensitive = sensitiveApps.withLock { $0 }
         let log = self.log
         // Diagnostics only: the CGWindowList walk (0.2–3 ms) runs off the input path.
         Self.diagnostics.async {
             let under = Self.windowOwner(at: target)
+            // AX hit test (≤50 ms timeout) runs here, after the input path has moved on: 0 ms added to the click.
+            let ax = Self.axElement(at: target, sensitive: sensitive)
             Flight.rec("action", "pointer", [
                 "tool": .string(action.tool.rawValue), "action_id": .string(action.actionId),
-                "norm": a.elementId == nil ? .array([.of(a.x), .of(a.y)]) : .null, "element_id": .of(a.elementId),
+                "norm": a.elementId == nil ? .array([.of(a.x ?? a.fromX ?? a.points?.first?.first),
+                                                     .of(a.y ?? a.fromY ?? a.points?.first?.last)]) : .null,
+                "to_norm": a.toX != nil ? .array([.of(a.toX), .of(a.toY)]) : (a.points.map { .array(($0.last ?? []).map { .number($0) }) } ?? .null),
+                "path_points": .of(a.points?.count), "element_id": .of(a.elementId),
                 "element_frame": Flight.rect(elementFrame), "capture_region": Flight.rect(region),
                 "global": Flight.point(target), "window_under": .string(under),
+                "ax_role": .of(ax.role), "ax_subrole": .of(ax.subrole), "ax_label": .of(ax.label), "ax_app_pid": .of(ax.pid),
             ])
             log.notice("""
                 \(action.tool.rawValue, privacy: .public) \(input, privacy: .public) region=(\(Int(region.minX)),\(Int(region.minY)) \
@@ -323,6 +442,33 @@ final class ActionExecutor: @unchecked Sendable {
                 under=\(under, privacy: .public)
                 """)
         }
+    }
+
+    /// Role / subrole / label of the accessibility element under a global point (diagnostics only; never its value,
+    /// so secure-field contents cannot leak). Nil fields when AX is not trusted or nothing answers within 50 ms.
+    static func axElement(at point: CGPoint, sensitive: SensitiveAppBlocklist) -> (role: String?, subrole: String?, label: String?, pid: Int?) {
+        guard AXIsProcessTrusted() else { return (nil, nil, nil, nil) }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.05)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, let hit else {
+            return (nil, nil, nil, nil)
+        }
+        AXUIElementSetMessagingTimeout(hit, 0.05)
+        func string(_ attribute: String) -> String? {
+            var value: AnyObject?
+            guard AXUIElementCopyAttributeValue(hit, attribute as CFString, &value) == .success,
+                  let text = value as? String, !text.isEmpty else { return nil }
+            return text.count > 120 ? String(text.prefix(120)) + "…" : text
+        }
+        var pid: pid_t = 0
+        AXUIElementGetPid(hit, &pid)
+        let role = string(kAXRoleAttribute), subrole = string(kAXSubroleAttribute)
+        let app = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+        let blocked = app.map { sensitive.isBlocked(ownerName: $0.localizedName ?? "", bundleId: $0.bundleIdentifier) } ?? false
+        let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+        let label = blocked || secure ? nil : (string(kAXTitleAttribute) ?? string(kAXDescriptionAttribute) ?? string(kAXHelpAttribute))
+        return (role, subrole, label, pid > 0 ? Int(pid) : nil)
     }
 
     /// Owner and bounds of the topmost normal window under a global point (diagnostics only).
@@ -418,6 +564,8 @@ final class ActionExecutor: @unchecked Sendable {
             return
         }
         let start = currentCursor()
+        hooks.syntheticPath(start, target)
+        defer { hooks.syntheticPath(nil, nil) }
         let steps = max(2, Int(duration / 0.008))
         let stepDelay = duration / Double(steps)
         for point in TargetResolver.easedPath(from: start, to: target, steps: steps) {
@@ -450,24 +598,6 @@ final class ActionExecutor: @unchecked Sendable {
             try post(mouseType: up, at: point, button: cgButton, clickState: n, flags: flags)
             if n < clicks { Thread.sleep(forTimeInterval: pacing.multiClickGap) }
         }
-    }
-
-    private func drag(from: CGPoint, to: CGPoint, duration: TimeInterval, hooks: ExecutorHooks) throws {
-        try post(mouseType: .leftMouseDown, at: from, button: .left, clickState: 1)
-        let steps = max(4, Int(duration / 0.012))
-        do {
-            for point in TargetResolver.easedPath(from: from, to: to, steps: steps) {
-                try checkAbort()
-                try post(mouseType: .leftMouseDragged, at: point, button: .left)
-                hooks.cursorMoved(point)
-                Thread.sleep(forTimeInterval: duration / Double(steps))
-            }
-        } catch {
-            // Never leave the button stuck down when aborted mid-drag.
-            try? post(mouseType: .leftMouseUp, at: currentCursor(), button: .left, clickState: 1)
-            throw error
-        }
-        try post(mouseType: .leftMouseUp, at: to, button: .left, clickState: 1)
     }
 
     /// Positive `dy` scrolls content down (like a trackpad swipe up). |value| ≤ 25 is treated as lines, else pixels.
@@ -639,11 +769,23 @@ final class ActionExecutor: @unchecked Sendable {
     /// `focus_app("Calendar")` threw `appNotFound` in ~25 ms. `NSWorkspace.openApplication(at:)` goes through
     /// LaunchServices like `open -a`, which launches *or* activates regardless of who is frontmost.
     private func focusApp(named name: String) async throws {
+        let own = Bundle.main
+        let ownName = own.object(forInfoDictionaryKey: "CFBundleName") as? String
+        if SelfFocusPolicy.queryNamesSelf(name, ownName: ownName, ownBundleId: own.bundleIdentifier) {
+            Flight.rec("action", "focus_app.self_refused", ["name": .string(name), "stage": "query"])
+            throw ExecutorError.selfFocus
+        }
         let resolved = await resolveApplication(named: name)
         guard let resolved else {
             log.error("focus_app \"\(name, privacy: .public)\": no app found (candidates: \(AppNameResolver.candidateNames(for: name).joined(separator: " | "), privacy: .public))")
             Flight.rec("action", "focus_app.not_found", ["name": .string(name), "candidates": .of(AppNameResolver.candidateNames(for: name))])
             throw ExecutorError.appNotFound(name)
+        }
+        // Never openApplication on our own bundle: AppKit would deliver a reopen event and toggle the session off.
+        if SelfFocusPolicy.resolvedIsSelf(bundleId: Bundle(url: resolved.url)?.bundleIdentifier, path: resolved.url.path,
+                                          ownBundleId: own.bundleIdentifier, ownPath: own.bundlePath) {
+            Flight.rec("action", "focus_app.self_refused", ["name": .string(name), "stage": "resolved", "path": .string(resolved.url.path)])
+            throw ExecutorError.selfFocus
         }
         log.notice("focus_app \"\(name, privacy: .public)\" → \(resolved.url.path, privacy: .public) via \(resolved.via, privacy: .public)")
         let focusStarted = Date()

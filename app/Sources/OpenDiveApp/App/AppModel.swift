@@ -50,11 +50,22 @@ final class AppModel: ObservableObject {
     @Published private(set) var reflexActive = false
     /// Bumped on every executed action / reactive hit: the orb emits a crisp pulse.
     @Published private(set) var orbPulse = 0
+    /// Why the last turn stopped early or failed, pinned at the top of the transcript drawer until the next turn.
+    @Published private(set) var pinnedTurnEnd: TurnEndNotice?
+    /// Other apps' shortcuts that match the global hotkey (checked at launch, Settings open and hotkey changes).
+    @Published private(set) var hotkeyConflicts: [HotkeyConflict] = []
+    /// The default hotkey (⌥ ⇧ + Space) clashes with nothing on this Mac, so the warning can offer a one-click switch.
+    @Published private(set) var defaultHotkeyIsFree = true
+    /// Registers the global hotkey with the system (set by AppDelegate); returns the Carbon status.
+    var registerHotkey: ((HotkeySpec) -> OSStatus)?
 
     /// OpenDive's voice is audible right now (published flag or the audio engine's live view, whichever is fresher).
     var isSpeakingNow: Bool { assistantSpeaking || audio.isPlayingTTS }
 
-    var orbMood: OrbMood { OrbMood.resolve(state: sessionState, speaking: assistantSpeaking, reflexActive: reflexActive) }
+    var orbMood: OrbMood {
+        OrbMood.resolve(state: sessionState, speaking: assistantSpeaking, reflexActive: reflexActive,
+                        turnEnd: voiceCaption.turnEndSeverity)
+    }
 
     /// 0…1 audio energy that drives the orb: OpenDive's own voice while speaking, otherwise the mic.
     func orbAudioLevel() -> Float {
@@ -81,6 +92,8 @@ final class AppModel: ObservableObject {
     private let executor = ActionExecutor()
     private let tap = HumanOverrideTap()
     private lazy var reactive = ReactiveTargetEngine(capture: capture, executor: executor, ax: ax)
+    /// v1.3 introspection + native commands, on their own queue (never the frame / AX / executor hot paths).
+    private lazy var introspection = IntrospectionService(ax: ax)
     /// A reflex run arms mouse takeover regardless of the daemon's state (§6.3: HumanOverrideTap always armed).
     private var reactiveArmed = false { didSet { if reflexActive != reactiveArmed { reflexActive = reactiveArmed } } }
     private let audio = AudioEngine()
@@ -88,6 +101,11 @@ final class AppModel: ObservableObject {
     private let takeoverChip = TakeoverChipController()
 
     private var pendingStart = false
+    /// Last non-empty assistant text of the current turn (reset by the user's next utterance): a turn-end explanation.
+    private var turnAssistantEntryId: String?
+    /// v1.3 `turn.outcome` waiting for the state transition that ends its turn.
+    private var pendingOutcome: (outcome: TurnOutcomePayload, at: Date)?
+    private var lastTurnEndAt: Date?
     private var lastDiffDispatch = Date.distantPast
     private var diffDispatchWork: DispatchWorkItem?
     private var tapRetryTimer: Timer?
@@ -126,6 +144,13 @@ final class AppModel: ObservableObject {
         wireHUD()
         audio.setTTSEnabled(settings.ttsEnabled)
         audio.setVoiceBargeIn(enabled: settings.voiceBargeIn)
+        settings.$blocklist
+            .sink { [weak self] names in
+                let list = SensitiveAppBlocklist(names: names)
+                self?.executor.setSensitiveBlocklist(list)
+                self?.introspection.setBlocklist(list)
+            }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.refreshDisplays() }
             .store(in: &cancellables)
@@ -157,11 +182,12 @@ final class AppModel: ObservableObject {
     // MARK: Session control
 
     /// Hotkey / menu / dock: start if idle, end if active (SPEC §7.1).
-    func toggleSession() {
-        sessionState.isActive ? stopSession(reason: "user_hotkey") : startSession()
+    func toggleSession(trigger: SessionTrigger) {
+        // The wire reason stays "user_hotkey" for every toggle (IPC contract unchanged); the flight log has the trigger.
+        sessionState.isActive ? stopSession(reason: "user_hotkey", trigger: trigger) : startSession(trigger: trigger)
     }
 
-    func startSession() {
+    func startSession(trigger: SessionTrigger) {
         guard !sessionState.isActive else { return }
         refreshDisplays()
         if !displayPinnedByUser, let front = DisplayCatalog.frontmostWindow(),
@@ -182,7 +208,7 @@ final class AppModel: ObservableObject {
         Flight.rec("session", "start", ["display_id": .of(display.id), "display_name": .string(display.name),
                                         "display_bounds": Flight.rect(display.quartzBounds), "pinned": .bool(displayPinnedByUser),
                                         "mode": .string(mode.rawValue), "speed": .string(speed.rawValue),
-                                        "daemon_connected": .bool(client.isConnected)])
+                                        "daemon_connected": .bool(client.isConnected), "trigger": .string(trigger.rawValue)])
         applyLocalState(.listening)
         overlayModel.setDisplay(display)
         overlay.rebuild()
@@ -208,11 +234,12 @@ final class AppModel: ObservableObject {
                                                                   capabilities: Capability.all))
     }
 
-    func stopSession(reason: String, notifyDaemon: Bool = true) {
+    /// - Parameter trigger: what really toggled the session off (the wire `reason` stays `user_hotkey` for every toggle).
+    func stopSession(reason: String, notifyDaemon: Bool = true, trigger: SessionTrigger? = nil) {
         // .notice: every session end is attributable in the unified log (live test saw an unexplained "audio stopped").
-        log.notice("session stop requested: reason=\(reason, privacy: .public) from state=\(self.sessionState.rawValue, privacy: .public)")
-        Flight.rec("session", "stop", ["reason": .string(reason), "from_state": .string(sessionState.rawValue),
-                                       "notify_daemon": .bool(notifyDaemon)])
+        log.notice("session stop requested: reason=\(reason, privacy: .public) trigger=\(trigger?.rawValue ?? "-", privacy: .public) from state=\(self.sessionState.rawValue, privacy: .public)")
+        Flight.rec("session", "stop", ["reason": .string(reason), "trigger": .of(trigger?.rawValue),
+                                       "from_state": .string(sessionState.rawValue), "notify_daemon": .bool(notifyDaemon)])
         executor.abortCurrentBatch()
         reactive.abort(reason == "esc_esc" ? .escEsc : .sessionStop)
         audio.stopPlayback()
@@ -243,6 +270,10 @@ final class AppModel: ObservableObject {
         captionTracker.reset()
         captionTracker.muted = micMuted
         captionTracker.models = modelsStatus
+        pinnedTurnEnd = nil
+        turnAssistantEntryId = nil
+        pendingOutcome = nil
+        lastTurnEndAt = nil
         captionTimer?.invalidate()
         captionTimer = nil
         aecFallbackNoticeShown = false
@@ -361,7 +392,8 @@ final class AppModel: ObservableObject {
     func sendText(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if !sessionState.isActive { startSession() }
+        if !sessionState.isActive { startSession(trigger: .text) }
+        if voiceCaption.isTurnEndNotice { dismissTurnEnd(via: "typed_command") }
         // A typed command while paused is an implicit Resume (mirrors voice auto-resume).
         if sessionState == .pausedUserTakeover { resume(reason: "text_command") }
         client.send(MessageType.userTextInput, UserTextInputPayload(text: text))
@@ -483,6 +515,7 @@ final class AppModel: ObservableObject {
         client.onConnectionChange = { [weak self] state in
             guard let self else { return }
             self.connection = state
+            self.noteConnection(state)
             if state == .connected {
                 self.daemonStatus = "Connected"
                 self.pushSettingsToDaemon(includeAPIKey: true)
@@ -524,7 +557,9 @@ final class AppModel: ObservableObject {
             switch type {
             case MessageType.stateChanged:
                 let p = try EnvelopeCodec.payload(StateChangedPayload.self, from: text)
+                let turnEnded = [.thinking, .acting, .guiding].contains(sessionState) && p.state == .listening
                 applyLocalState(p.state) // IDLE triggers local teardown inside applyLocalState
+                if turnEnded { explainTurnEnd(p) }
 
             case MessageType.perceptionRequestFrame:
                 let p = try EnvelopeCodec.payload(RequestFramePayload.self, from: text)
@@ -539,6 +574,17 @@ final class AppModel: ObservableObject {
 
             case MessageType.reactiveStart:
                 startReactive(try EnvelopeCodec.payload(ReactiveStartPayload.self, from: text))
+
+            case MessageType.introspectRequest:
+                let request = try EnvelopeCodec.payload(IntrospectRequestPayload.self, from: text)
+                let client = self.client
+                Flight.rec("introspect", "request", ["request_id": .string(request.requestId), "kind": .string(request.kind.rawValue),
+                                                     "query": .of(request.query), "element_id": .of(request.elementId),
+                                                     "roi": request.roi.map { .array($0.map { .number(Double($0)) }) } ?? .null])
+                introspection.handle(request) { result in client.send(MessageType.introspectResult, result) }
+
+            case MessageType.turnOutcome:
+                noteTurnOutcome(try EnvelopeCodec.payload(TurnOutcomePayload.self, from: text))
 
             case MessageType.audioLevel:
                 let p = try EnvelopeCodec.payload(AudioLevelPayload.self, from: text)
@@ -606,6 +652,14 @@ final class AppModel: ObservableObject {
 
     private func applyTranscript(_ p: TranscriptPayload, isDelta: Bool) {
         if let telemetryUpdate = p.telemetry { telemetry.merge(telemetryUpdate) }
+        switch p.role {
+        case .user:
+            turnAssistantEntryId = nil
+            pinnedTurnEnd = nil // a new turn: the last stop reason is no longer current
+        case .assistant where p.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false:
+            turnAssistantEntryId = p.entryId
+        default: break
+        }
         if let index = transcript.firstIndex(where: { $0.id == p.entryId }) {
             if let text = p.text { transcript[index].text = isDelta ? transcript[index].text + text : text }
             if let tool = p.toolSummary { transcript[index].toolSummary = tool }
@@ -613,6 +667,104 @@ final class AppModel: ObservableObject {
             transcript.append(TranscriptEntry(id: p.entryId, role: p.role, text: p.text ?? "", toolSummary: p.toolSummary, time: Date()))
             if transcript.count > 400 { transcript.removeFirst(transcript.count - 400) }
         }
+    }
+
+    // MARK: Turn-end explanations
+
+    /// A turn just ended (THINKING/ACTING → LISTENING): always say why — the model's question, its reply when voice is
+    /// off, the daemon's stop summary, or a synthesized reason. Never a silent return to listening.
+    private func explainTurnEnd(_ p: StateChangedPayload) {
+        let assistantText = turnAssistantEntryId.flatMap { id in transcript.last { $0.id == id }?.text }
+        // The daemon's turn.outcome (v1.3) wins over anything derived from the reason / transcript.
+        let outcome = pendingOutcome.flatMap { Date().timeIntervalSince($0.at) < 10 ? $0.outcome : nil }
+        pendingOutcome = nil
+        lastTurnEndAt = Date()
+        let notice = outcome.map { TurnEndNotice.make(outcome: $0, ttsEnabled: settings.ttsEnabled) }
+            ?? TurnEndNotice.make(rawReason: p.reason, message: p.message, needsInput: p.needsInput,
+                                  assistantText: assistantText, ttsEnabled: settings.ttsEnabled)
+        turnAssistantEntryId = nil
+        Flight.rec("turn", "end", [
+            "reason": .of(p.reason), "message": .of(p.message), "needs_input": .of(p.needsInput),
+            "shown": .bool(notice != nil), "severity": .of(notice?.severity.rawValue), "text": .of(notice?.text),
+            "synthesized": .bool(notice.map { $0.text == $0.reason.fallbackText } ?? false),
+            "had_assistant_text": .bool(assistantText?.isEmpty == false), "tts_enabled": .bool(settings.ttsEnabled),
+            "outcome_status": .of(outcome?.status), "outcome_code": .of(outcome?.code),
+        ])
+        applyTurnEnd(notice, outcome: outcome)
+    }
+
+    /// v1.3 `turn.outcome`: arrives just before the `state.changed` that ends the turn. Kept for that transition; if
+    /// the transition already happened (reordering), it replaces the explanation shown for it.
+    private func noteTurnOutcome(_ outcome: TurnOutcomePayload) {
+        Flight.rec("turn", "outcome", ["turn_id": .string(outcome.turnId), "status": .string(outcome.status),
+                                       "code": .string(outcome.code), "message": .string(outcome.message),
+                                       "completed": .of(outcome.completed), "remaining": .of(outcome.remaining),
+                                       "retryable": .bool(outcome.retryable), "actions": .of(outcome.actions),
+                                       "elapsed_ms": .of(outcome.elapsedMs)])
+        if let ended = lastTurnEndAt, Date().timeIntervalSince(ended) < 2, !isWorking, sessionState.isActive {
+            applyTurnEnd(TurnEndNotice.make(outcome: outcome, ttsEnabled: settings.ttsEnabled), outcome: outcome)
+        } else {
+            pendingOutcome = (outcome, Date())
+        }
+    }
+
+    private func applyTurnEnd(_ notice: TurnEndNotice?, outcome: TurnOutcomePayload?) {
+        captionTracker.observeTurnEnd(notice, at: Date())
+        pinnedTurnEnd = notice.flatMap { $0.severity == .stopped || $0.severity == .error ? $0 : nil }
+        if notice?.severity == .error || outcome?.statusValue == .completed { orbPulse &+= 1 } // red flash / done pulse
+        refreshCaption()
+    }
+
+    /// Daemon WebSocket down mid-session: say so until it is back (the supervisor restarts it; the client reconnects
+    /// and re-sends session.start).
+    private func noteConnection(_ state: DaemonClient.ConnectionState) {
+        let down: String? = state == .connected || !sessionState.isActive ? nil : "OpenDive backend disconnected — reconnecting…"
+        guard down != captionTracker.backendDown else { return }
+        let wasDown = captionTracker.backendDown != nil
+        captionTracker.backendDown = down
+        Flight.rec("ipc", down == nil ? "backend.restored" : "backend.lost", ["state": .string(String(describing: state)),
+                                                                             "session_active": .bool(sessionState.isActive)])
+        if down == nil, wasDown, sessionState.isActive { flash("Backend reconnected") }
+        refreshCaption()
+    }
+
+    /// Dismiss button, a typed command, or Esc.
+    func dismissTurnEnd(via source: String = "button") {
+        guard captionTracker.activeTurnEnd != nil else { return }
+        captionTracker.dismissTurnEnd()
+        Flight.rec("turn", "notice.dismissed", ["via": .string(source)])
+        refreshCaption()
+    }
+
+    // MARK: Global hotkey
+
+    /// Registers `spec` with the system, logs the result, and re-checks other apps' shortcuts for a clash.
+    func applyHotkey(_ spec: HotkeySpec) {
+        let status = registerHotkey?(spec)
+        Flight.rec("hotkey", "register", ["hotkey": .string(spec.displayString), "key_code": .of(Int(spec.keyCode)),
+                                          "modifiers": .of(Int(spec.carbonModifiers)), "status": .of(status.map(Int.init)),
+                                          "result": .string(GlobalHotkeyStatus.describe(status))])
+        if let status, status != noErr { flash("Couldn't register \(spec.displayString) (\(GlobalHotkeyStatus.describe(status)))") }
+        refreshHotkeyConflicts()
+    }
+
+    /// Reads other apps' shortcut preferences once (≈1 ms, never on an input path) and publishes any clash.
+    func refreshHotkeyConflicts() {
+        let spec = settings.hotkey
+        let known = HotkeyConflictScanner.knownShortcuts()
+        let found = HotkeyConflicts.find(spec, in: known)
+        if found != hotkeyConflicts { hotkeyConflicts = found }
+        let defaultFree = HotkeyConflicts.find(.default, in: known).isEmpty
+        if defaultFree != defaultHotkeyIsFree { defaultHotkeyIsFree = defaultFree }
+        Flight.rec("hotkey", "conflicts", ["hotkey": .string(spec.displayString),
+                                           "conflicts": .array(found.map { .string("\($0.appName): \($0.action)") })])
+    }
+
+    /// One click from the conflict warning: move to the new default.
+    func switchToDefaultHotkey() {
+        settings.hotkey = .default
+        applyHotkey(.default)
+        flash("Shortcut is now \(HotkeySpec.default.displayString)")
     }
 
     // MARK: Takeover chip
@@ -678,10 +830,11 @@ final class AppModel: ObservableObject {
                 tap.noteSyntheticCursor(at: point)
                 Task { @MainActor in overlayModel.cursorMoved(to: point) }
             },
+            syntheticPath: { from, to in tap.setSyntheticPath(from: from, to: to) },
             clicked: { point, button, clicks in
                 Task { @MainActor in overlayModel.click(at: point, button: button, clicks: clicks) }
             },
-            elementFrame: { id in ax.liveFrame(of: id) },
+            elementFrame: { [introspection] id in id.hasPrefix("x") ? introspection.liveFrame(of: id) : ax.liveFrame(of: id) },
             uiChangeSince: { start in capture.changedFraction(since: start) },
             actionStarted: { [weak self] action in
                 let label = WorkingStatus.label(for: action)
@@ -689,7 +842,9 @@ final class AppModel: ObservableObject {
                     self?.orbPulse &+= 1
                     self?.showActivity(label)
                 }
-            }
+            },
+            menuSelect: { [introspection] path, menuId in try introspection.menuSelect(path: path, menuId: menuId) },
+            axAction: { [introspection] id, action, value in try introspection.axAction(elementId: id, action: action, value: value) }
         )
         let executor = self.executor
         let client = self.client
@@ -740,8 +895,12 @@ final class AppModel: ObservableObject {
         }
         // A single physical Esc while OpenDive is talking silences it (Esc × 2 still ends the session).
         tap.onEscape = { [weak self] in
-            guard let self, self.audio.isPlayingTTS else { return }
-            Task { @MainActor in self.interruptSpeech(reason: .userHotkey) }
+            guard let self else { return }
+            if self.audio.isPlayingTTS {
+                Task { @MainActor in self.interruptSpeech(reason: .userHotkey) }
+            } else {
+                Task { @MainActor in self.dismissTurnEnd(via: "esc") }
+            }
         }
         tap.onPushToTalk = { [weak self] down in
             guard let self else { return }
@@ -971,7 +1130,7 @@ final class AppModel: ObservableObject {
         let viewport = request.roi != nil && previousRegion != nil
             ? previousRegion!
             : CaptureViewport.region(display: display.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [],
-                                     previous: previousRegion)
+                                     previous: previousRegion, framing: .tight)
         let captureRegion = request.roi?.globalRect(in: viewport) ?? viewport
         let mapper = CoordinateMapper(displayBounds: viewport, surfaceBounds: display.quartzBounds)
         let imageMapper = CoordinateMapper(displayBounds: captureRegion, surfaceBounds: display.quartzBounds)
@@ -1004,6 +1163,7 @@ final class AppModel: ObservableObject {
         // sourceRect follows the viewport only where it is smaller than the display (ultrawide).
         let coverageTarget: CGRect? = viewport.size == display.quartzBounds.size ? nil : viewport
         let capture = self.capture, ax = self.ax, client = self.client, log = self.log
+        let introspection = self.introspection
 
         Task.detached(priority: .high) {
             // A display switch may be restarting the stream: wait so the frame really comes from `display`.
@@ -1020,7 +1180,8 @@ final class AppModel: ObservableObject {
                                frameRequestId: frameRequestId)
             let executor = self.executor
             await FramePipeline.produce(job, capture: capture, ax: ax, client: client,
-                                        onFrontmost: { executor.noteObservedFrontmost(bundleId: $0?.bundleId) }) { size in
+                                        onFrontmost: { executor.noteObservedFrontmost(bundleId: $0?.bundleId) },
+                                        onSent: { introspection.noteFrame($0) }) { size in
                 await MainActor.run { [weak self] in
                     guard let self, self.selectedDisplayID == display.id else { return }
                     self.frameGeometry = (display.id, mapper, size)

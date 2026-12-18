@@ -109,8 +109,9 @@ final class ActionExecuteDecodingTests: XCTestCase {
     }
 
     func testEveryDaemonDesktopToolNameDecodes() {
-        // daemon/src/opendive_daemon/tools.py ACTIONS keys.
-        let daemonTools = ["mouse_click", "mouse_move", "mouse_drag", "scroll", "type_text", "key_press", "focus_app", "wait"]
+        // daemon/src/opendive_daemon/tools.py ACTIONS keys + v1.3 NATIVE keys (native_commands).
+        let daemonTools = ["mouse_click", "mouse_move", "mouse_drag", "scroll", "type_text", "key_press", "focus_app", "wait",
+                           "menu_select", "ax_action", "mouse_path"]
         XCTAssertEqual(Set(daemonTools), Set(ActionTool.allCases.map(\.rawValue)))
     }
 

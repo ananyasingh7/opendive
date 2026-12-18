@@ -6,8 +6,25 @@ import Foundation
 /// Visual mood of the orb; each has its own dual-tone palette and motion profile.
 public enum OrbMood: String, Sendable, CaseIterable, Equatable {
     case idle, listening, thinking, acting, speaking, paused, alert
+    /// The turn ended with a question for the user: gentle amber pulse until they answer.
+    case needsYou
+    /// The turn stopped before finishing (step limit, interrupted): muted, cool settle.
+    case stopped
+    /// The turn failed (network / model error): red flash, then a calm red ring.
+    case error
 
-    public static func resolve(state: SessionState, speaking: Bool, reflexActive: Bool) -> OrbMood {
+    /// - Parameter turnEnd: severity of the turn-end explanation on screen (nil = none). Only colours a LISTENING orb
+    ///   that is not speaking: any new activity takes over immediately.
+    public static func resolve(state: SessionState, speaking: Bool, reflexActive: Bool,
+                               turnEnd: TurnEndSeverity? = nil) -> OrbMood {
+        if state == .listening, !speaking, !reflexActive, let turnEnd {
+            switch turnEnd {
+            case .question: return .needsYou
+            case .stopped: return .stopped
+            case .error: return .error
+            case .info: break
+            }
+        }
         switch state {
         case .countdownBuffer, .awaitingConfirmation: return .alert
         case .idle: return .idle
@@ -27,7 +44,9 @@ public enum OrbMood: String, Sendable, CaseIterable, Equatable {
     /// Motion energy 0…1 (rotation speed, ripple frequency) before audio modulation.
     public var baseEnergy: Double {
         switch self {
-        case .idle, .paused: return 0.15
+        case .idle, .paused, .stopped: return 0.15
+        case .needsYou: return 0.3
+        case .error: return 0.45
         case .listening: return 0.35
         case .speaking: return 0.5
         case .thinking: return 0.75

@@ -101,7 +101,7 @@ enum PerfBench {
         let workDisplay = front.flatMap { f in DisplayCatalog.displayID(containing: f.bounds, in: displays) }
             .flatMap { id in displays.first { $0.id == id } } ?? DisplayCatalog.defaultDisplay() ?? displays[0]
         let region = CaptureViewport.region(display: workDisplay.quartzBounds, anchor: front?.bounds, attached: front?.attached ?? [],
-                                            previous: nil)
+                                            previous: nil, framing: .tight)
         board.facts["work"] = ["display_id": .of(workDisplay.id), "display_bounds": Flight.rect(workDisplay.quartzBounds),
                                "frontmost": .of(front?.owner), "window": Flight.rect(front?.bounds), "region": Flight.rect(region)]
 
@@ -215,7 +215,8 @@ enum PerfBench {
 
         // sourceRect coverage: time until a frame of the new geometry arrives on a static screen, and its size.
         if let front = DisplayCatalog.frontmostWindow(), display.quartzBounds.width > 2600 {
-            let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+            let region = CaptureViewport.region(display: display.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil,
+                                                framing: .tight)
             var applies: [Double] = []
             var covered: CapturedFrame?
             for i in 0..<6 {
@@ -454,7 +455,8 @@ enum PerfBench {
                   let d = displays.first(where: { $0.id == id }) else {
                 return CoordinateMapper(displayBounds: region, surfaceBounds: display.quartzBounds)
             }
-            let r = CaptureViewport.region(display: d.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil)
+            let r = CaptureViewport.region(display: d.quartzBounds, anchor: front.bounds, attached: front.attached, previous: nil,
+                                                framing: .tight)
             return CoordinateMapper(displayBounds: r, surfaceBounds: d.quartzBounds)
         }
         func measure(_ label: String, iterations: Int) {
